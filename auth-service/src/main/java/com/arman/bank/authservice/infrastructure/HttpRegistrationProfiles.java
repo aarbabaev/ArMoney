@@ -37,7 +37,7 @@ public final class HttpRegistrationProfiles implements RegistrationProfiles, Aut
             throw new IllegalArgumentException("INTERNAL_AUTH_KEY length is invalid");
         this.endpoint = base.resolve("/internal/registrations/me");
         this.serviceKey = serviceKey;
-        rpc=outbound.selected()?new GrpcUserCore(outbound,outbound.user(base),serviceKey):null;
+        rpc=outbound.selected()?GrpcUserCore.ordinary(outbound,base,serviceKey):null;
         client = rpc==null?HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).followRedirects(HttpClient.Redirect.NEVER).build():null;
     }
 

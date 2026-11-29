@@ -22,6 +22,7 @@ public final class Main {
     }
 
     public static void main(String[] args) throws Exception {
+        var replicaRole = com.arman.bank.authservice.infrastructure.AuthReplicaRole.from(System.getenv());
         var rpcConfiguration = com.arman.bank.runtime.rpc.RpcConfiguration.from(System.getenv());
         var deliveryConfig = new com.arman.bank.authservice.infrastructure.VerificationDeliveryConfiguration(System.getenv());
         var projectionConfig = new com.arman.bank.authservice.infrastructure.VerificationProjectionConfiguration(System.getenv());
@@ -125,11 +126,12 @@ public final class Main {
                         configureMetrics(config, System.getenv(), metrics, readiness);
                     });
             startedRuntime = runtime;
-            if (migration != null) migration.startAfterHttpStartup();
-            managed.start();
-            if (confirmation != null) confirmation.start();
-            if (verificationWorker != null) verificationWorker.start();
-            if (projectionWorker != null) projectionWorker.start();
+            replicaRole.startBackgroundWorkers(
+                    () -> { if (migration != null) migration.startAfterHttpStartup(); },
+                    managed::start,
+                    () -> { if (confirmation != null) confirmation.start(); },
+                    () -> { if (verificationWorker != null) verificationWorker.start(); },
+                    () -> { if (projectionWorker != null) projectionWorker.start(); });
             Runtime.getRuntime().addShutdownHook(new Thread(() -> closeResources(null,
                     rpc::close,
                     () -> { if (migration != null) migration.close(); },

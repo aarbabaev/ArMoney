@@ -18,7 +18,7 @@ public final class HttpLoginNotificationProfiles implements LoginNotificationPro
     HttpLoginNotificationProfiles(URI origin,String key,AuthOutboundSettings outbound){
         if(!outbound.selected())throw new IllegalArgumentException("RPC selection required");
         HttpVerificationProjection.origin(origin);HttpVerificationProjection.credential(key);
-        endpoint=origin.resolve("/v1/users/me");this.key=key;client=null;rpc=new GrpcUserCore(outbound,outbound.user(origin),key);
+        endpoint=origin.resolve("/v1/users/me");this.key=key;client=null;rpc=GrpcUserCore.ordinary(outbound,origin,key);
     }
     HttpLoginNotificationProfiles(URI origin,String key,HttpClient client){
         rpc=null;

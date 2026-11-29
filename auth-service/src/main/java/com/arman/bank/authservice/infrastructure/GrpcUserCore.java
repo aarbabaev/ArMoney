@@ -17,6 +17,18 @@ final class GrpcUserCore implements AutoCloseable {
     GrpcUserCore(AuthOutboundSettings settings,RpcEndpoint target,String key){
         settings.coreKey(key);try{channel=RpcChannels.open(settings.transport,target);}catch(Exception unavailable){throw new IllegalArgumentException("User RPC initialization failed");}
     }
+    /** Ordinary profile traffic only. Migration continues using the explicit singleton constructor. */
+    static GrpcUserCore ordinary(AuthOutboundSettings settings,java.net.URI origin,String key){
+        settings.coreKey(key);
+        String balancing=settings.environment.getOrDefault("INTERNAL_RPC_BALANCING_ENABLED","false");
+        if(!balancing.equals("true")) {
+            if(!balancing.equals("false"))throw new IllegalArgumentException("Invalid RPC balancing selection");
+            return new GrpcUserCore(settings,settings.user(origin),key);
+        }
+        try{return new GrpcUserCore(RpcChannels.openCore(settings.transport,settings.environment,"USER_GRPC_TARGET",UserRpcGrpc.SERVICE_NAME));}
+        catch(Exception unavailable){throw new IllegalArgumentException("User RPC initialization failed");}
+    }
+    private GrpcUserCore(RpcChannels channel){this.channel=channel;}
     private UserRpcGrpc.UserRpcBlockingStub stub(UUID owner,Duration budget){
         if(closed||Thread.currentThread().isInterrupted())throw new IllegalStateException("User RPC unavailable");
         return RpcCalls.bounded(RpcCalls.withContext(UserRpcGrpc.newBlockingStub(channel.channel()),owner,null,null),budget);

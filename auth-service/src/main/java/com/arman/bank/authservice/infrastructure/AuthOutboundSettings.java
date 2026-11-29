@@ -7,8 +7,10 @@ import java.util.Map;
 /** Explicit outbound selection. Migration never falls back to a general service target. */
 final class AuthOutboundSettings {
     final RpcConfiguration transport;
+    final Map<String,String> environment;
     private final String user,primary,sso,coreKey;
     private AuthOutboundSettings(Map<String,String> environment){
+        this.environment=Map.copyOf(environment);
         transport=RpcConfiguration.from(environment);user=environment.get("USER_GRPC_TARGET");primary=environment.get("USER_PRIMARY_GRPC_TARGET");sso=environment.get("SSO_GRPC_TARGET");coreKey=environment.get("INTERNAL_AUTH_KEY");
     }
     static AuthOutboundSettings from(Map<String,String> environment){return new AuthOutboundSettings(environment);}
