@@ -413,6 +413,8 @@ NOTICE_ASSERTION_CODES={21: 'NOTICE_SMTP_PROTOCOL', 22: 'NOTICE_EVIDENCE_SCHEMA'
 CHILD_ASSERTIONS.update(NOTICE_ASSERTION_CODES)
 CHILD_ASSERTIONS.update({42: 'http_status', 43: 'token_schema', 44: 'inactive_token', 45: 'unexpected_proof', 46: 'missing_proof', 47: 'proof_event', 48: 'proof_value', 49: 'jwt', 50: 'id_nonce', 51: 'id_binding', 52: 'id_proof', 53: 'form_override', 54: 'redirect_origin', 55: 'redirect_bound', 56: 'callback_target', 57: 'callback_fields', 58: 'callback_state', 59: 'callback_code', 60: 'callback_issuer', 61: 'body_bound', 62: 'json', 63: 'duplicate_field'})
 CHILD_CHECKPOINTS.update({19: 'NOTICE_FIRST_CODE', 20: 'NOTICE_FIRST_TOKEN', 21: 'NOTICE_FIRST_INTROSPECTION', 22: 'NOTICE_FAILED_PASSWORD_AUTHORIZE', 23: 'NOTICE_FAILED_PASSWORD_SUBMIT', 24: 'NOTICE_REFRESH_TOKEN', 25: 'NOTICE_REFRESH_INTROSPECTION', 26: 'NOTICE_SECOND_CODE', 27: 'NOTICE_SECOND_TOKEN', 28: 'NOTICE_SECOND_INTROSPECTION'})
+CHILD_ASSERTIONS.update({64: 'migration_signal', 65: 'migration_ack', 66: 'migration_control_route', 67: 'migration_control_status', 68: 'migration_control_schema', 69: 'migration_issue', 70: 'migration_delivery', 71: 'migration_delivery_closed', 72: 'migration_binding'})
+CHILD_CHECKPOINTS.update({29: 'MIGRATION_BIND', 30: 'MIGRATION_EMAIL_DELIVERY', 31: 'MIGRATION_PHONE_DELIVERY', 32: 'MIGRATION_CLOSE_DELIVERY', 33: 'MIGRATION_RESTORE_PRIMARY', 34: 'MIGRATION_JOURNAL'})
 CHILD_HTTP_STATUSES={0,200,201,202,204,302,303,400,401,403,404,409,415,422,429,500,502,503,504}
 
 def parse_duplex_failure(raw):

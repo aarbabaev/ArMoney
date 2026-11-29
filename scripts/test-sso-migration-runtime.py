@@ -9,6 +9,21 @@ ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('migration_runtime',ROOT/'sso-service/provider/rpc-acceptance/runtime-cases.py')
 R=importlib.util.module_from_spec(spec);spec.loader.exec_module(R)
 class PortsTests(unittest.TestCase):
+ def test_migration_control_rejection_reports_only_fixed_stage_status_and_reason(self):
+  ports=self.ports();ports.require_custody=Mock();ports.wire.control_pacer=Mock()
+  ports.wire.data.update(controller_origin='https://fixture.local:8443',controller_key='private-control')
+  ports.wire.request=Mock(return_value=(503,{'PRIVATE':'canary'},b'{"private":"body"}'))
+  with self.assertRaises(R.C.Rejected) as caught:ports.migration_control('migration_journal',{},time.monotonic()+2)
+  self.assertEqual(R.failure_frame(caught.exception),b'FAIL 34 1 67 503\n')
+  self.assertNotIn('private',repr(R.failure_frame(caught.exception)))
+ def test_migration_delivery_schema_rejection_retains_channel_and_http200(self):
+  ports=self.ports();ports.require_custody=Mock();ports.wire.control_pacer=Mock()
+  ports.wire.data.update(controller_origin='https://fixture.local:8443',controller_key='private-control',username='synthetic')
+  ports.wire.request=Mock(return_value=(200,{},b'{}'))
+  for channel,stage in (('EMAIL',30),('PHONE',31)):
+   with self.assertRaises(R.C.Rejected) as caught:ports.acquire_code(channel,'11111111-1111-4111-8111-111111111111',time.monotonic()+2)
+   self.assertEqual(R.failure_frame(caught.exception),('FAIL %d 1 70 200\n'%stage).encode())
+
  def test_notice_observer_preserves_real_core_rejection_and_status(self):
   spec=importlib.util.spec_from_file_location('notice_core_observer',ROOT/'sso-service/provider/rpc-acceptance/login-notice-witness.py')
   notice=importlib.util.module_from_spec(spec);spec.loader.exec_module(notice)

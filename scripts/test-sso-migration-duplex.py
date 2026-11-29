@@ -10,6 +10,17 @@ ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('migration_runner',ROOT/'sso-service/provider/rpc-acceptance/run-acceptance.py')
 R=importlib.util.module_from_spec(spec);spec.loader.exec_module(R)
 class DuplexTests(unittest.TestCase):
+ def test_migration_control_failure_survives_nonzero_child_and_sanitizer(self):
+  import json
+  with self.assertRaises(R.CommandFailure) as caught:self.run_child("print('FAIL 34 1 67 503');sys.stderr.write('PRIVATE_CANARY');sys.exit(7)",[],3)
+  value=R.closed_runtime_failure(caught.exception)
+  self.assertEqual(value['child_checkpoint'],'MIGRATION_JOURNAL');self.assertEqual(value['child_assertion'],'migration_control_status')
+  self.assertEqual(value['child_http_status'],503);self.assertEqual(value['exit_code'],7)
+  safe=R.sanitized_child_receipts([json.dumps(dict(value,phase='sso_rpc_acceptance',status='not_verified')).encode()+b'\n',b''])
+  self.assertEqual(safe[0]['child_checkpoint'],'MIGRATION_JOURNAL');self.assertNotIn('PRIVATE',repr(safe))
+  for line in (b'FAIL 34 1 999 503\n',b'FAIL 999 1 67 503\n',b'FAIL 34 1 67 999\n'):
+   self.assertIsNone(R.parse_duplex_failure(line))
+
  def test_actual_core_failure_stage_status_and_exit_are_retained(self):
   with self.assertRaises(R.CommandFailure) as caught:
    self.run_child("print('FAIL 24 1 42 503');sys.stderr.write('PRIVATE_CANARY');sys.exit(7)",[],3)
