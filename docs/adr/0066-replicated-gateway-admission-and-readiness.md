@@ -48,7 +48,7 @@ socket timeout alone does not establish a total deadline.
 An authorized initializer creates the protocol state and script, with readiness
 quarantined until the next minute boundary. Gateway restart never resets counts;
 Redis restart cannot reopen the partially consumed current window. Backward
-clock movement fails closed. The initializer uses credentials distinct from the Gateway and is
+clock movement fails closed until Redis time catches up. Redis TIME is the sole quota-window authority: a forward clock step may open a new window and permit more admissions within a host-observed minute. This is an explicit clock dependency, not a promise of 60 admissions in every host-wall-clock minute. The script cannot distinguish a forward step from idle time. No additional host UTC clock is an authorization authority. The initializer uses credentials distinct from the Gateway and is
 never a request-side reset path. Freeze the exact state schema, TTL, script provenance,
 owner-capacity ordering and partial-write behavior before coding. Redis clock jumps and the
 shared store's
