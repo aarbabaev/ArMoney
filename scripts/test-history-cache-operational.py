@@ -6,6 +6,7 @@ import io
 import json
 from pathlib import Path
 import tempfile
+import subprocess
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -39,6 +40,40 @@ class FakeDocker:
 
 
 class SafetyGuards(unittest.TestCase):
+    def test_failure_metadata_never_retains_outputs_or_command_arguments(self):
+        secret='synthetic-secret-not-for-receipt'
+        result=SimpleNamespace(returncode=23,stdout='HCSTEP:GENERATE\n'+secret+'\nHCSTEP:'+secret,stderr=secret)
+        docker=gate.Docker('local')
+        docker.stage='SETUP'
+        with patch.object(gate.subprocess,'run',return_value=result):
+            with self.assertRaises(gate.DockerFailure) as caught:docker.call('container','start','-a','-i',secret)
+        value=caught.exception.metadata
+        self.assertEqual({'operation':'container.start','stage':'SETUP','exit_code':23,'timed_out':False,'timeout_seconds':120,'setup_step':'GENERATE'},value)
+        self.assertNotIn(secret,json.dumps(value)+str(caught.exception))
+        timeout=subprocess.TimeoutExpired(['secret-argv'],7,output=b'HCSTEP:VERIFY_PKI\nsecret-output',stderr=b'secret-error')
+        with patch.object(gate.subprocess,'run',side_effect=timeout):
+            with self.assertRaises(gate.DockerFailure) as caught:docker.call('container','start','private-id',timeout=7)
+        self.assertEqual(True,caught.exception.metadata['timed_out'])
+        self.assertEqual('VERIFY_PKI',caught.exception.metadata['setup_step'])
+        self.assertIsNone(caught.exception.metadata['exit_code'])
+        self.assertNotIn('secret',json.dumps(caught.exception.metadata))
+
+    def test_setup_capabilities_are_narrow_and_readers_have_none(self):
+        obj={'Config':{'User':'0:0'},'HostConfig':{'CapAdd':['CHOWN','DAC_OVERRIDE'],'CapDrop':['ALL'],'ReadonlyRootfs':True,'PortBindings':{},'NetworkMode':'none','Memory':268435456}}
+        self.assertEqual(['CHOWN','DAC_OVERRIDE'],gate.runtime_policy(obj,'setup')['cap_add'])
+        obj['HostConfig']['CapAdd'].append('FOWNER')
+        with self.assertRaises(gate.GateError):gate.runtime_policy(obj,'setup')
+        obj['HostConfig']['CapAdd']=[]
+        obj['Config']['User']='1000:1000'
+        self.assertEqual([],gate.runtime_policy(obj,'java-probe')['cap_add'])
+        obj['HostConfig']['CapAdd']=['CHOWN']
+        with self.assertRaises(gate.GateError):gate.runtime_policy(obj,'java-probe')
+
+    def test_container_state_snapshot_excludes_runtime_error_text(self):
+        value=gate.state_snapshot({'State':{'OOMKilled':True,'ExitCode':137,'Running':False,'Error':'secret-runtime-error'}})
+        self.assertEqual({'oom_killed':True,'exit_code':137,'running':False,'error_class':'PRESENT_WITHHELD'},value)
+        self.assertNotIn('secret',json.dumps(value))
+
     def test_remote_context_is_rejected_before_any_daemon_request(self):
         calls=[]
         class RemoteContext:

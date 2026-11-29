@@ -39,6 +39,48 @@ class GateError(Exception):
     pass
 
 
+SETUP_STEPS = {'CAPABILITIES','GENERATE','PRIVATE_MODES','DISTINCT_PASSWORDS','VERIFY_PKI',
+               'COPY_READERS','EXTRACT_CLIENT','STRANGER_PKI','JAVA_STORES','PROBE_CONFIG','PROVISION_READERS'}
+
+
+def failure_metadata(args, stage, exit_code=None, timed_out=False, output='', timeout=120):
+    operations = {'context.inspect','info.--format','image.inspect','network.create','network.inspect',
+                  'network.ls','network.rm','volume.create','volume.inspect','volume.ls','volume.rm',
+                  'container.create','container.inspect','container.ls','container.start',
+                  'container.exec','container.stop','container.rm'}
+    operation='.'.join(args[:2])
+    steps=[line[7:] for line in (output.decode(errors='replace') if isinstance(output,bytes) else output or '').splitlines()
+           if line.startswith('HCSTEP:') and line[7:] in SETUP_STEPS]
+    return dict(operation=operation if operation in operations else 'OTHER',stage=stage,
+                exit_code=exit_code,timed_out=timed_out,timeout_seconds=timeout,
+                setup_step=steps[-1] if steps else None)
+
+
+class DockerFailure(GateError):
+    def __init__(self, metadata):
+        super().__init__('Docker operation failed (output withheld)')
+        self.metadata=metadata
+
+
+def runtime_policy(obj, role):
+    host=obj['HostConfig']
+    added=sorted(p.removeprefix('CAP_') for p in host.get('CapAdd') or [])
+    dropped=sorted(p.removeprefix('CAP_') for p in host.get('CapDrop') or [])
+    require(added==(['CHOWN','DAC_OVERRIDE'] if role=='setup' else []), 'unexpected capabilities')
+    require(dropped==['ALL'], 'capability drop policy mismatch')
+    require(obj['Config']['User']==('0:0' if role=='setup' else '1000:1000'), 'reader UID policy mismatch')
+    require(host['ReadonlyRootfs'] and not host['PortBindings'], 'unsafe container configuration')
+    if role=='setup': require(host['NetworkMode']=='none', 'setup networking prohibited')
+    return dict(cap_add=added,cap_drop=dropped,user=obj['Config']['User'],
+                memory_bytes=host['Memory'],readonly=host['ReadonlyRootfs'])
+
+
+def state_snapshot(obj):
+    state=obj['State']
+    return dict(oom_killed=bool(state.get('OOMKilled')),exit_code=state.get('ExitCode'),
+                running=bool(state.get('Running')),error_class='PRESENT_WITHHELD' if state.get('Error') else 'NONE')
+
+
 def require(value, message):
     if not value:
         raise GateError(message)
@@ -94,15 +136,20 @@ def verify_bundle(archive, manifest_bytes, archive_hash, manifest_hash, revision
 class Docker:
     def __init__(self, context):
         self.context = context
+        self.stage = 'PREFLIGHT'
 
     def call(self, *args, data=None, timeout=120):
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(('DOCKER_', 'COMPOSE_'))}
-        result = subprocess.run(['docker', '--context', self.context, *args],
-                                input=data, capture_output=True, text=True,
-                                timeout=timeout, env=env)
+        try:
+            result = subprocess.run(['docker', '--context', self.context, *args],
+                                    input=data, capture_output=True, text=True,
+                                    timeout=timeout, env=env)
+        except subprocess.TimeoutExpired as error:
+            raise DockerFailure(failure_metadata(args,self.stage,timed_out=True,output=error.stdout,timeout=timeout)) from None
         # Docker/helper output may contain generated secrets; never surface it.
-        require(result.returncode == 0, 'Docker operation failed (output withheld)')
+        if result.returncode != 0:
+            raise DockerFailure(failure_metadata(args,self.stage,exit_code=result.returncode,output=result.stdout,timeout=timeout))
         return result.stdout.strip()
 
     def inspect(self, kind, identifier):
@@ -142,16 +189,28 @@ class Custody:
 SETUP = r'''
 set -Eeuo pipefail
 umask 077
+step() { printf 'HCSTEP:%s\n' "$1"; }
+step CAPABILITIES
+capability_verified=false
+while read -r name bits; do
+ if [[ "$name" == CapEff: ]]; then [[ "$bits" == 0000000000000003 ]]; capability_verified=true; fi
+done < /proc/self/status
+[[ "$capability_verified" == true ]]
+step GENERATE
 bash /source/infra/history-cache/generate-local-credentials.sh /work/generated >/dev/null 2>&1
+step PRIVATE_MODES
 test "$(stat -c %a /work/generated)" = 700
 for name in app-password observer-password store-password; do
   test "$(stat -c %a /work/generated/secrets/$name)" = 600
 done
+step DISTINCT_PASSWORDS
 ! cmp -s /work/generated/secrets/app-password /work/generated/secrets/observer-password
 ! cmp -s /work/generated/secrets/app-password /work/generated/secrets/store-password
 ! cmp -s /work/generated/secrets/observer-password /work/generated/secrets/store-password
+step VERIFY_PKI
 openssl verify -CAfile /work/generated/tls/ca.crt /work/generated/tls/server.crt /work/generated/tls/observer.crt >/dev/null 2>&1
 openssl x509 -in /work/generated/tls/server.crt -noout -checkhost history-cache >/dev/null 2>&1
+step COPY_READERS
 cp /work/generated/tls/{server.crt,server.key,ca.crt,observer.crt,observer.key} /server/
 cp /work/generated/secrets/users.acl /server/history-cache-users-acl
 cp /work/generated/secrets/observer-password /server/history-cache-observer-password
@@ -163,11 +222,16 @@ cp /work/generated/tls/ca.crt /observer/
 cp /work/generated/tls/observer.crt /observer/client.pem
 cat /work/generated/tls/observer.key >> /observer/client.pem
 cp /work/generated/secrets/observer-password /observer/password
+step EXTRACT_CLIENT
 openssl pkcs12 -in /work/generated/tls/client.p12 -passin file:/work/generated/secrets/store-password -nodes -out /app/client.pem >/dev/null 2>&1
+step STRANGER_PKI
 openssl req -new -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=untrusted-synthetic -keyout /app/stranger.key -out /app/stranger.crt >/dev/null 2>&1
+step JAVA_STORES
 openssl pkcs12 -export -inkey /app/stranger.key -in /app/stranger.crt -out /app/stranger.p12 -passout file:/app/store-password >/dev/null 2>&1
 keytool -importcert -noprompt -alias stranger -storetype PKCS12 -keystore /app/wrong-trust.p12 -storepass:file /app/store-password -file /app/stranger.crt >/dev/null 2>&1
+step PROBE_CONFIG
 printf '%s\n' 'password=/credentials/password' 'storePassword=/credentials/store-password' 'client=/credentials/client.p12' 'trust=/credentials/truststore.p12' 'wrongTrust=/credentials/wrong-trust.p12' 'stranger=/credentials/stranger.p12' 'emptyClient=/credentials/truststore.p12' > /app/probe.properties
+step PROVISION_READERS
 chmod 700 /server /app /observer
 chmod 600 /server/* /app/* /observer/*
 chown -R 1000:1000 /server
@@ -269,6 +333,8 @@ def run(args):
             volumes[role] = name
 
         def container(role, image, command, mounts, uid='0:0', net='none', data=None):
+            docker.stage={'setup':'SETUP','redis':'SERVER','probe':'PYTHON_PROBE','observer-probe':'OBSERVER_PROBE',
+                          'java-probe':'JAVA_PROBE','restart-probe':'RESTART_PROBE'}[role]
             name = prefix+'-'+role
             custody.vacant('container', name)
             options = ['container','create','-i','--name',name,'--label',LABEL+'='+token,
@@ -284,8 +350,8 @@ def run(args):
             identifier = docker.call(*options,'--entrypoint',command[0],image,*command[1:])
             custody.record('container',identifier)
             inspected=docker.inspect('container',identifier)
-            require(inspected['HostConfig']['ReadonlyRootfs'] and not inspected['HostConfig']['PortBindings'], 'unsafe container configuration')
-            receipt['resources'].append({'role':role,'id':identifier,'image_id':inspected['Image']})
+            policy=runtime_policy(inspected,role)
+            receipt['resources'].append({'role':role,'id':identifier,'image_id':inspected['Image'],'policy':policy})
             if role=='redis':
                 docker.call('container','start',identifier)
             else:
@@ -368,7 +434,20 @@ with connect() as s:
         receipt['status']='PASS'
     except Exception as error:
         receipt['failure'] = str(error) if isinstance(error,GateError) else type(error).__name__
+        if isinstance(error,DockerFailure): receipt['failure_metadata']=error.metadata
+        receipt['failure_container_states']=[]
+        docker.stage='FAILURE_SNAPSHOT'
+        for kind,identifier in custody.created:
+            if kind!='container': continue
+            try:
+                obj=docker.inspect(kind,identifier)
+                require((obj['Config'].get('Labels') or {}).get(LABEL)==token,'snapshot custody mismatch')
+                receipt['failure_container_states'].append(dict(id=identifier,state=state_snapshot(obj),
+                    cap_add=obj['HostConfig'].get('CapAdd') or [],user=obj['Config']['User'],memory_bytes=obj['HostConfig']['Memory']))
+            except Exception:
+                receipt['failure_container_states'].append(dict(id=identifier,state='UNAVAILABLE'))
     finally:
+        docker.stage='CLEANUP'
         receipt['cleanup_failures']=custody.cleanup()
         receipt['cleanup_complete']=not receipt['cleanup_failures']
         if receipt['cleanup_failures']: receipt['status']='FAIL'
