@@ -25,7 +25,7 @@ def module(name, filename):
 R = module('sso_runtime_guard', 'run-acceptance.py')
 M = module('sso_manual_guard', 'manual-custody.py')
 MAINS = {'AUTH': 'auth-service', 'USER': 'user-service', 'GATEWAY': 'app-gateway', 'SMS': 'sms-sandbox'}
-FAMILIES = ('Main', 'Controller', 'Delivery', 'Evidence', 'Policy', 'Transport')
+FAMILIES = ('Main', 'Controller', 'Delivery', 'Evidence', 'Policy', 'Transport', 'Migration')
 phase = 'admission'
 role = 'NONE'
 operation = 'admission'
@@ -162,10 +162,10 @@ def run():
         for family in FAMILIES:
             need((source_classes / ('ProductionProviderAcceptance' + family + '.class')).is_file())
         for path in source_classes.glob('ProductionProviderAcceptance*.class'):
-            if re.fullmatch(r'ProductionProviderAcceptance(Main|Controller|Delivery|Evidence|Policy|Transport)(\$[^/]+)?\.class', path.name):
+            if re.fullmatch(r'ProductionProviderAcceptance(Main|Controller|Delivery|Evidence|Policy|Transport|Migration)(\$[^/]+)?\.class', path.name):
                 need(path.is_file() and not path.is_symlink() and path.stat().st_nlink == 1)
                 shutil.copyfile(path, classes / path.name)
-        need(all(re.fullmatch(r'ProductionProviderAcceptance(Main|Controller|Delivery|Evidence|Policy|Transport)(\$[^/]+)?\.class', path.name)
+        need(all(re.fullmatch(r'ProductionProviderAcceptance(Main|Controller|Delivery|Evidence|Policy|Transport|Migration)(\$[^/]+)?\.class', path.name)
             for path in classes.iterdir()))
         copy_tree(ROOT / 'auth-service/build/install/auth-service/lib', context / 'lib')
         shutil.copyfile(ROOT / 'infra/runtime/java-security.properties', context / 'java-security.properties')

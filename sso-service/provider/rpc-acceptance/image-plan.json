@@ -13,7 +13,7 @@
     "USER": "prechecked user-service installDist; root minimal packaging",
     "GATEWAY": "prechecked app-gateway installDist; root minimal packaging",
     "SMS": "prechecked sms-sandbox installDist; root minimal packaging",
-    "CONTROLLER": "external exact ProductionProviderAcceptance Main/Controller/Delivery/Evidence/Policy/Transport class families plus checked Auth libraries",
+    "CONTROLLER": "external exact ProductionProviderAcceptance Main/Controller/Delivery/Evidence/Policy/Transport/Migration class families plus checked Auth libraries",
     "DRIVER": "sso-service/provider/rpc-acceptance/Dockerfile"
   },
   "build_dependencies": {

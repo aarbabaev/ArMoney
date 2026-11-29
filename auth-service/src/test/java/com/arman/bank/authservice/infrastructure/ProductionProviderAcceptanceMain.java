@@ -91,6 +91,8 @@ public final class ProductionProviderAcceptanceMain {
     }
     public static void main(String[] args) throws Exception {
         Map<String,String> env=Map.copyOf(System.getenv());validate(env);
+        if("true".equals(env.get("AUTH_PRODUCTION_ACCEPTANCE_MIGRATION_ENABLED"))){runMigration(env);return;}
+        if(env.containsKey("AUTH_PRODUCTION_ACCEPTANCE_MIGRATION_ENABLED")&&!"false".equals(env.get("AUTH_PRODUCTION_ACCEPTANCE_MIGRATION_ENABLED")))throw new Rejected(503);
         Database database=null;ProductionProviderAcceptancePolicy policy=null;ProductionProviderAcceptanceDelivery delivery=null;ProductionProviderAcceptanceController controller=null;
         var stop=new CountDownLatch(1);var closed=new AtomicBoolean();
         var lifetime=Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().daemon(true).name("production-acceptance-lifetime").factory());
@@ -122,5 +124,16 @@ public final class ProductionProviderAcceptanceMain {
         }finally{
             lifetime.shutdownNow();if(controller!=null)controller.close();if(delivery!=null)delivery.close();if(policy!=null)policy.close();if(database!=null)database.close();
         }
+    }
+    private static void runMigration(Map<String,String> env) throws Exception {
+        var stop=new CountDownLatch(1);var closed=new AtomicBoolean();
+        var lifetime=Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().daemon(true).name("migration-acceptance-lifetime").factory());
+        try(var database=new Database(env.get("DB_URL"),env.get("DB_USER"),ProductionProviderAcceptanceTransport.required(env,"DB_PASSWORD"));
+            var migration=new ProductionProviderAcceptanceMigration.Binding(database,env);
+            var controller=new ProductionProviderAcceptanceController(env.get("AUTH_PRODUCTION_ACCEPTANCE_KEY"),env.get("AUTH_PRODUCTION_ACCEPTANCE_USERNAME"),(MigrationOperations)migration)){
+            Runnable cleanup=()->{if(!closed.compareAndSet(false,true))return;try{controller.close();}finally{try{migration.close();}finally{stop.countDown();}}};
+            Runtime.getRuntime().addShutdownHook(new Thread(cleanup,"migration-acceptance-shutdown"));
+            controller.start("0.0.0.0",8092);lifetime.schedule(cleanup,10,TimeUnit.MINUTES);stop.await();
+        }catch(Exception failure){throw new Rejected(503);}finally{lifetime.shutdownNow();}
     }
 }

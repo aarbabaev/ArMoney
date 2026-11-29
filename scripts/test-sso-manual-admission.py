@@ -77,8 +77,8 @@ class ManualAdmissionTests(unittest.TestCase):
 
     def test_builder_controller_allowlist_has_exact_six_families(self):
         builder = (ROOT / 'sso-service/provider/rpc-acceptance/build-manual.py').read_text()
-        self.assertIn("FAMILIES = ('Main', 'Controller', 'Delivery', 'Evidence', 'Policy', 'Transport')", builder)
-        self.assertIn('ProductionProviderAcceptance(Main|Controller|Delivery|Evidence|Policy|Transport)', builder)
+        self.assertIn("FAMILIES = ('Main', 'Controller', 'Delivery', 'Evidence', 'Policy', 'Transport', 'Migration')", builder)
+        self.assertIn('ProductionProviderAcceptance(Main|Controller|Delivery|Evidence|Policy|Transport|Migration)', builder)
         self.assertIn("'io.armoney.source.revision='", builder)
         self.assertIn("'io.armoney.source.sha256='", builder)
         self.assertNotIn('GITHUB_ACTIONS', builder)
