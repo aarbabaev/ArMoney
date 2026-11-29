@@ -2,6 +2,7 @@
 from pathlib import Path
 import base64
 import json
+import hashlib
 import shutil
 import subprocess
 import sys
@@ -118,6 +119,25 @@ class Bootstrap(unittest.TestCase):
             self.assertEqual(record['lastDockerFailure']['category'], 'TLS')
             self.assertFalse(record['verified'])
             self.assertNotIn('secret-marker', saved)
+
+    def test_shared_volume_archive_verification_denies_missing_or_mismatched_copy(self):
+        with tempfile.TemporaryDirectory() as temp:
+            archive = Path(temp) / 'public-image-archive'
+            archive.write_bytes(b'synthetic public image archive')
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            prefix = "$tokens=$null;$errors=$null;$ast=[System.Management.Automation.Language.Parser]::ParseFile('" + str(SCRIPT) + "',[ref]$tokens,[ref]$errors);$fn=$ast.Find({param($n)$n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-ProofArchive'},$true);Invoke-Expression $fn.Extent.Text;$calls=[Collections.Generic.List[string]]::new();$actualBytes='" + str(archive.stat().st_size) + "';$actualHash='" + digest + "  /work/dependencies.tar';$missing=$false;function Invoke-ProofDocker {param($Arguments)$calls.Add(($Arguments -join ' '));if($Arguments -contains 'load'){return};if($missing){throw 'missing copied file'};if($Arguments -contains 'stat'){$actualBytes}else{$actualHash}};"
+            for change, admitted in [('', True), ('$missing=$true;', False), ("$actualBytes='1';", False), ("$actualHash=('a'*64)+'  /work/dependencies.tar';", False)]:
+                with self.subTest(admitted=admitted, change=change):
+                    body = prefix + change + "$accepted=$false;try{Assert-ProofArchive -ArchivePath '" + str(archive) + "' -DaemonId ('a'*64);Invoke-ProofDocker -Arguments @('exec',('a'*64),'docker','load','--input','/work/dependencies.tar');$accepted=$true}catch{};"
+                    body += "if($accepted -ne $" + str(admitted).lower() + "){throw 'archive admission result wrong'};if(-not $accepted -and @($calls|Where-Object{$_ -match ' load '}).Count){throw 'load occurred before archive verification'}"
+                    self.powershell(body)
+        source = SCRIPT.read_text()
+        self.assertNotIn('/tmp/dependencies.tar', source)
+        copy = source.index('"${proofDaemon}:/work/dependencies.tar"')
+        verify = source.index('Assert-ProofArchive -ArchivePath $imageArchive')
+        load = source.index("'load', '--input', '/work/dependencies.tar'")
+        self.assertLess(copy, verify)
+        self.assertLess(verify, load)
 
 if __name__ == '__main__':
     unittest.main()

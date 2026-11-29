@@ -56,6 +56,14 @@ function Stop-ProofDockerFailure {
     $errorObject.Data['ProofDiagnostic'] = $proofLastDockerFailure.Clone()
     throw $errorObject
 }
+function Assert-ProofArchive {
+    param([string]$ArchivePath, [string]$DaemonId)
+    $expectedBytes = (Get-Item -LiteralPath $ArchivePath).Length
+    $expectedHash = (Get-FileHash -LiteralPath $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $actualBytes = Invoke-ProofDocker -Arguments @('exec', $DaemonId, 'stat', '-c', '%s', '/work/dependencies.tar')
+    $actualHash = Invoke-ProofDocker -Arguments @('exec', $DaemonId, 'sha256sum', '/work/dependencies.tar')
+    if ($actualBytes -notmatch '^[0-9]+$' -or [long]$actualBytes -ne $expectedBytes -or $actualHash -notmatch '^([a-f0-9]{64})  /work/dependencies\.tar$' -or $Matches[1] -ne $expectedHash) { throw 'Copied public image archive verification failed.' }
+}
 function Invoke-ProofDocker {
     param([string[]]$Arguments, [int]$Seconds = 120, [switch]$Cleanup)
     if ($Arguments[0] -eq 'compose') { Assert-ProofComposeFrozen }
@@ -237,9 +245,10 @@ try {
     $inner = Invoke-ProofDocker -Arguments @('exec', $proofDaemon, 'docker', '--host=unix:///run/inner-docker/docker.sock', 'info', '--format', '{{json .}}') | ConvertFrom-Json
     if (-not $inner.ID -or $inner.Containers -ne 0 -or $inner.Labels -notcontains "io.armoney.saga-proof=$Project") { throw 'Fresh owned inner daemon required.' }
     Set-ProofPhase 'ARCHIVE_COPY'
-    Invoke-ProofDocker -Arguments @('cp', $imageArchive, "${proofDaemon}:/tmp/dependencies.tar") -Seconds 1200 | Out-Null
+    Invoke-ProofDocker -Arguments @('cp', $imageArchive, "${proofDaemon}:/work/dependencies.tar") -Seconds 1200 | Out-Null
+    Assert-ProofArchive -ArchivePath $imageArchive -DaemonId $proofDaemon
     Set-ProofPhase 'ARCHIVE_LOAD'
-    Invoke-ProofDocker -Arguments @('exec', $proofDaemon, 'docker', '--host=unix:///run/inner-docker/docker.sock', 'load', '--input', '/tmp/dependencies.tar') -Seconds 1200 | Out-Null
+    Invoke-ProofDocker -Arguments @('exec', $proofDaemon, 'docker', '--host=unix:///run/inner-docker/docker.sock', 'load', '--input', '/work/dependencies.tar') -Seconds 1200 | Out-Null
     foreach ($pin in $pins) {
         $innerImage = $null
         try { $innerImage = @(Invoke-ProofDocker -Arguments @('exec', $proofDaemon, 'docker', '--host=unix:///run/inner-docker/docker.sock', 'image', 'inspect', $pin) | ConvertFrom-Json)[0] } catch { }
