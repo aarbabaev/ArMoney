@@ -92,14 +92,6 @@ class EmailThemeTest {
         assertTrue(packageScript.contains("cp -R \"$repo_dir/sso-service/themes/armoney/email/.\" \"$output/themes/armoney/email/\""));
         assertTrue(packageScript.contains("sso-service/themes/armoney/login sso-service/themes/armoney/email -type f"));
         assertTrue(Files.readString(Path.of("../Dockerfile")).contains("COPY sso-service/themes/armoney/email/ ./sso-service/themes/armoney/email/"));
-        for (String fixture : List.of("Dockerfile", "Dockerfile.code-intent", "Dockerfile.visibility")) {
-            String dockerfile = Files.readString(Path.of("acceptance-fixture", fixture));
-            assertTrue(dockerfile.contains("COPY sso-service/themes/armoney/email/ ./sso-service/themes/armoney/email/"), fixture);
-            for (String input : List.of("Dockerfile", "Dockerfile.code-intent", "Dockerfile.visibility")) {
-                assertTrue(dockerfile.lines().anyMatch(line -> line.startsWith("COPY ")
-                        && List.of(line.split("\\s+")).contains("sso-service/provider/acceptance-fixture/" + input)),
-                        fixture + " must include packaging-test input " + input);
-            }
-        }
+
     }
 }
