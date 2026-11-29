@@ -30,12 +30,32 @@ $proofComposeSha = (Get-FileHash -LiteralPath $proofComposePath -Algorithm SHA25
 $proofDaemonImage = $null
 $proofCleanupErrors = [Collections.Generic.List[string]]::new()
 $proofReportsSaved = $false
+$proofPhase = 'PREFLIGHT'
+$proofLastDockerFailure = $null
+$proofOriginalDiagnostic = $null
 $proofOldProject = $env:SAGA_PROOF_PROJECT
 $proofOldRevision = $env:SAGA_PROOF_REVISION
 $env:SAGA_PROOF_PROJECT = $Project
 $env:SAGA_PROOF_REVISION = $Revision
 $proofCompose = @('compose', '--project-name', $Project, '--env-file', (Join-Path $proofOutput 'empty.env'), '-f', (Join-Path $PSScriptRoot 'compose.saga-proof.yaml'))
 
+function Set-ProofPhase {
+    param([ValidateSet('PREFLIGHT','SOURCE_BUNDLE','DEPENDENCY_INSPECT','ARCHIVE_SAVE','DAEMON_CREATE','DAEMON_START','INNER_READY','ARCHIVE_COPY','ARCHIVE_LOAD','PULL_POSTGRES','PULL_CURL','PULL_NETADMIN','PULL_JRE','PULL_KAFKA','RUNNER_CREATE','BUNDLE_COPY','RUNNER_START','ACCEPTANCE','REPORT_COPY','CLEANUP')][string]$Phase)
+    $script:proofPhase = $Phase
+    Write-Host "Saga proof phase: $Phase"
+}
+function Stop-ProofDockerFailure {
+    param([string]$Operation, [int]$ExitCode, [string]$PrivateStderr)
+    $verb = if ($Operation -in @('compose','container','volume','network','image','start','exec','cp','inspect','stop','rm')) { $Operation } else { 'OTHER' }
+    $category = 'UNKNOWN'
+    foreach ($item in @(@('TLS','(?i)x509|certificate|tls handshake'), @('NETWORK','(?i)connection refused|network is unreachable|no such host|timeout|timed out|unexpected EOF'), @('MANIFEST','(?i)manifest unknown|no matching manifest|not found'), @('ARCHIVE','(?i)invalid tar|archive|invalid checksum|unexpected end'), @('SOCKET','(?i)cannot connect to the docker daemon|docker.sock|is the docker daemon running'), @('PERMISSION','(?i)permission denied|access is denied|operation not permitted'))) {
+        if ($PrivateStderr -match $item[1]) { $category = $item[0]; break }
+    }
+    $script:proofLastDockerFailure = @{ phase=$proofPhase; operation=$verb; exitCode=$ExitCode; category=$category }
+    $errorObject = [InvalidOperationException]::new('Proof Docker operation failed; raw diagnostics withheld.')
+    $errorObject.Data['ProofDiagnostic'] = $proofLastDockerFailure.Clone()
+    throw $errorObject
+}
 function Invoke-ProofDocker {
     param([string[]]$Arguments, [int]$Seconds = 120, [switch]$Cleanup)
     if ($Arguments[0] -eq 'compose') { Assert-ProofComposeFrozen }
@@ -61,9 +81,9 @@ function Invoke-ProofDocker {
     $process = [Diagnostics.Process]::Start($info)
     $stdout = $process.StandardOutput.ReadToEndAsync()
     $stderr = $process.StandardError.ReadToEndAsync()
-    if (-not $process.WaitForExit($Seconds * 1000)) { $process.Kill($true); throw 'Bounded Docker operation timed out.' }
-    $null = $stderr.GetAwaiter().GetResult()
-    if ($process.ExitCode -ne 0) { throw 'Proof Docker operation failed; raw diagnostics withheld.' }
+    if (-not $process.WaitForExit($Seconds * 1000)) { $process.Kill($true); Stop-ProofDockerFailure -Operation $Arguments[0] -ExitCode -1 -PrivateStderr 'timed out' }
+    $privateError = $stderr.GetAwaiter().GetResult()
+    if ($process.ExitCode -ne 0) { Stop-ProofDockerFailure -Operation $Arguments[0] -ExitCode $process.ExitCode -PrivateStderr $privateError }
     return $stdout.GetAwaiter().GetResult().Trim()
 }
 function Assert-ProofComposeFrozen {
@@ -147,14 +167,17 @@ function Capture-ProofInventory {
     }
 }
 function Invoke-ProofCleanup {
+    Set-ProofPhase 'CLEANUP'
     try { Capture-ProofInventory -OwnershipOnly } catch { $proofCleanupErrors.Add('INVENTORY_REFUSED'); return }
     if ($proofRunner) {
         try { Invoke-ProofDocker -Arguments @('stop', '--time', '65', $proofRunner) -Seconds 80 -Cleanup | Out-Null } catch { $proofCleanupErrors.Add('RUNNER_STOP_FAILED') }
         try {
+            Set-ProofPhase 'REPORT_COPY'
             Invoke-ProofDocker -Arguments @('cp', "${proofRunner}:/artifacts/saga-ci", (Join-Path $proofOutput 'reports')) -Seconds 120 -Cleanup | Out-Null
             $script:proofReportsSaved = $true
         } catch { $proofCleanupErrors.Add('REPORTS_UNAVAILABLE') }
     } else { $proofCleanupErrors.Add('REPORTS_UNAVAILABLE') }
+    Set-ProofPhase 'CLEANUP'
     if ($proofDaemon) {
         try { Invoke-ProofDocker -Arguments @('stop', '--time', '15', $proofDaemon) -Seconds 30 -Cleanup | Out-Null } catch { $proofCleanupErrors.Add('DAEMON_STOP_FAILED') }
     }
@@ -175,6 +198,7 @@ try {
     New-Item -ItemType Directory -Path $proofOutput | Out-Null
     [IO.File]::WriteAllText((Join-Path $proofOutput 'empty.env'), '')
     Assert-ProofCollisionFree
+    Set-ProofPhase 'SOURCE_BUNDLE'
     $proofBundle = Join-Path $proofOutput 'source.bundle'
     & git -C $proofRoot bundle create $proofBundle HEAD
     if ($LASTEXITCODE -ne 0) { throw 'Committed source bundle failed.' }
@@ -185,6 +209,7 @@ try {
         'eclipse-temurin@sha256:ccbad9e7cb84c27092b12c40a4143e5733e050db9c3784d84f632dcf423fb2ef',
         'apache/kafka:4.3.1@sha256:77e3df9054047a88b520d0cc46e16696d3b22022e1d580aeccd2632df6532837'
     )
+    Set-ProofPhase 'DEPENDENCY_INSPECT'
     foreach ($pin in $pins) {
         $row = @(Invoke-ProofDocker -Arguments @('image', 'inspect', $pin) | ConvertFrom-Json)[0]
         if ($row.Os -ne 'linux' -or $row.Architecture -ne 'amd64' -or $row.RepoDigests -notcontains ($pin -replace ':4.3.1@', '@')) { throw 'Preprovisioned immutable dependency rejected.' }
@@ -194,12 +219,16 @@ try {
     $row = @(Invoke-ProofDocker -Arguments @('image', 'inspect', $runnerImage) | ConvertFrom-Json)[0]
     if ($row.Id -ne $runnerImage -or $row.Os -ne 'linux' -or $row.Architecture -ne 'amd64') { throw 'Runner identity differs.' }
     $imageArchive = Join-Path $proofOutput 'dependencies.tar'
+    Set-ProofPhase 'ARCHIVE_SAVE'
     Invoke-ProofDocker -Arguments (@('image', 'save', '--output', $imageArchive) + $pins) -Seconds 1200 | Out-Null
     $proofOwned = $true
+    Set-ProofPhase 'DAEMON_CREATE'
     Invoke-ProofDocker -Arguments ($proofCompose + @('create', '--no-build', 'daemon')) -Seconds 240 | Out-Null
     Capture-ProofInventory
     if ($proofDaemon -notmatch '^[a-f0-9]{64}$') { throw 'Daemon container identity unavailable.' }
+    Set-ProofPhase 'DAEMON_START'
     Invoke-ProofDocker -Arguments @('start', $proofDaemon) | Out-Null
+    Set-ProofPhase 'INNER_READY'
     $daemonReady = $false
     for ($attempt = 0; $attempt -lt 36; $attempt++) {
         try { Invoke-ProofDocker -Arguments @('exec', $proofDaemon, 'docker', '--host=unix:///run/inner-docker/docker.sock', 'info') | Out-Null; $daemonReady = $true; break } catch { Start-Sleep -Seconds 5 }
@@ -207,13 +236,17 @@ try {
     if (-not $daemonReady) { throw 'Owned daemon did not become ready.' }
     $inner = Invoke-ProofDocker -Arguments @('exec', $proofDaemon, 'docker', '--host=unix:///run/inner-docker/docker.sock', 'info', '--format', '{{json .}}') | ConvertFrom-Json
     if (-not $inner.ID -or $inner.Containers -ne 0 -or $inner.Labels -notcontains "io.armoney.saga-proof=$Project") { throw 'Fresh owned inner daemon required.' }
+    Set-ProofPhase 'ARCHIVE_COPY'
     Invoke-ProofDocker -Arguments @('cp', $imageArchive, "${proofDaemon}:/tmp/dependencies.tar") -Seconds 1200 | Out-Null
+    Set-ProofPhase 'ARCHIVE_LOAD'
     Invoke-ProofDocker -Arguments @('exec', $proofDaemon, 'docker', '--host=unix:///run/inner-docker/docker.sock', 'load', '--input', '/tmp/dependencies.tar') -Seconds 1200 | Out-Null
     foreach ($pin in $pins) {
         $innerImage = $null
         try { $innerImage = @(Invoke-ProofDocker -Arguments @('exec', $proofDaemon, 'docker', '--host=unix:///run/inner-docker/docker.sock', 'image', 'inspect', $pin) | ConvertFrom-Json)[0] } catch { }
         $expectedDigest = $pin -replace ':4.3.1@', '@'
         if (-not $innerImage -or $innerImage.RepoDigests -notcontains $expectedDigest) {
+            $pullPhase = if ($pin.StartsWith('postgres@')) { 'PULL_POSTGRES' } elseif ($pin.StartsWith('curlimages/')) { 'PULL_CURL' } elseif ($pin.StartsWith('docker@')) { 'PULL_NETADMIN' } elseif ($pin.StartsWith('eclipse-temurin@')) { 'PULL_JRE' } else { 'PULL_KAFKA' }
+            Set-ProofPhase $pullPhase
             # Save/load may omit repository-digest metadata. Restore it only by
             # the approved immutable reference inside this verified fresh daemon.
             Invoke-ProofDocker -Arguments @('exec', $proofDaemon, 'docker', '--host=unix:///run/inner-docker/docker.sock', 'pull', '--quiet', $pin) -Seconds 1200 | Out-Null
@@ -221,9 +254,11 @@ try {
         }
         if ($innerImage.RepoDigests -notcontains $expectedDigest -or $innerImage.Os -ne 'linux' -or $innerImage.Architecture -ne 'amd64') { throw 'Inner immutable dependency admission failed.' }
     }
+    Set-ProofPhase 'RUNNER_CREATE'
     Invoke-ProofDocker -Arguments ($proofCompose + @('create', '--no-build', 'runner')) | Out-Null
     Capture-ProofInventory
     if ($proofRunner -notmatch '^[a-f0-9]{64}$') { throw 'Runner container identity unavailable.' }
+    Set-ProofPhase 'BUNDLE_COPY'
     Invoke-ProofDocker -Arguments @('cp', $proofBundle, "${proofRunner}:/work/source.bundle") | Out-Null
     foreach ($kind in @('volume', 'network')) {
         $expectedNames = if ($kind -eq 'volume') { @('proof-data', 'proof-socket', 'proof-workspace', 'proof-artifacts') | ForEach-Object { "${Project}_$_" } } else { @("${Project}_default") }
@@ -235,17 +270,24 @@ try {
         }
     }
     @{ project=$Project; revision=$Revision; composeSha256=$proofComposeSha; controllerSha256=(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash; bundleSha256=(Get-FileHash -LiteralPath $proofBundle -Algorithm SHA256).Hash; daemonContainer=$proofDaemon; runnerContainer=$proofRunner; innerDaemon=$inner.ID; githubCiGreen=$false; resources=$proofResources } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $proofOutput 'custody.json')
+    Set-ProofPhase 'RUNNER_START'
     Invoke-ProofDocker -Arguments @('start', $proofRunner) | Out-Null
+    Set-ProofPhase 'ACCEPTANCE'
     while ($true) {
         $state = Invoke-ProofDocker -Arguments @('inspect', '--format', '{{json .State}}', $proofRunner) | ConvertFrom-Json
         if (-not $state.Running) { if ($state.ExitCode -ne 0) { throw 'Manual Saga proof failed; inspect sanitized reports.' }; break }
         Start-Sleep -Seconds 5
     }
-} catch { $proofFailure = $_; }
+} catch {
+    $proofFailure = $_
+    $proofOriginalDiagnostic = if ($_.Exception.Data.Contains('ProofDiagnostic')) { $_.Exception.Data['ProofDiagnostic'] } else { @{ phase=$proofPhase; operation='OTHER'; exitCode=$null; category='GUARD_OR_CONTROLLER' } }
+}
 finally {
     if ($proofOwned) {
         Invoke-ProofCleanup
-        @{ project=$Project; revision=$Revision; originalFailure=[bool]$proofFailure; composeSha256=$proofComposeSha; reportsSaved=$proofReportsSaved; cleanupErrors=@($proofCleanupErrors); daemonContainer=$proofDaemon; runnerContainer=$proofRunner; resources=$proofResources; verified=($null -eq $proofFailure -and $proofReportsSaved -and $proofCleanupErrors.Count -eq 0); githubCiGreen=$false } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $proofOutput 'cleanup-receipt.json')
+    }
+    if (Test-Path -LiteralPath $proofOutput -PathType Container) {
+        @{ project=$Project; revision=$Revision; originalFailure=[bool]$proofFailure; failureMetadata=$proofOriginalDiagnostic; lastPhase=$proofPhase; lastDockerFailure=$proofLastDockerFailure; composeSha256=$proofComposeSha; reportsSaved=$proofReportsSaved; cleanupErrors=@($proofCleanupErrors); daemonContainer=$proofDaemon; runnerContainer=$proofRunner; resources=$proofResources; verified=($null -eq $proofFailure -and $proofReportsSaved -and $proofCleanupErrors.Count -eq 0); githubCiGreen=$false } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $proofOutput 'cleanup-receipt.json')
     }
     $env:SAGA_PROOF_PROJECT = $proofOldProject
     $env:SAGA_PROOF_REVISION = $proofOldRevision

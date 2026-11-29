@@ -4,6 +4,7 @@ import base64
 import json
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -56,7 +57,7 @@ class Bootstrap(unittest.TestCase):
         self.assertIn('controllerSha256=', source)
 
     def cleanup_harness(self):
-        return "$tokens=$null;$errors=$null;$ast=[System.Management.Automation.Language.Parser]::ParseFile('" + str(SCRIPT) + "',[ref]$tokens,[ref]$errors);foreach($name in @('Capture-ProofInventory','Invoke-ProofCleanup')){$fn=$ast.Find({param($n)$n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true);Invoke-Expression $fn.Extent.Text};$Project='armoney-saga-proof-'+('b'*32);$script:proofDaemon='a'*64;$script:proofRunner='c'*64;$proofOutput=[IO.Path]::GetTempPath();$proofResources=@{};$proofCleanupErrors=[Collections.Generic.List[string]]::new();$script:proofReportsSaved=$false;$calls=[Collections.Generic.List[string]]::new();function Read-ProofRows {param($Kind) if($Kind -eq 'container'){foreach($role in @('daemon','runner')){@{Id=$(if($role -eq 'daemon'){'a'*64}else{'c'*64});Name=\"/${Project}-${role}-1\";Config=@{Labels=@{'com.docker.compose.service'=$role;'io.armoney.saga-proof'=$Project}}}}}elseif($Kind -eq 'volume'){@{Name=\"${Project}_proof-data\";CreatedAt='synthetic';Labels=@{'io.armoney.saga-proof'=$Project}}}};function Invoke-ProofDocker {param($Arguments,$Seconds,[switch]$Cleanup)$calls.Add(($Arguments -join ' '));if($Arguments[0] -eq 'cp'){throw 'missing reports'}};"
+        return "$tokens=$null;$errors=$null;$ast=[System.Management.Automation.Language.Parser]::ParseFile('" + str(SCRIPT) + "',[ref]$tokens,[ref]$errors);foreach($name in @('Set-ProofPhase','Capture-ProofInventory','Invoke-ProofCleanup')){$fn=$ast.Find({param($n)$n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true);Invoke-Expression $fn.Extent.Text};$Project='armoney-saga-proof-'+('b'*32);$script:proofDaemon='a'*64;$script:proofRunner='c'*64;$proofOutput=[IO.Path]::GetTempPath();$proofResources=@{};$proofCleanupErrors=[Collections.Generic.List[string]]::new();$script:proofReportsSaved=$false;$calls=[Collections.Generic.List[string]]::new();function Read-ProofRows {param($Kind) if($Kind -eq 'container'){foreach($role in @('daemon','runner')){@{Id=$(if($role -eq 'daemon'){'a'*64}else{'c'*64});Name=\"/${Project}-${role}-1\";Config=@{Labels=@{'com.docker.compose.service'=$role;'io.armoney.saga-proof'=$Project}}}}}elseif($Kind -eq 'volume'){@{Name=\"${Project}_proof-data\";CreatedAt='synthetic';Labels=@{'io.armoney.saga-proof'=$Project}}}};function Invoke-ProofDocker {param($Arguments,$Seconds,[switch]$Cleanup)$calls.Add(($Arguments -join ' '));if($Arguments[0] -eq 'cp'){throw 'missing reports'}};"
 
     def test_missing_reports_still_stops_and_removes_exact_owned_resources(self):
         self.powershell(self.cleanup_harness() + "Invoke-ProofCleanup;if($proofReportsSaved){throw 'report failure promoted'};if($proofCleanupErrors -notcontains 'REPORTS_UNAVAILABLE'){throw 'report absence hidden'};if($calls -notcontains ('stop --time 15 '+('a'*64))){throw 'daemon stop skipped'};if($calls -notcontains ('rm '+('a'*64)) -or $calls -notcontains ('rm '+('c'*64))){throw 'container cleanup skipped'};if($calls -notcontains ('volume rm '+$Project+'_proof-data')){throw 'volume cleanup skipped'}")
@@ -103,6 +104,20 @@ class Bootstrap(unittest.TestCase):
             file = Path(temp) / 'config'
             file.write_text('changed')
             self.powershell("$tokens=$null;$errors=$null;$ast=[System.Management.Automation.Language.Parser]::ParseFile('" + str(SCRIPT) + "',[ref]$tokens,[ref]$errors);$fn=$ast.Find({param($n)$n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-ProofComposeFrozen'},$true);Invoke-Expression $fn.Extent.Text;$proofComposePath='" + str(file) + "';$proofComposeSha='wrong';$rejected=$false;try{Assert-ProofComposeFrozen}catch{$rejected=$true};if(-not $rejected){throw 'changed config admitted'}")
+
+    def test_actual_nonzero_process_preserves_sanitized_stage_and_exit_code(self):
+        with tempfile.TemporaryDirectory() as temp:
+            receipt = Path(temp) / 'failure.json'
+            command = "$tokens=$null;$errors=$null;$ast=[System.Management.Automation.Language.Parser]::ParseFile('" + str(SCRIPT) + "',[ref]$tokens,[ref]$errors);foreach($name in @('Stop-ProofDockerFailure','Invoke-ProofDocker')){$fn=$ast.Find({param($n)$n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true);$definition=$fn.Extent.Text.Replace(\"[Diagnostics.ProcessStartInfo]::new('docker')\",\"[Diagnostics.ProcessStartInfo]::new('" + sys.executable + "')\");Invoke-Expression $definition};$proofDeadline=[DateTime]::UtcNow.AddMinutes(1);$proofPhase='ARCHIVE_LOAD';try{Invoke-ProofDocker -Arguments @('image','inspect');throw 'nonzero child admitted'}catch{if(-not $_.Exception.Data.Contains('ProofDiagnostic')){throw};$original=$_.Exception.Data['ProofDiagnostic']};try{Stop-ProofDockerFailure cp 37 'x509 secret-marker-private.example'}catch{};@{failureMetadata=$original;lastDockerFailure=$proofLastDockerFailure;verified=$false}|ConvertTo-Json|Set-Content -LiteralPath '" + str(receipt) + "'"
+            self.powershell(command)
+            saved = receipt.read_text(encoding='utf-8-sig')
+            record = json.loads(saved)
+            self.assertEqual(record['failureMetadata']['phase'], 'ARCHIVE_LOAD')
+            self.assertEqual(record['failureMetadata']['operation'], 'image')
+            self.assertNotEqual(record['failureMetadata']['exitCode'], 0)
+            self.assertEqual(record['lastDockerFailure']['category'], 'TLS')
+            self.assertFalse(record['verified'])
+            self.assertNotIn('secret-marker', saved)
 
 if __name__ == '__main__':
     unittest.main()
