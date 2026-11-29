@@ -24,6 +24,7 @@ services:
     entrypoint: [/bin/bash]
     command: [-lc, 'mkdir -p /artifacts/sso-proof && git clone --no-checkout /work/source.bundle /work/ArMoney/ArMoney && cd /work/ArMoney/ArMoney && git checkout --detach "$$SSO_PROOF_REVISION" && test -z "$$(git status --porcelain --untracked-files=all)" && test -f scripts/run-sso-proof.sh && bash scripts/run-sso-proof.sh']
     environment:
+      SSO_PROOF_MODE: ${SSO_PROOF_MODE:-Baseline}
       CI: 'true'
       ARMONEY_DISPOSABLE_CI: 'true'
       ARMONEY_SSO_ACCEPTANCE_ISOLATED: 'true'

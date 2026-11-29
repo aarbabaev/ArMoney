@@ -19,6 +19,10 @@ if POWERSHELL and POWERSHELL.lower().endswith('.exe') and os.name == 'posix':
 
 @unittest.skipUnless(POWERSHELL, 'PowerShell 7 is required for the Windows host admission contract')
 class BootstrapTests(unittest.TestCase):
+    def test_summary_rejects_cross_mode_flags_and_unrequested_packaged_phases(self):
+        prefix="$t=$null;$e=$null;$ast=[Management.Automation.Language.Parser]::ParseFile('"+str(SCRIPT)+"',[ref]$t,[ref]$e);$fn=$ast.Find({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-ProofSummary'},$true);Invoke-Expression $fn.Extent.Text;$Mode='Baseline';$Revision='a'*40;$proofSourceArchiveSha='b'*64;$summary=[pscustomobject]@{mode='Baseline';purpose='baseline-sso-rpc';status='scoped_passed';phase='complete';source_revision=$Revision;source_archive_sha256=$proofSourceArchiveSha;github_ci_green=$false;whole_issue_complete=$false;cleanup_verified=$true;baseline_verified=$true;packaged_verified=$false;packaged_acceptance=@()};"
+        self.powershell(prefix+"if(-not (Test-ProofSummary $summary)){throw 'default baseline rejected'};$Mode='Packaged';if(Test-ProofSummary $summary){throw 'baseline promoted'};$summary.mode='Packaged';$summary.purpose='packaged-sso-rpc';$summary.status='packaged_scoped_passed';$summary.packaged_verified=$true;$summary.packaged_acceptance=@('sso_packaged_setup','sso_packaged_lifecycle','sso_packaged_natural_expiry','sso_packaged_removal')|ForEach-Object{[pscustomobject]@{phase=$_}};if(-not (Test-ProofSummary $summary)){throw 'explicit packaged rejected'};$summary.cleanup_verified=$false;if(Test-ProofSummary $summary){throw 'cleanup failure promoted'};$summary.cleanup_verified=$true;$Mode='Baseline';if(Test-ProofSummary $summary){throw 'packaged scope accepted as baseline'}")
+
     def powershell(self, body):
         completed = subprocess.run([POWERSHELL, '-NoProfile', '-NonInteractive', '-EncodedCommand', base64.b64encode((body + '; exit 0').encode('utf-16le')).decode('ascii')], capture_output=True, text=True, timeout=20)
         self.assertEqual(completed.returncode, 0, 'PowerShell offline guard failed: ' + completed.stderr + completed.stdout)

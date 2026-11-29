@@ -19,7 +19,8 @@ import time
 HOST = 'unix:///run/inner-docker/docker.sock'
 FILE = Path('/work/sso-proof-custody.json')
 RUNNER = 'sha256:7cf4aea277ca4c4710b769b39aa91dac34d51c313cfddc0065d76acc718b7460'
-FIELDS = {'version', 'execution_kind', 'project', 'acceptance_project', 'source_revision', 'source_archive_sha256',
+MODES={'Baseline':'baseline-sso-rpc','Packaged':'packaged-sso-rpc'}
+FIELDS = {'mode','purpose','version', 'execution_kind', 'project', 'acceptance_project', 'source_revision', 'source_archive_sha256',
     'compose_sha256', 'controller_sha256', 'source_bundle_sha256', 'daemon_container', 'runner_container',
     'daemon_image', 'runner_image', 'inner_daemon_id', 'docker_host', 'initial_empty', 'expires_at', 'github_ci_green'}
 
@@ -64,6 +65,8 @@ def live_info():
 
 def validate(data, environment, root, source, info, initial=False, now=None):
     need(type(data) is dict and set(data) == FIELDS and type(data['version']) is int and data['version'] == 1)
+    mode=environment.get('SSO_PROOF_MODE','Baseline')
+    need(mode in MODES and data['mode']==mode and data['purpose']==MODES[mode])
     need(data['execution_kind'] == 'manual-owned-dind' and data['github_ci_green'] is False and data['initial_empty'] is True)
     need(environment.get('CI') == 'true' and environment.get('ARMONEY_DISPOSABLE_CI') == 'true'
         and environment.get('ARMONEY_SSO_ACCEPTANCE_ISOLATED') == 'true'

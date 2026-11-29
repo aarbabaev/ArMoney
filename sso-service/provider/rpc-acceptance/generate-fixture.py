@@ -67,7 +67,8 @@ def properties(values):
     return ''.join(key + '=' + value + '\n' for key, value in sorted(values.items())).encode('ascii')
 
 
-def material(receipt):
+def material(receipt, *, packaged_tls=False):
+    require(type(packaged_tls) is bool)
     image_receipts(receipt)
     receipts = receipt['roles']
     plan = strict((HERE / 'image-plan.json').read_bytes())
@@ -197,17 +198,45 @@ def material(receipt):
             'production-controller': injected('production-controller',**{'http-trust.args':'production-controller-http-trust.args'}), 'acceptance-edge': {'Caddyfile': 'Caddyfile', 'server.crt': 'edge.crt', 'server.key': 'edge.key'},
             'tools': {'provision.json': 'provision.json', 'acceptance.json': 'acceptance.json', 'migration.json': 'migration.json', 'login-notice.json':'login-notice.json','smtp-sink.crt':'smtp-sink.crt','smtp-sink.key':'smtp-sink.key', 'control.key': 'control.key', 'ca.crt': 'ca.crt'}}}
     output['manifest.json'] = json.dumps(manifest, separators=(',', ':')).encode('ascii')
+    if packaged_tls:
+        # A second native identity is registered through real public forms later.
+        # This private plan contains credentials only, never a banking bearer.
+        victim=dict(strict(base['acceptance.json']))
+        victim.update(username='+971501234569',email='packaged-victim@fixture.test',password=fresh(),
+            first_name='Packaged',last_name='Victim')
+        require(victim['username'] not in (target['username'],strict(base['acceptance.json'])['username'])
+            and victim['email'] not in (target['email'],strict(base['acceptance.json'])['email']))
+        output['packaged-victim.json']=json.dumps(victim,separators=(',',':')).encode('ascii')
+        victim_controller=dict(controller,AUTH_PRODUCTION_ACCEPTANCE_USERNAME=victim['username'],
+            AUTH_PRODUCTION_ACCEPTANCE_EMAIL=victim['email'])
+        output['controller-packaged.env']=B.env_bytes(victim_controller)
+        manifest['packaged_victim']={'configuration':'packaged-victim.json','controller_environment':'controller-packaged.env'}
+        manifest['inject']['tools']['packaged-victim.json']='packaged-victim.json'
+        additional={'ca_password':fresh(),'store_password':fresh(),'trust_password':fresh()}
+        output['.packaged-pki.properties']=properties(additional)
+        modes={}
+        for mode in ('TRUSTED','MISSING_CLIENT_CERT','UNTRUSTED_CLIENT_CERT','WRONG_HOSTNAME'):
+            untrusted=mode=='UNTRUSTED_CLIENT_CERT'
+            filename='packaged-tls-'+mode+'.properties'
+            output[filename]=properties({'mode':mode,
+                'trust_password':additional['trust_password'] if untrusted else passwords['rpc-probe.trust_password'],
+                'key_password':additional['store_password'] if untrusted else passwords['rpc-probe.store_password']})
+            modes[mode]={'packaged-tls.properties':filename,
+                'trust.p12':'packaged-untrusted-trust.p12' if untrusted else 'rpc-probe-trust.p12',
+                'key.p12':'packaged-untrusted-key.p12' if untrusted else 'rpc-probe-key.p12'}
+        manifest['packaged_tls_modes']=modes
+        output['manifest.json']=json.dumps(manifest,separators=(',',':')).encode('ascii')
     return output
 
 
-def create(directory, receipts, distribution, java):
+def create(directory, receipts, distribution, java, *, packaged_tls=False):
     global checkpoint
     checkpoint='bundle_directory'
     require(directory.is_absolute() and distribution.is_absolute() and java.is_absolute())
     root = B.private_directory(str(directory))
     try:
         checkpoint='material'
-        generated=material(receipts)
+        generated=material(receipts,packaged_tls=packaged_tls)
         checkpoint='bundle_write'
         for name, raw in generated.items():
             require(re.fullmatch(r'[A-Za-z0-9_.-]{1,100}', name) is not None and len(raw) <= 131072)
@@ -227,6 +256,12 @@ def create(directory, receipts, distribution, java):
         'com.arman.bank.sso.acceptance.FixtureKeyStores', str(directory / '.pki.properties')],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=240, check=False)
     require(result.returncode == 0)
+    if packaged_tls:
+        checkpoint='packaged_negative_pki'
+        result=subprocess.run([str(java),'-cp',str(distribution/'lib/*'),
+            'com.arman.bank.sso.acceptance.PackagedUntrustedKeyStores',str(directory/'.packaged-pki.properties')],
+            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=240,check=False)
+        require(result.returncode==0)
     return directory / 'manifest.json'
 
 
@@ -236,6 +271,7 @@ def main():
     parser.add_argument('--images', required=True)
     parser.add_argument('--directory', required=True)
     parser.add_argument('--distribution', required=True)
+    parser.add_argument('--packaged-tls',action='store_true')
     args = parser.parse_args()
     try:
         require(os.name == 'posix' and os.environ.get('CI') == 'true' and os.environ.get('ARMONEY_DISPOSABLE_CI') == 'true')
@@ -248,7 +284,7 @@ def main():
         checkpoint='source_custody'
         revision, archive = guard.current_source()
         require(roles['source_revision'] == revision and roles['source_archive_sha256'] == archive)
-        create(Path(args.directory), roles, Path(args.distribution), Path(os.environ['JAVA_HOME']) / 'bin/java')
+        create(Path(args.directory), roles, Path(args.distribution), Path(os.environ['JAVA_HOME']) / 'bin/java',packaged_tls=args.packaged_tls)
         print(json.dumps({'phase': 'synthetic_rpc_bundle', 'status': 'generated',
             'source_revision': revision, 'source_archive_sha256': archive}, separators=(',', ':')))
         return 0

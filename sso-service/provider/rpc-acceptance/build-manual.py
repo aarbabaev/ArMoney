@@ -45,9 +45,9 @@ def checkpoint(next_phase, next_role, next_operation):
 def failed(error):
     # Never serialize exception messages, subprocess arguments, output or environment.
     metadata = error.metadata if isinstance(error, R.CommandFailure) else {}
-    safe = {key: metadata[key] for key in ('exit_code', 'timeout', 'output_overflow', 'incomplete_stream', 'build_failure_category', 'build_failure_stage', 'child_receipts') if key in metadata}
+    safe = {key: metadata[key] for key in ('exit_code', 'timeout', 'output_overflow', 'incomplete_stream', 'build_failure_category', 'build_failure_stage', 'child_receipts','validated_success_receipts') if key in metadata}
     safe['exception_class'] = type(error).__name__ if type(error).__module__ in ('builtins', R.__name__) else 'OtherException'
-    result.update(status='not_verified', phase=phase, role=role, operation=operation, failure=safe)
+    result.update(status='not_verified',cleanup_verified=False,baseline_verified=False,packaged_verified=False,whole_issue_complete=False,phase=phase, role=role, operation=operation, failure=safe)
     if report is not None:
         report.write_text(json.dumps(result, separators=(',', ':')))
         report.chmod(0o600)
@@ -86,6 +86,29 @@ def check_source(expected):
     need(R.current_source() == expected)
 
 
+PACKAGED_PHASES=('sso_packaged_setup','sso_packaged_lifecycle','sso_packaged_natural_expiry','sso_packaged_removal')
+
+def acceptance_arguments(mode,receipt_path,distribution):
+    need(mode in M.MODES)
+    return ['bash','scripts/run-sso-rpc-acceptance.sh',str(receipt_path),str(distribution)]+(['--packaged'] if mode=='Packaged' else [])
+
+def validate_acceptance(raw,context):
+    expected=['sso_rpc_acceptance']+(list(PACKAGED_PHASES) if context['packaged'] else [])
+    observed=[]
+    for line in raw.splitlines():
+        need(len(line)<=8192)
+        try:row=M.strict(line)
+        except (ValueError,TypeError):continue
+        if type(row) is not dict:continue
+        phase=row.get('phase')
+        if type(phase) is str and (phase.startswith('sso_') or phase=='rpc_acceptance_wrapper'):
+            observed.append(phase)
+            need(row.get('status')=='scoped_passed')
+    need(observed==expected)
+    records=R.validated_success_receipts([raw,b''],context)
+    need([row['phase'] for row in records]==expected)
+    return records
+
 def run():
     global phase, report, result
     output = Path('/artifacts/sso-proof')
@@ -97,7 +120,8 @@ def run():
     source = R.current_source()
     custody = M.admit(M.FILE, os.environ, ROOT, source, initial=True)
     revision, archive = source
-    result.update(source_revision=revision, source_archive_sha256=archive)
+    mode=custody['mode']
+    result.update(mode=mode,purpose=custody['purpose'],whole_issue_complete=False,baseline_verified=False,packaged_verified=False,source_revision=revision, source_archive_sha256=archive)
     scaffold = {'source_revision': revision, 'source_archive_sha256': archive, 'images': {}, 'environments': {}}
     executor = R.Runner(scaffold, Path('/work'), custody)
     command = executor.call
@@ -191,25 +215,15 @@ def run():
         report.write_text(json.dumps(result, separators=(',', ':')))
         checkpoint('acceptance', 'NONE', 'run_acceptance')
         distribution = HERE / 'build/install/armoney-sso-rpc-acceptance'
-        raw = command(['bash', 'scripts/run-sso-rpc-acceptance.sh', str(receipt_path), str(distribution)], timeout=1800, child_diagnostics=True)
-        rows = []
-        for line in raw.splitlines():
-            try:
-                row = json.loads(line)
-            except Exception:
-                continue
-            if type(row) is dict and row.get('phase') == 'sso_rpc_acceptance':
-                rows.append(row)
-        need(len(rows) == 1)
-        receipt = rows[0]
-        need(receipt.get('status') == 'scoped_passed' and receipt.get('execution_kind') == 'manual-owned-dind'
-            and receipt.get('github_ci_green') is False and receipt.get('source_revision') == revision
-            and receipt.get('source_archive_sha256') == archive and receipt.get('cases') == [
-                'packaged_augmentation_default_off', 'disabled_runtime_has_no_rpc_listener', 'fresh_realm_runtime_listener_ready',
-                'mtls_health_schema_and_wrong_purpose_key', *R.RUNTIME_CASES])
-        result.update(phase='complete', status='scoped_passed', cleanup_verified=True, acceptance=receipt)
+        context={'source_revision':revision,'source_archive_sha256':archive,'execution_kind':'manual-owned-dind','image_ids':dict(images),'packaged':mode=='Packaged'}
+        # The existing bounded child collector retains only validated closed public
+        # receipts on failure, never transient stdout or private configuration.
+        raw = command(acceptance_arguments(mode,receipt_path,distribution), timeout=6000 if mode=='Packaged' else 1800, child_diagnostics=True, success_context=context)
+        accepted=validate_acceptance(raw,context)
+        result.update(phase='complete',status='packaged_scoped_passed' if mode=='Packaged' else 'scoped_passed',cleanup_verified=True,
+            baseline_verified=True,packaged_verified=mode=='Packaged',acceptance=accepted[0],packaged_acceptance=accepted[1:])
         report.write_text(json.dumps(result, separators=(',', ':')))
-    print(json.dumps({'execution_kind': 'manual-owned-dind', 'status': 'scoped_passed', 'source_revision': revision,
+    print(json.dumps({'mode':mode,'execution_kind': 'manual-owned-dind', 'status': 'packaged_scoped_passed' if mode=='Packaged' else 'scoped_passed', 'source_revision': revision,
         'source_archive_sha256': archive, 'github_ci_green': False}, separators=(',', ':')))
 
 

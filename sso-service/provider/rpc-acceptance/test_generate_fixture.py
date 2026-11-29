@@ -12,6 +12,57 @@ SPEC.loader.exec_module(G)
 
 
 class BundleTests(unittest.TestCase):
+    def test_packaged_tls_is_explicit_and_never_injects_private_ca(self):
+        ordinary=G.material(self.receipts())
+        self.assertNotIn('packaged_tls_modes',G.strict(ordinary['manifest.json']))
+        self.assertNotIn('.packaged-pki.properties',ordinary)
+        self.assertNotIn('packaged-victim.json',ordinary)
+        self.assertNotIn('controller-packaged.env',ordinary)
+        extra=G.material(self.receipts(),packaged_tls=True)
+        manifest=G.strict(extra['manifest.json'])
+        modes=manifest['packaged_tls_modes']
+        self.assertEqual(set(modes),{'TRUSTED','MISSING_CLIENT_CERT','UNTRUSTED_CLIENT_CERT','WRONG_HOSTNAME'})
+        original=dict(line.split('=',1) for line in extra['.pki.properties'].decode().splitlines())
+        additional=dict(line.split('=',1) for line in extra['.packaged-pki.properties'].decode().splitlines())
+        self.assertEqual(set(additional),{'ca_password','store_password','trust_password'})
+        self.assertEqual(len(set(original.values())|set(additional.values())),22)
+        for mode,files in modes.items():
+            self.assertEqual(set(files),{'packaged-tls.properties','trust.p12','key.p12'})
+            self.assertFalse(any('ca.' in source or source.startswith('.') for source in files.values()))
+            settings=dict(line.split('=',1) for line in extra[files['packaged-tls.properties']].decode().splitlines())
+            self.assertEqual(set(settings),{'mode','trust_password','key_password'})
+            self.assertEqual(settings['mode'],mode)
+            if mode=='UNTRUSTED_CLIENT_CERT':
+                self.assertEqual(files['trust.p12'],'packaged-untrusted-trust.p12')
+                self.assertEqual(files['key.p12'],'packaged-untrusted-key.p12')
+                self.assertEqual(settings['key_password'],additional['store_password'])
+                self.assertEqual(settings['trust_password'],additional['trust_password'])
+            else:
+                self.assertEqual(files['key.p12'],'rpc-probe-key.p12')
+                self.assertEqual(settings['key_password'],original['rpc-probe.store_password'])
+                self.assertEqual(settings['trust_password'],original['rpc-probe.trust_password'])
+        self.assertEqual(len(original),19)
+        with self.assertRaises(ValueError):G.material(self.receipts(),packaged_tls='true')
+    def test_packaged_victim_is_distinct_fixed_scope_without_mutating_baseline(self):
+        output=G.material(self.receipts(),packaged_tls=True)
+        baseline=G.strict(output['acceptance.json']);migration=G.strict(output['migration.json'])
+        victim=G.strict(output['packaged-victim.json'])
+        self.assertEqual(set(victim),set(baseline))
+        self.assertEqual(victim['username'],'+971501234569')
+        self.assertEqual(victim['email'],'packaged-victim@fixture.test')
+        for key in ('username','email','password'):
+            self.assertNotEqual(victim[key],baseline[key]);self.assertNotEqual(victim[key],migration[key])
+        for key in baseline:
+            if key not in ('username','email','password','first_name','last_name'):self.assertEqual(victim[key],baseline[key])
+        original=G.environment(output['controller.env']);selected=G.environment(output['controller-packaged.env'])
+        differences={key for key in set(original)|set(selected) if original.get(key)!=selected.get(key)}
+        self.assertEqual(differences,{'AUTH_PRODUCTION_ACCEPTANCE_USERNAME','AUTH_PRODUCTION_ACCEPTANCE_EMAIL'})
+        self.assertEqual(selected['AUTH_PRODUCTION_ACCEPTANCE_USERNAME'],victim['username'])
+        self.assertEqual(selected['AUTH_PRODUCTION_ACCEPTANCE_EMAIL'],victim['email'])
+        manifest=G.strict(output['manifest.json'])
+        self.assertEqual(manifest['packaged_victim'],{'configuration':'packaged-victim.json','controller_environment':'controller-packaged.env'})
+        self.assertEqual(manifest['inject']['tools']['packaged-victim.json'],'packaged-victim.json')
+        self.assertFalse(any(key in victim for key in ('access_token','refresh_token','session','identity_id','owner_id')))
     def receipts(self):
         return {'version': 1, 'source_revision': 'c' * 40, 'source_archive_sha256': 'b' * 64,
                 'roles': {role: {'id': 'sha256:' + 'a' * 64, 'source_sha256': 'b' * 64} for role in G.BUILT}}

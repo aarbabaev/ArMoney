@@ -10,6 +10,9 @@ import io.grpc.stub.*;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import java.nio.ByteBuffer;
 import java.time.*;
 import java.util.*;
 import java.util.concurrent.*;
@@ -27,6 +30,7 @@ final class RpcPeer implements BindableService,AutoCloseable {
     private final AtomicInteger total=new AtomicInteger(),enrollmentProbes=new AtomicInteger(),sessionProbes=new AtomicInteger();
     private volatile EnrollmentCapture enrollment;
     private volatile com.arman.bank.rpc.sso.v1.SessionBinding session;
+    private final PackagedCapture packaged=new PackagedCapture();
     private RpcServerHost host;
     private HttpServer control;
     private ExecutorService controls;
@@ -79,6 +83,9 @@ final class RpcPeer implements BindableService,AutoCloseable {
                 pending.remove(future);
                 Runnable deliver=context.wrap(()->{
                     if(closed||context.isCancelled()){discarded.computeIfAbsent(name,k->new AtomicInteger()).incrementAndGet();return;}
+                    if(request instanceof AuthSsoProofWrite proof&&actualReply instanceof AuthSsoWriteProofReply ack
+                        &&ack.hasProof()&&ack.getProof().hasState()&&ack.getProof().getState()==AuthSsoProofState.SSO_RECORDED)
+                        packaged.record(sessionBinding(proof));
                     sent.computeIfAbsent(name,k->new AtomicInteger()).incrementAndGet();response.onNext(actualReply);response.onCompleted();
                 });
                 try{var scheduled=timer.schedule(deliver,delay,TimeUnit.MILLISECONDS);context.addListener(ignored->{if(scheduled.cancel(false))discarded.computeIfAbsent(name,k->new AtomicInteger()).incrementAndGet();},Runnable::run);}
@@ -94,6 +101,45 @@ final class RpcPeer implements BindableService,AutoCloseable {
         }
         if(request instanceof AuthSsoProofWrite value)session=com.arman.bank.rpc.sso.v1.SessionBinding.newBuilder().setIssuer(value.getIssuer()).setSubject(value.getSubject())
             .setClientId(value.getClientId()).setUserSessionId(value.getUserSessionId()).build();
+    }
+    private static com.arman.bank.rpc.sso.v1.SessionBinding sessionBinding(AuthSsoProofWrite value){
+        return com.arman.bank.rpc.sso.v1.SessionBinding.newBuilder().setIssuer(value.getIssuer()).setSubject(value.getSubject())
+            .setClientId(value.getClientId()).setUserSessionId(value.getUserSessionId()).build();
+    }
+    static final class PackagedCapture {
+        private boolean attempted,armed;
+        private com.arman.bank.rpc.sso.v1.SessionBinding binding;
+        synchronized void arm(){if(attempted)throw DriverSettings.refused();attempted=true;armed=true;}
+        synchronized void record(com.arman.bank.rpc.sso.v1.SessionBinding value){if(armed){binding=value;armed=false;}}
+        synchronized com.arman.bank.rpc.sso.v1.SessionBinding binding(){if(binding==null)throw DriverSettings.refused();return binding;}
+        @Override public String toString(){return "PackagedSessionCapture[REDACTED]";}
+    }
+    static String bindingTag(String key,com.arman.bank.rpc.sso.v1.SessionBinding value){
+        try{
+            var mac=Mac.getInstance("HmacSHA256");mac.init(new SecretKeySpec(key.getBytes(StandardCharsets.US_ASCII),"HmacSHA256"));
+            mac.update("armoney-packaged-session-v1\n".getBytes(StandardCharsets.US_ASCII));
+            for(String text:List.of(value.getIssuer(),value.getSubject(),value.getUserSessionId())){
+                byte[] bytes=text.getBytes(StandardCharsets.UTF_8);mac.update(ByteBuffer.allocate(4).putInt(bytes.length).array());mac.update(bytes);
+            }
+            return Base64.getUrlEncoder().withoutPadding().encodeToString(mac.doFinal());
+        }catch(java.security.GeneralSecurityException unavailable){throw DriverSettings.refused();}
+    }
+    private String packagedObservation(){
+        var captured=packaged.binding();String state;
+        try{
+            var facts=stub().observeCodeSession(captured);
+            if(!facts.hasBinding()||!facts.getBinding().equals(captured)||!facts.hasEnabled()||!facts.getEnabled()
+                ||!facts.hasUserSessionActive()||!facts.getUserSessionActive()||!facts.hasClientSessionActive()||!facts.getClientSessionActive()
+                ||!facts.hasObservedAt()||!facts.hasValidUntil()||!Instant.parse(facts.getValidUntil()).isAfter(Instant.parse(facts.getObservedAt())))throw DriverSettings.refused();
+            state="ACTIVE";
+        }catch(StatusRuntimeException unavailable){
+            if(!observationRejected(unavailable))throw unavailable;
+            state="REJECTED_UNAVAILABLE";
+        }
+        return "{\"state\":\""+state+"\",\"binding_tag\":\""+bindingTag(settings.get("CONTROL_KEY"),captured)+"\"}";
+    }
+    static boolean observationRejected(StatusRuntimeException failure){
+        return failure.getStatus().getCode()==Status.Code.UNAVAILABLE&&"Observation unavailable".equals(failure.getStatus().getDescription());
     }
     void arm(String operation,int milliseconds){
         String method=switch(operation){case "stage"->"StageCodeIntent";case "lookup"->"LookupCodeIntentKey";case "confirm"->"ConfirmCodeIntent";default->throw DriverSettings.refused();};
@@ -138,6 +184,24 @@ final class RpcPeer implements BindableService,AutoCloseable {
             if(exchange.getRequestMethod().equals("GET")&&path.equals("/control/state")){reply(exchange,200,state());return;}
             var length=exchange.getRequestHeaders().get("Content-Length");
             if(!exchange.getRequestMethod().equals("POST")||length==null||length.size()!=1||!length.getFirst().equals("0")){reply(exchange,400,"{}");return;}
+            if(path.startsWith("/control/packaged-")){
+                if(!settings.mode().equals("packaged-peer")){reply(exchange,404,"{}");return;}
+                if(path.equals("/control/packaged-arm-session")){packaged.arm();reply(exchange,200,"{\"state\":\"capture_armed\"}");return;}
+                if(path.equals("/control/packaged-observe-session")){reply(exchange,200,packagedObservation());return;}
+                if(path.equals("/control/packaged-health")){
+                    var health=RpcCalls.boundedPurpose(io.grpc.health.v1.HealthGrpc.newBlockingStub(sso.channel()),Duration.ofSeconds(4));
+                    if(health.check(io.grpc.health.v1.HealthCheckRequest.newBuilder().setService(SsoObservationsRpcGrpc.SERVICE_NAME).build()).getStatus()!=io.grpc.health.v1.HealthCheckResponse.ServingStatus.SERVING)throw DriverSettings.refused();
+                    reply(exchange,200,"{\"serving\":true}");return;
+                }
+                if(path.equals("/control/packaged-positive-control")){
+                    var current=session;if(current==null||current.equals(packaged.binding()))throw DriverSettings.refused();
+                    observeSession();
+                    var health=RpcCalls.boundedPurpose(io.grpc.health.v1.HealthGrpc.newBlockingStub(sso.channel()),Duration.ofSeconds(4));
+                    if(health.check(io.grpc.health.v1.HealthCheckRequest.newBuilder().setService(SsoObservationsRpcGrpc.SERVICE_NAME).build()).getStatus()!=io.grpc.health.v1.HealthCheckResponse.ServingStatus.SERVING)throw DriverSettings.refused();
+                    reply(exchange,200,"{\"state\":\"ACTIVE\",\"binding_tag\":\""+bindingTag(settings.get("CONTROL_KEY"),current)+"\"}");return;
+                }
+                reply(exchange,404,"{}");return;
+            }
             if(path.equals("/control/migration-outage")){migrationOutage();reply(exchange,200,"{\"state\":\"pinned_outage_verified\"}");return;}
             if(path.equals("/control/observe-enrollment"))observeEnrollment();
             else if(path.equals("/control/observe-session"))observeSession();

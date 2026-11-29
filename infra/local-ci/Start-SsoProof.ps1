@@ -1,6 +1,7 @@
 #requires -Version 7.2
 [CmdletBinding()]
 param(
+    [ValidateSet('Baseline','Packaged')][string]$Mode = 'Baseline',
     [Parameter(Mandatory)][string]$SourceDirectory,
     [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{40}$')][string]$Revision,
     [Parameter(Mandatory)][ValidatePattern('^armoney-sso-proof-[a-f0-9]{32}$')][string]$Project,
@@ -56,6 +57,8 @@ $proofReportsSaved = $false
 $proofPhase = 'PREFLIGHT'
 $proofLastDockerFailure = $null
 $proofOriginalDiagnostic = $null
+$proofOldMode=$env:SSO_PROOF_MODE
+$env:SSO_PROOF_MODE=$Mode
 $proofOldProject = $env:SSO_PROOF_PROJECT
 $proofOldRevision = $env:SSO_PROOF_REVISION
 $env:SSO_PROOF_PROJECT = $Project
@@ -153,6 +156,7 @@ function Assert-ProofShape {
         $expected = @('dockerd', '--host=unix:///run/inner-docker/docker.sock', "--label=io.armoney.sso-proof=$Project", '--storage-driver=overlay2')
         if (($Row.Config.Cmd | ConvertTo-Json -Compress) -ne ($expected | ConvertTo-Json -Compress)) { throw 'Proof daemon command rejected.' }
     } else {
+        if (@($Row.Config.Env | Where-Object { $_ -ceq "SSO_PROOF_MODE=$Mode" }).Count -ne 1 -or @($Row.Config.Env | Where-Object { $_ -like 'SSO_PROOF_MODE=*' }).Count -ne 1) { throw 'SSO proof runner mode differs.' }
         if (-not $proofDaemon -or $hostConfig.NetworkMode -ne "container:$proofDaemon") { throw 'Proof runner network target rejected.' }
         if (($Row.Config.Entrypoint | ConvertTo-Json -Compress) -ne (@('/bin/bash') | ConvertTo-Json -Compress)) { throw 'Proof runner entrypoint rejected.' }
     }
@@ -197,6 +201,18 @@ function Capture-ProofInventory {
             $proofResources[$row.Name] = @{ kind=$kind; id=$row.Id; created=$row.CreatedAt }
         }
     }
+}
+function Test-ProofSummary {
+    param($Summary)
+    $status=if($Mode -eq 'Baseline'){'scoped_passed'}else{'packaged_scoped_passed'}
+    $purpose=if($Mode -eq 'Baseline'){'baseline-sso-rpc'}else{'packaged-sso-rpc'}
+    if($Summary.mode -ne $Mode -or $Summary.purpose -ne $purpose -or $Summary.status -ne $status -or $Summary.phase -ne 'complete' -or $Summary.source_revision -ne $Revision -or $Summary.source_archive_sha256 -ne $proofSourceArchiveSha -or $Summary.github_ci_green -isnot [bool] -or $Summary.github_ci_green -or $Summary.whole_issue_complete -isnot [bool] -or $Summary.whole_issue_complete){return $false}
+    foreach($flag in @('cleanup_verified','baseline_verified')){if($Summary.$flag -isnot [bool] -or -not $Summary.$flag){return $false}}
+    if($Summary.packaged_verified -isnot [bool] -or $Summary.packaged_verified -ne ($Mode -eq 'Packaged')){return $false}
+    $expected=if($Mode -eq 'Packaged'){@('sso_packaged_setup','sso_packaged_lifecycle','sso_packaged_natural_expiry','sso_packaged_removal')}else{@()}
+    if($null -eq $Summary.packaged_acceptance -or ($Summary.packaged_acceptance -isnot [System.Array]) -or $Summary.packaged_acceptance.Count -ne $expected.Count){return $false}
+    for($i=0;$i -lt $expected.Count;$i++) {if($Summary.packaged_acceptance[$i].phase -ne $expected[$i]){return $false}}
+    return $true
 }
 function Invoke-ProofCleanup {
     Set-ProofPhase 'CLEANUP'
@@ -312,7 +328,7 @@ try {
         }
     }
     $proofCustody = @{
-        version=1; execution_kind='manual-owned-dind'; project=$Project;
+        version=1; mode=$Mode; purpose=$(if($Mode -eq 'Baseline'){'baseline-sso-rpc'}else{'packaged-sso-rpc'}); execution_kind='manual-owned-dind'; project=$Project;
         acceptance_project=('armoney-rpc-ci-' + $Project.Substring('armoney-sso-proof-'.Length));
         source_revision=$Revision; source_archive_sha256=$proofSourceArchiveSha;
         compose_sha256=$proofComposeSha.ToLowerInvariant(); controller_sha256=$proofControllerSha.ToLowerInvariant();
@@ -341,14 +357,18 @@ finally {
     if ($proofOwned) {
         Invoke-ProofCleanup
     }
+    $proofSummaryValid=$false
+    $summaryPath=Join-Path $proofOutput 'reports/build-progress.json'
+    if(Test-Path -LiteralPath $summaryPath -PathType Leaf){try{$summary=Get-Content -LiteralPath $summaryPath -Raw | ConvertFrom-Json;$proofSummaryValid=Test-ProofSummary $summary}catch{}}
     if (Test-Path -LiteralPath $proofOutput -PathType Container) {
-        @{ project=$Project; revision=$Revision; originalFailure=[bool]$proofFailure; failureMetadata=$proofOriginalDiagnostic; lastPhase=$proofPhase; lastDockerFailure=$proofLastDockerFailure; composeSha256=$proofComposeSha; reportsSaved=$proofReportsSaved; runnerExitCode=$proofRunnerExitCode; cleanupErrors=@($proofCleanupErrors); daemonContainer=$proofDaemon; runnerContainer=$proofRunner; resources=$proofResources; execution_kind='manual-owned-dind'; source_archive_sha256=$proofSourceArchiveSha; verified=($null -eq $proofFailure -and $proofReportsSaved -and $proofCleanupErrors.Count -eq 0); githubCiGreen=$false } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $proofOutput 'cleanup-receipt.json')
+        @{ project=$Project; revision=$Revision; originalFailure=[bool]$proofFailure; failureMetadata=$proofOriginalDiagnostic; lastPhase=$proofPhase; lastDockerFailure=$proofLastDockerFailure; composeSha256=$proofComposeSha; reportsSaved=$proofReportsSaved; runnerExitCode=$proofRunnerExitCode; cleanupErrors=@($proofCleanupErrors); daemonContainer=$proofDaemon; runnerContainer=$proofRunner; resources=$proofResources; mode=$Mode; execution_kind='manual-owned-dind'; source_archive_sha256=$proofSourceArchiveSha; verified=($null -eq $proofFailure -and $proofReportsSaved -and $proofRunnerExitCode -eq 0 -and $proofSummaryValid -and $proofCleanupErrors.Count -eq 0); packagedVerified=($Mode -eq 'Packaged' -and $null -eq $proofFailure -and $proofRunnerExitCode -eq 0 -and $proofReportsSaved -and $proofSummaryValid -and $proofCleanupErrors.Count -eq 0); githubCiGreen=$false } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $proofOutput 'cleanup-receipt.json')
     }
     if ($proofMutexOwned -and $proofMutex) { $proofMutex.ReleaseMutex() }
     if ($proofMutex) { $proofMutex.Dispose() }
+    $env:SSO_PROOF_MODE=$proofOldMode
     $env:SSO_PROOF_PROJECT = $proofOldProject
     $env:SSO_PROOF_REVISION = $proofOldRevision
 }
 if ($proofFailure) { throw $proofFailure }
-if (-not $proofReportsSaved -or $proofCleanupErrors.Count) { throw 'Manual proof incomplete; see sanitized cleanup receipt.' }
+if (-not $proofReportsSaved -or $proofCleanupErrors.Count -or -not $proofSummaryValid) { throw 'Manual proof incomplete; see sanitized cleanup receipt.' }
 Write-Host 'Manual Sso proof finished; this does not establish GitHub CI success.'

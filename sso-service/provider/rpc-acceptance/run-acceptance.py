@@ -5,6 +5,9 @@ in the dedicated disposable CI daemon with the serialized runtime/build lease.
 """
 import argparse
 import hashlib
+import hmac
+import base64
+import struct
 import importlib.util
 import io
 import json
@@ -25,8 +28,13 @@ IMAGES = ('POSTGRES', 'SSO', 'USER', 'SMS', 'AUTH', 'DRIVER', 'GATEWAY', 'CONTRO
 ENVS = ('AUTH_DB', 'USER_DB', 'SSO_DB', 'SSO', 'USER', 'SMS', 'AUTH', 'AUTH_HISTORICAL', 'AUTH_MIGRATION', 'AUTH_MIGRATION_SECONDARY', 'AUTH_MIGRATION_PRIMARY_SECONDARY', 'CONTROLLER_MIGRATION', 'AUTH_SECONDARY', 'GATEWAY', 'CONTROLLER', 'DRIVER')
 SERVICES = ('sso-service', 'user-service', 'auth-backend', 'auth-secondary', 'auth-service', 'rpc-probe', 'app-gateway',
             'production-controller', 'acceptance-edge', 'tools')
+PACKAGED_SERVICES=('packaged-tools','packaged-peer','packaged-tls')
+DIAGNOSTIC_SERVICES=(*SERVICES,*PACKAGED_SERVICES,'sso-prepare','sms-sandbox')
+RUNTIME_OPERATIONS={'runtime_up','readiness_http'}
+CONTAINER_STATES={'created','running','paused','restarting','removing','exited','dead','missing','unavailable','unknown'}
+CONTAINER_HEALTH={'none','starting','healthy','unhealthy','unknown'}
 ALLOWED_NAMES = frozenset(('peer.properties', 'probe.properties', 'trust.p12', 'key.p12', 'ca.crt',
-                          'http-trust.args', 'Caddyfile', 'server.crt', 'server.key', 'provision.json', 'acceptance.json', 'migration.json', 'control.key', 'smtp-sink.crt', 'smtp-sink.key', 'login-notice.json'))
+                          'http-trust.args', 'Caddyfile', 'server.crt', 'server.key', 'provision.json', 'acceptance.json', 'migration.json', 'control.key', 'smtp-sink.crt', 'smtp-sink.key', 'login-notice.json','packaged-victim.json'))
 RUNTIME_CASES = ('actual_authority_and_standard_oidc', 'real_enrollment_observation', 'real_code_session_observation',
                  'edge_http_private_path_denial', 'separate_authorization_and_token_budgets',
                  'shared_lookup_confirmation_budget_no_false_token', 'managed_session_cross_node_validation',
@@ -39,6 +47,14 @@ PENDING = ('migration_v2_positive', 'untrusted_client_certificate', 'missing_cli
            'server_hostname_mismatch', 'session_expiry_removal', 'runtime_shutdown_recovery',
            'client_only_startup', 'listener_only_startup', 'enabled_augmentation_without_network',
            'historical_proof_direct_auth_rpc')
+BASELINE_CASES=('packaged_augmentation_default_off','disabled_runtime_has_no_rpc_listener',
+    'fresh_realm_runtime_listener_ready','mtls_health_schema_and_wrong_purpose_key',*RUNTIME_CASES)
+PACKAGED_CASES={
+    'sso_packaged_setup':('genuine_packaged_victim_registration',),
+    'sso_packaged_lifecycle':('enabled_augmentation_without_network','client_only_startup','listener_only_startup','both_startup',
+        'missing_client_certificate','untrusted_client_certificate','server_hostname_mismatch','runtime_shutdown_recovery'),
+    'sso_packaged_natural_expiry':('real_provider_natural_session_expiry',),
+    'sso_packaged_removal':('real_provider_session_removal','real_provider_user_removal')}
 
 
 # Keycloak's minimal image has no tar. This script uses POSIX shell builtins only.
@@ -117,6 +133,15 @@ def require(value):
         raise Refused() from None
 
 
+def packaged_binding_tag(key,binding):
+    require(type(key) is str and type(binding) is dict and set(binding)=={'iss','sub','sid'})
+    body=b'armoney-packaged-session-v1\n'
+    for field in ('iss','sub','sid'):
+        value=binding[field];require(type(value) is str and 1<=len(value)<=2048)
+        raw=value.encode('utf-8');body+=struct.pack('>I',len(raw))+raw
+    return base64.urlsafe_b64encode(hmac.new(key.encode('ascii'),body,hashlib.sha256).digest()).rstrip(b'=').decode('ascii')
+
+
 def private_file(path, directory, limit=65536):
     require(type(path) is str and re.fullmatch(r'[A-Za-z0-9_.-]{1,100}', path) is not None)
     target = directory / path
@@ -140,7 +165,8 @@ def parse_manifest(path):
             result[key] = value
         return result
     data = json.loads(path.read_bytes(), object_pairs_hook=pairs)
-    require(type(data) is dict and set(data) == {'version', 'isolated', 'source_revision', 'source_archive_sha256', 'images', 'built_sources', 'environments', 'inject'})
+    required={'version', 'isolated', 'source_revision', 'source_archive_sha256', 'images', 'built_sources', 'environments', 'inject'}
+    require(type(data) is dict and set(data) in (required,required|{'packaged_tls_modes','packaged_victim'}))
     require(type(data['version']) is int and data['version'] == 1 and data['isolated'] is True)
     require(type(data['source_revision']) is str and re.fullmatch(r'[0-9a-f]{40}', data['source_revision']) is not None)
     require(type(data['source_archive_sha256']) is str and re.fullmatch(r'[0-9a-f]{64}', data['source_archive_sha256']) is not None)
@@ -188,6 +214,34 @@ def parse_manifest(path):
         and acceptance.get('ca_file') == '/run/armoney-rpc/ca.crt')
     provision = json.loads((directory / supplied['provision.json']).read_bytes(), object_pairs_hook=pairs)
     require(type(provision) is dict and provision.get('expected_issuer') == 'https://fixture.local:8443/sso/realms/armoney')
+    if 'packaged_tls_modes' in data:
+        victim=data['packaged_victim']
+        require(type(victim) is dict and set(victim)=={'configuration','controller_environment'})
+        for source in victim.values():private_file(source,directory)
+        require(data['inject']['tools'].get('packaged-victim.json')==victim['configuration'])
+        target=json.loads((directory/victim['configuration']).read_bytes(),object_pairs_hook=pairs)
+        require(type(target) is dict and all(target.get(key)==acceptance.get(key) for key in ('origin','controller_origin','gateway_origin','ca_file')))
+        require(target.get('username')!=acceptance.get('username') and target.get('email')!=acceptance.get('email'))
+        def environment(source):
+            values={}
+            for line in (directory/source).read_text(encoding='ascii').splitlines():
+                if not line or line.startswith('#'):continue
+                key,separator,value=line.partition('=');require(separator and key not in values)
+                values[key]=value[1:-1] if value.startswith("'") and value.endswith("'") else value
+            return values
+        original=environment(data['environments']['CONTROLLER']);changed=environment(victim['controller_environment'])
+        require(set(original)==set(changed) and {key for key in original if original[key]!=changed[key]}=={'AUTH_PRODUCTION_ACCEPTANCE_USERNAME','AUTH_PRODUCTION_ACCEPTANCE_EMAIL'})
+        require(changed['AUTH_PRODUCTION_ACCEPTANCE_USERNAME']==target['username'] and changed['AUTH_PRODUCTION_ACCEPTANCE_EMAIL']==target['email'])
+        modes=data['packaged_tls_modes']
+        require(type(modes) is dict and set(modes)=={'TRUSTED','MISSING_CLIENT_CERT','UNTRUSTED_CLIENT_CERT','WRONG_HOSTNAME'})
+        for mode,entries in modes.items():
+            require(type(entries) is dict and set(entries)=={'packaged-tls.properties','trust.p12','key.p12'})
+            for name,source in entries.items():private_file(source,directory,65536)
+            properties={}
+            for line in (directory/entries['packaged-tls.properties']).read_text(encoding='ascii').splitlines():
+                key,separator,value=line.partition('=');require(separator and key not in properties);properties[key]=value
+            require(set(properties)=={'mode','trust_password','key_password'} and properties['mode']==mode)
+            require(all(re.fullmatch('[a-f0-9]{64}',properties[key]) for key in ('trust_password','key_password')))
     return data
 
 
@@ -275,16 +329,18 @@ def closed_runtime_failure(error, current=None):
     else:out['category']='OtherException'
     detail=metadata.get('injection',current)
     if type(detail) is dict:
-        if detail.get('service') in (*SERVICES,'NONE'):out['service']=detail['service']
-        if detail.get('operation') in INJECT_OPERATIONS:out['operation']=detail['operation']
+        if detail.get('service') in (*DIAGNOSTIC_SERVICES,'NONE'):out['service']=detail['service']
+        if detail.get('operation') in INJECT_OPERATIONS|RUNTIME_OPERATIONS:out['operation']=detail['operation']
         if detail.get('item') in INJECT_ITEMS:out['item']=detail['item']
     return out
 
 
 def sanitized_child_receipts(buffers):
-    phases={'rpc_acceptance_wrapper','synthetic_rpc_bundle','sso_rpc_acceptance'}
+    phases={'rpc_acceptance_wrapper','synthetic_rpc_bundle','sso_rpc_acceptance',
+        'sso_packaged_setup','sso_packaged_lifecycle','sso_packaged_natural_expiry','sso_packaged_removal'}
     checkpoints={'admission','bundle_directory','generation','acceptance','cleanup','material','bundle_write','driver_distribution','pki','source_custody',
-        'custody','images','augmentation','create','inject','provision','runtime','probe','authority_budgets'}
+        'custody','images','augmentation','create','inject','provision','runtime','probe','authority_budgets',
+        'packaged_setup','packaged_lifecycle','packaged_natural_expiry','packaged_removal'}
     categories={'command_failed','cleanup_failed','ValueError','OSError','KeyError','TimeoutExpired','FileNotFoundError','PermissionError','OtherException','guard_rejected','CommandFailure'}
     records=[]
     for line in bytes(buffers[0]).splitlines():
@@ -295,15 +351,57 @@ def sanitized_child_receipts(buffers):
         row={'phase':value['phase'],'status':value['status']}
         if type(value.get('checkpoint')) is str and value['checkpoint'] in checkpoints:row['checkpoint']=value['checkpoint']
         if type(value.get('category')) is str and value['category'] in categories:row['category']=value['category']
-        if type(value.get('service')) is str and value['service'] in (*SERVICES,'NONE'):row['service']=value['service']
-        if type(value.get('operation')) is str and value['operation'] in INJECT_OPERATIONS:row['operation']=value['operation']
+        if type(value.get('service')) is str and value['service'] in (*DIAGNOSTIC_SERVICES,'NONE'):row['service']=value['service']
+        if type(value.get('operation')) is str and value['operation'] in INJECT_OPERATIONS|RUNTIME_OPERATIONS:row['operation']=value['operation']
         if type(value.get('item')) is str and value['item'] in INJECT_ITEMS:row['item']=value['item']
+        if type(value.get('container_state')) is str and value['container_state'] in CONTAINER_STATES:row['container_state']=value['container_state']
+        if type(value.get('container_health')) is str and value['container_health'] in CONTAINER_HEALTH:row['container_health']=value['container_health']
+        if type(value.get('container_exit_code')) is int and -65536<=value['container_exit_code']<=65535:row['container_exit_code']=value['container_exit_code']
+        if type(value.get('container_oom_killed')) is bool:row['container_oom_killed']=value['container_oom_killed']
         if type(value.get('stderr_category')) is str and value['stderr_category'] in STDERR_CATEGORIES:row['stderr_category']=value['stderr_category']
         if type(value.get('exit_code')) is int and -65536<=value['exit_code']<=65535:row['exit_code']=value['exit_code']
         for key in ('timeout','output_overflow','incomplete_stream'):
             if type(value.get(key)) is bool:row[key]=value[key]
         records.append(row)
     return records[-8:]
+
+
+def validated_success_receipts(buffers,context):
+    """Retain only closed, source-bound completed prefixes on a FAILED child.
+
+    This metadata never changes the child's nonzero/timeout/overflow result.
+    Unknown fields, wrong vectors, cross-mode receipts and secrets are omitted.
+    """
+    require(type(context) is dict and set(context)=={'source_revision','source_archive_sha256','execution_kind','image_ids','packaged'})
+    require(re.fullmatch('[a-f0-9]{40}',context['source_revision']) and re.fullmatch('[a-f0-9]{64}',context['source_archive_sha256']))
+    require(context['execution_kind'] in ('manual-owned-dind','github-actions') and type(context['packaged']) is bool)
+    images=context['image_ids'];require(type(images) is dict and set(images)=={'SSO','AUTH','USER','GATEWAY','SMS','DRIVER','CONTROLLER'})
+    require(all(type(value) is str and re.fullmatch('sha256:[a-f0-9]{64}',value) for value in images.values()))
+    order=['sso_rpc_acceptance']+(list(PACKAGED_CASES) if context['packaged'] else [])
+    records=[]
+    def pairs(items):
+        result={}
+        for key,value in items:
+            if key in result:raise ValueError('duplicate receipt key')
+            result[key]=value
+        return result
+    for raw in bytes(buffers[0]).splitlines(keepends=True):
+        if not raw.endswith(b'\n') or len(raw)>16384:continue
+        try:value=json.loads(raw,object_pairs_hook=pairs)
+        except (ValueError,UnicodeDecodeError):continue
+        if type(value) is not dict or value.get('status')!='scoped_passed':continue
+        phase=value.get('phase')
+        if phase not in ('sso_rpc_acceptance',*PACKAGED_CASES):continue
+        if len(records)>=len(order) or phase!=order[len(records)]:return []
+        keys={'phase','status','execution_kind','github_ci_green','source_revision','source_archive_sha256','cases','whole_issue_complete'}
+        keys|={'pending'} if phase=='sso_rpc_acceptance' else {'image_ids','phase_cleanup_complete'}
+        if set(value)!=keys or value['github_ci_green'] is not False or value['whole_issue_complete'] is not False:continue
+        if any(value[key]!=context[key] for key in ('execution_kind','source_revision','source_archive_sha256')):continue
+        if phase=='sso_rpc_acceptance':
+            if value['cases']!=list(BASELINE_CASES) or value['pending']!=list(PENDING):continue
+        elif value['cases']!=list(PACKAGED_CASES[phase]) or value['image_ids']!=images or value['phase_cleanup_complete'] is not True:continue
+        records.append(value)
+    return records
 
 
 def classify_build_output(streams):
@@ -349,6 +447,70 @@ class CommandFailure(Exception):
                          'incomplete_stream': incomplete_stream}
 
 
+PACKAGED_REMOTE=r'''
+import importlib.util,json,socket,sys,time,urllib.request,urllib.error,re
+from pathlib import Path
+def need(value):
+ if not value:raise ValueError('packaged_hook_rejected')
+def load(name,file):
+ s=importlib.util.spec_from_file_location(name,'/run/armoney-rpc/'+file);m=importlib.util.module_from_spec(s);s.loader.exec_module(m);return m
+try:
+ raw=sys.stdin.buffer.read(16385);need(len(raw)<=16384)
+ data=json.loads(raw);op=data['operation'];deadline=data['deadline'];need(time.monotonic()<deadline and deadline-time.monotonic()<=2100)
+ C=load('packaged_core','test_production_provider_acceptance.py')
+ actor=data.get('actor','victim');need(actor in ('victim','control'))
+ target=C.configuration(C.read_private('/run/armoney-rpc/'+('packaged-victim.json' if actor=='victim' else 'acceptance.json')))
+ wire=C.Wire(target);wire.deadline=deadline;wire.control_pacer=C.ControlPacer(deadline)
+ def bounded():need(time.monotonic()<deadline)
+ if op=='socket':
+  s=socket.socket();s.settimeout(min(1,deadline-time.monotonic()))
+  try:listening=s.connect_ex(('sso-service',9090))==0
+  finally:s.close()
+  result={'listening':listening}
+ elif op=='ready':
+  try:result={'ready':wire.request('http://sso-service:8080/sso/realms/armoney/armoney-status/rpc-ready')[0]==200}
+  except Exception:result={'ready':False}
+ elif op in ('arm','observe','positive','health','peer_ready'):
+  paths={'arm':'packaged-arm-session','observe':'packaged-observe-session','positive':'packaged-positive-control','health':'packaged-health','peer_ready':'state'}
+  key=C.read_private('/run/armoney-rpc/control.key').decode('ascii').strip()
+  request=urllib.request.Request('http://packaged-peer:9091/control/'+paths[op],data=None if op=='peer_ready' else b'',method='GET' if op=='peer_ready' else 'POST',headers={'X-ArMoney-Rpc-Control-Key':key})
+  opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),C.NoRedirect())
+  with opener.open(request,timeout=min(9,deadline-time.monotonic())) as response:
+   body=response.read(16385);need(response.status==200 and len(body)<=16384);result=C.parse_json(body)
+   if op=='peer_ready':need(type(result) is dict);result={'peer_ready':True}
+ elif op=='enroll':
+  witness=load('packaged_registration','replica-managed-witness.py');result=witness.enroll(C,wire,deadline)
+ elif op=='controller_ready':
+  need(wire.control('capabilities',{})=={'version':2,'production_provider_only':True,'operations':sorted(C.OPERATIONS)})
+  result={'controller_ready':True}
+ elif op=='login':
+  form,nonce=C.fresh_code(wire);tokens=C.token_response(wire,form,nonce);C.proof(C.introspect(wire,tokens['access_token']),True)
+  claims=C.inspect_jwt(tokens['access_token']);need(claims['iss']=='https://fixture.local:8443/sso/realms/armoney')
+  need(all(type(claims.get(k)) is str and re.fullmatch('[A-Za-z0-9_-]{1,255}',claims[k]) for k in ('sub','sid')))
+  result={key:claims[key] for key in ('iss','sub','sid')}
+ elif op in ('policy','remove_session','remove_user'):
+  P=load('packaged_provision','provision.py');config=P.configuration(C.read_private('/run/armoney-rpc/provision.json'));admin=P.Provisioner(P.Transport())
+  token=admin.call('POST',P.BASE+'/realms/master/protocol/openid-connect/token',200,{'client_id':'admin-cli','grant_type':'password','username':config['admin_username'],'password':config['admin_password']},form=True)['access_token']
+  if op=='policy':
+   realm=admin.call('GET',P.REALM,200,token=token)
+   result={name:realm.get(key,0) for name,key in (('idle_seconds','ssoSessionIdleTimeout'),('max_seconds','ssoSessionMaxLifespan'),('client_idle_seconds','clientSessionIdleTimeout'),('client_max_seconds','clientSessionMaxLifespan'))}
+  else:
+   binding=data['binding'];need(set(binding)=={'iss','sub','sid'} and binding['iss']==target['origin']+'/sso/realms/armoney')
+   need(all(re.fullmatch('[A-Za-z0-9_-]{1,255}',binding[key]) for key in ('sub','sid')))
+   user=P.REALM+'/users/'+binding['sub'];sessions=admin.call('GET',user+'/sessions',200,token=token)
+   need(any(row.get('id')==binding['sid'] for row in sessions))
+   if op=='remove_session':
+    admin.call('DELETE',P.REALM+'/sessions/'+binding['sid'],204,token=token,document=False)
+    need(all(row.get('id')!=binding['sid'] for row in admin.call('GET',user+'/sessions',200,token=token)))
+   else:
+    admin.call('DELETE',user,204,token=token,document=False);admin.call('GET',user,404,token=token,document=False)
+   result={'removed':True}
+ else:raise ValueError('packaged_hook_rejected')
+ bounded();sys.stdout.write(json.dumps(result,separators=(',',':')))
+except Exception:raise SystemExit(1) from None
+'''
+
+
 class Runner:
     def __init__(self, manifest, directory, manual=None):
         self.data, self.directory = manifest, directory
@@ -369,7 +531,8 @@ class Runner:
         self.phase = 'images'
         self.current_operation=None
 
-    def call(self, arguments, timeout=60, payload=None, build_diagnostics=False, child_diagnostics=False):
+    def call(self, arguments, timeout=60, payload=None, build_diagnostics=False, child_diagnostics=False,success_context=None):
+        if success_context is not None:validated_success_receipts((b'',b''),success_context)
         if self.manual is not None:
             admitted = manual_guard(self.source_identity)
             require(admitted['acceptance_project'] == self.project and admitted['inner_daemon_id'] == self.manual['inner_daemon_id'])
@@ -411,9 +574,12 @@ class Runner:
         except subprocess.TimeoutExpired:
             process.kill()
             code = process.wait(timeout=10)
+            for thread in threads:thread.join(timeout=2)
             failure=CommandFailure(code, timeout=True, output_overflow=overflow.is_set())
             failure.metadata['stderr_category']=command_stderr_category(buffers)
             if getattr(self,'current_operation',None) is not None:failure.metadata['injection']=dict(self.current_operation)
+            if child_diagnostics:failure.metadata['child_receipts']=sanitized_child_receipts(buffers)
+            if success_context is not None:failure.metadata['validated_success_receipts']=validated_success_receipts(buffers,success_context)
             raise failure from None
         except BaseException:
             process.kill()
@@ -427,6 +593,7 @@ class Runner:
             failure.metadata['stderr_category']=command_stderr_category(buffers)
             if getattr(self,'current_operation',None) is not None:failure.metadata['injection']=dict(self.current_operation)
             if child_diagnostics:failure.metadata['child_receipts']=sanitized_child_receipts(buffers)
+            if success_context is not None:failure.metadata['validated_success_receipts']=validated_success_receipts(buffers,success_context)
             if build_diagnostics:
                 failure.metadata['build_failure_category']=classify_build_output(buffers)
                 failure.metadata['build_failure_stage']=classify_build_stage(buffers)
@@ -518,11 +685,37 @@ class Runner:
         return value
 
     def injection_operation(self,service,operation,item='configuration'):
-        require(service in (*SERVICES,'NONE') and operation in INJECT_OPERATIONS and item in INJECT_ITEMS)
+        require(service in (*SERVICES,*PACKAGED_SERVICES,'NONE') and operation in INJECT_OPERATIONS and item in INJECT_ITEMS)
         self.current_operation={'service':service,'operation':operation,'item':item}
 
+    def runtime_operation(self,service,operation):
+        require(service in DIAGNOSTIC_SERVICES and operation in RUNTIME_OPERATIONS)
+        self.current_operation={'service':service,'operation':operation}
+
+    def runtime_failure_state(self,error):
+        """Read only four daemon fields; never inspect logs, env or health output."""
+        metadata=error.metadata if isinstance(error,CommandFailure) else {}
+        detail=metadata.get('injection',self.current_operation)
+        if type(detail) is not dict or detail.get('service') not in DIAGNOSTIC_SERVICES:return {}
+        try:
+            service=detail['service']
+            identity=self.call(self.compose+['ps','-aq',service],timeout=3).decode('ascii').strip()
+            if not identity:return {'container_state':'missing'}
+            require(re.fullmatch('[a-f0-9]{12,64}',identity))
+            owner=self.call(['docker','inspect','--format','{{index .Config.Labels "com.docker.compose.project"}}',identity],timeout=3).decode('ascii').strip()
+            require(owner==self.project)
+            template='{"state":{{json .State.Status}},"exit":{{.State.ExitCode}},"oom":{{.State.OOMKilled}},"health":{{if .State.Health}}{{json .State.Health.Status}}{{else}}"none"{{end}}}'
+            raw=self.call(['docker','inspect','--format',template,identity],timeout=3)
+            require(len(raw)<=512);state=json.loads(raw)
+            out={'container_state':state.get('state') if state.get('state') in CONTAINER_STATES else 'unknown',
+                'container_health':state.get('health') if state.get('health') in CONTAINER_HEALTH else 'unknown'}
+            if type(state.get('exit')) is int and -65536<=state['exit']<=65535:out['container_exit_code']=state['exit']
+            if type(state.get('oom')) is bool:out['container_oom_killed']=state['oom']
+            return out
+        except Exception:return {'container_state':'unavailable'}
+
     def inject_bytes(self, service, entries, item='configuration'):
-        require(type(service) is str and service in SERVICES and type(entries) is dict and len(entries)<=16)
+        require(type(service) is str and service in (*SERVICES,*PACKAGED_SERVICES) and type(entries) is dict and len(entries)<=16)
         self.injection_operation(service,'payload_validate',item)
         if service=='sso-service':
             payload=keycloak_payload(entries)
@@ -604,7 +797,11 @@ class Runner:
         require(url in ('http://sso-service:8080/sso/realms/master', 'http://auth-backend:8080/ready', 'http://auth-secondary:8080/ready',
                         'http://user-service:8080/ready', 'http://sms-sandbox:8080/health/ready', 'http://sso-service:8080/sso/realms/armoney/armoney-status/rpc-ready'))
         code = 'import urllib.request,time\nu=urllib.request.build_opener(urllib.request.ProxyHandler({}))\nfor i in range(90):\n try:\n  r=u.open(' + repr(url) + ',timeout=2); ok=r.status==200; r.close()\n  if ok: raise SystemExit(0)\n except Exception: pass\n time.sleep(1)\nraise SystemExit(1)'
+        service=url.split('/')[2].split(':')[0]
+        if service=='sso-service' and self.phase=='provision':service='sso-prepare'
+        self.runtime_operation(service,'readiness_http')
         self.tools('-c', code, timeout=280 if deadline is None else min(280,max(0.001,deadline-time.monotonic())))
+        self.current_operation=None
 
     def restart_phase(self, name, services, deadline):
         require(name in ('managed','migration_delivery','decision_primary'))
@@ -687,6 +884,7 @@ class Runner:
         self.call(self.compose + ['rm', '-f', 'sso-prepare'])
         verify_source(self.data)
         self.phase = 'runtime'
+        self.runtime_operation('sso-service','runtime_up')
         self.call(self.compose + profiles + ['up', '--no-build', '-d', 'sso-service'], timeout=90)
         self.inject('sso-service', self.data['inject']['sso-service'])
         self.peer_deadline=min(self.tools_deadline,time.monotonic()+900)
@@ -721,9 +919,39 @@ class Runner:
         return {'phase': 'sso_rpc_acceptance', 'status': 'scoped_passed', 'execution_kind': self.execution_kind, 'github_ci_green': False, 'source_revision': self.data['source_revision'],
                 'source_archive_sha256': self.data['source_archive_sha256'], 'cases': self.cases, 'pending': list(PENDING), 'whole_issue_complete': False}
 
+    def execute_packaged(self):
+        require(set(RUNTIME_CASES)<=set(self.cases) and 'packaged_victim' in self.data and 'packaged_tls_modes' in self.data)
+        verify_source(self.data)
+        spec=importlib.util.spec_from_file_location('packaged_assertions',ROOT/'sso-service/provider/rpc-acceptance/packaged-lifecycle.py')
+        assertions=importlib.util.module_from_spec(spec);spec.loader.exec_module(assertions)
+        phases=(('setup',900,None),('lifecycle',900,assertions.run_lifecycle),
+            ('natural_expiry',2100,assertions.run_natural_expiry),('removal',120,assertions.run_session_removal))
+        for name,seconds,operation in phases:
+            self.phase='packaged_'+name
+            adapter=PackagedAdapter(self,seconds)
+            try:
+                adapter.setup()
+                if name=='setup':
+                    adapter.start(assertions.Mode.BOTH,adapter.budget(120))
+                    adapter.enroll_victim()
+                    cases=('genuine_packaged_victim_registration',)
+                else:
+                    if name!='lifecycle':adapter.start(assertions.Mode.BOTH,adapter.budget(120))
+                    cases=operation(adapter)
+                require(type(cases) is tuple and cases and all(type(case) is str for case in cases))
+            finally:adapter.close()
+            phase='sso_packaged_'+name
+            require(cases==PACKAGED_CASES[phase])
+            image_ids={role:self.call(['docker','image','inspect','--format','{{.Id}}',self.data['images'][role]]).decode('ascii').strip() for role in self.data['built_sources']}
+            require(all(image_ids[role]==self.data['images'][role] for role in image_ids))
+            adapter.budget(.001)
+            yield {'phase':phase,'status':'scoped_passed','execution_kind':self.execution_kind,'github_ci_green':False,
+                'source_revision':self.data['source_revision'],'source_archive_sha256':self.data['source_archive_sha256'],
+                'cases':list(cases),'image_ids':image_ids,'phase_cleanup_complete':True,'whole_issue_complete':False}
+
     def cleanup(self):
         if self.created:
-            self.call(self.compose + ['--profile', 'prepare', '--profile', 'runtime', '--profile', 'probe', '--profile', 'controller', 'down', '--volumes', '--remove-orphans', '--timeout', '20'], timeout=90)
+            self.call(self.compose + ['--profile', 'prepare', '--profile', 'runtime', '--profile', 'probe', '--profile', 'controller', '--profile','packaged','down', '--volumes', '--remove-orphans', '--timeout', '20'], timeout=90)
         remaining = self.call(['docker', 'ps', '-aq', '--filter', 'label=com.docker.compose.project=' + self.project]).decode('ascii').split()
         for container in remaining:
             require(re.fullmatch(r'[0-9a-f]{12,64}', container) is not None)
@@ -733,39 +961,271 @@ class Runner:
         require(not self.call(['docker', 'ps', '-aq', '--filter', 'label=com.docker.compose.project=' + self.project]).strip())
 
 
+class PackagedAdapter:
+    """Actual same-project hooks. Private bindings never enter case receipts.
+
+    Each adapter owns a NEW technical tools/peer phase. The baseline tools and
+    peer budgets remain unchanged; every operation also obeys this original
+    phase deadline, including setup. Only bounded cleanup may outlive it.
+    """
+    def __init__(self,runner,seconds):
+        require(seconds in (120,900,2100) and set(RUNTIME_CASES)<=set(runner.cases))
+        require('packaged_tls_modes' in runner.data)
+        self.runner=runner;self.deadline=time.monotonic()+seconds;self.binding=None
+        self.control_key=(runner.directory/runner.data['inject']['tools']['control.key']).read_text().strip()
+        self.mode=None;self.stopped_id=None
+
+    def budget(self,timeout):
+        require(type(timeout) in (int,float) and timeout>0)
+        value=min(timeout,self.deadline-time.monotonic());require(value>0);return value
+
+    def mutate(self,args,timeout):
+        verify_source(self.runner.data)
+        return self.runner.call(self.runner.compose+args,timeout=timeout)
+
+    def remote(self,operation,timeout,binding=None,cleanup=False,actor='victim'):
+        deadline=time.monotonic()+min(30,timeout) if cleanup else min(self.deadline,time.monotonic()+self.budget(timeout))
+        require(actor in ('victim','control'));data={'operation':operation,'deadline':deadline,'actor':actor}
+        if binding is not None:data['binding']=binding
+        raw=self.runner.call(['docker','exec','-i',self.runner.cid('packaged-tools'),'python','-B','-c',PACKAGED_REMOTE],
+            timeout=max(.001,deadline-time.monotonic()),payload=json.dumps(data,separators=(',',':')).encode('ascii'))
+        require(len(raw)<=16384)
+        return json.loads(raw)
+
+    def setup(self):
+        for database in ('auth-db','user-db','sso-db'):
+            state=json.loads(self.runner.call(['docker','inspect','--format','{{json .State}}',self.runner.cid(database)]))
+            require(state.get('Running') is True and state.get('Health',{}).get('Status')=='healthy')
+        self.mutate(['stop','--timeout','5','tools','auth-service'],self.budget(15))
+        self.mutate(['rm','-f','tools','auth-service'],self.budget(15))
+        self.mutate(['--profile','packaged','up','--no-build','--no-deps','-d','packaged-tools'],self.budget(30))
+        sources={'provision.py':ROOT/'scripts/provision-production-provider-fixture.py',
+            'test_production_provider_acceptance.py':ROOT/'sso-service/provider/acceptance-fixture/test_production_provider_acceptance.py',
+            'replica-managed-witness.py':ROOT/'scripts/replica-managed-witness.py'}
+        entries={name:path.read_bytes() for name,path in sources.items()}
+        for name in ('acceptance.json','packaged-victim.json','provision.json','ca.crt','control.key'):
+            entries[name]=(self.runner.directory/self.runner.data['inject']['tools'][name]).read_bytes()
+        self.runner.inject_bytes('packaged-tools',entries)
+        self.restart_peer(self.budget(30))
+
+    def restart_peer(self,timeout):
+        end=time.monotonic()+self.budget(timeout)
+        self.mutate(['--profile','packaged','stop','--timeout','5','packaged-peer'],min(10,end-time.monotonic()))
+        self.mutate(['--profile','packaged','rm','-f','packaged-peer'],min(10,end-time.monotonic()))
+        self.mutate(['--profile','packaged','up','--no-build','--no-deps','-d','packaged-peer'],min(15,end-time.monotonic()))
+        entries={name:(self.runner.directory/path).read_bytes() for name,path in self.runner.data['inject']['auth-service'].items()}
+        properties=entries['peer.properties'].decode('ascii');require(properties.count('mode=peer\n')==1)
+        entries['peer.properties']=properties.replace('mode=peer\n','mode=packaged-peer\n').encode('ascii')
+        self.runner.inject_bytes('packaged-peer',entries);self.runner.release('packaged-peer')
+        # Ownership/readiness of the real listener, never a synthetic serving flag.
+        while True:
+            require(time.monotonic()<end)
+            try:
+                require(self.remote('peer_ready',min(9,end-time.monotonic()))=={'peer_ready':True});break
+            except CommandFailure:
+                time.sleep(min(.1,max(0,end-time.monotonic())))
+
+    def enroll_victim(self):
+        selected=self.runner.directory/self.runner.data['packaged_victim']['controller_environment']
+        self.mutate(['stop','--timeout','10','production-controller'],self.budget(20))
+        self.mutate(['rm','-f','production-controller'],self.budget(15))
+        path=self.runner.directory/('packaged-controller-'+secrets.token_hex(8)+'.json')
+        descriptor=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+        with os.fdopen(descriptor,'w') as stream:
+            json.dump({'services':{'production-controller':{'env_file':[str(selected)],
+                'environment':{'AUTH_PRODUCTION_ACCEPTANCE_MIGRATION_ENABLED':'false'}}}},stream,separators=(',',':'))
+        self.runner.compose+=['--file',str(path)]
+        self.mutate(['--profile','controller','up','--no-build','--no-deps','-d','production-controller'],self.budget(30))
+        self.runner.inject('production-controller',self.runner.data['inject']['production-controller']);self.runner.release('production-controller')
+        end=time.monotonic()+self.budget(120)
+        while True:
+            require(time.monotonic()<end)
+            try:
+                require(self.remote('controller_ready',min(9,end-time.monotonic()))=={'controller_ready':True});break
+            except CommandFailure:time.sleep(min(.1,max(0,end-time.monotonic())))
+        require(self.remote('enroll',self.budget(300))=={'state':'genuine_registration_complete'})
+
+    def augment_enabled_without_network(self,timeout):
+        verify_source(self.runner.data)
+        # Private settings are supplied by file, never expanded into argv/output.
+        identifier=self.runner.call(['docker','create','--network','none','--cap-drop','ALL',
+            '--security-opt','no-new-privileges:true','--label','com.docker.compose.project='+self.runner.project,
+            '--label','com.docker.compose.service=packaged-augmentation','--env-file',
+            str(self.runner.directory/self.runner.data['environments']['SSO']),
+            '-e','INTERNAL_GRPC_ENABLED=true','-e','INTERNAL_RPC_TRANSPORT=grpc',
+            self.runner.data['images']['SSO'],'build','--db=postgres'],timeout=self.budget(timeout)).decode('ascii').strip()
+        require(re.fullmatch('[a-f0-9]{64}',identifier))
+        try:
+            row=json.loads(self.runner.call(['docker','inspect',identifier],timeout=self.budget(timeout)))[0]
+            require(row['Config']['Labels']['com.docker.compose.project']==self.runner.project and row['HostConfig']['NetworkMode']=='none')
+            require(row['Image']==self.runner.data['images']['SSO'])
+            self.runner.call(['docker','start','-a',identifier],timeout=self.budget(timeout))
+            state=json.loads(self.runner.call(['docker','inspect','--format','{{json .State}}',identifier],timeout=self.budget(timeout)))
+            require(state.get('Running') is False and type(state.get('ExitCode')) is int and state['ExitCode']==0)
+            return {'exit_code':state['ExitCode'],'network_disabled':row['HostConfig']['NetworkMode']=='none'}
+        finally:
+            verify_source(self.runner.data)
+            owner=self.runner.call(['docker','inspect','--format','{{index .Config.Labels "com.docker.compose.project"}}',identifier],timeout=10).decode('ascii').strip()
+            require(owner==self.runner.project)
+            self.runner.call(['docker','rm','-f',identifier],timeout=15)
+
+    def stop(self,timeout):
+        self.stopped_id=self.runner.cid('sso-service')
+        self.mutate(['stop','--timeout',str(max(1,min(20,int(timeout)-1))),'sso-service'],timeout)
+
+    def stopped(self,timeout):
+        require(self.stopped_id is not None and self.runner.cid('sso-service')==self.stopped_id)
+        state=json.loads(self.runner.call(['docker','inspect','--format','{{json .State}}',self.stopped_id],timeout=timeout))
+        socket=self.remote('socket',timeout,cleanup=True)
+        require(type(socket) is dict and set(socket)=={'listening'} and type(socket['listening']) is bool)
+        return {'process_exited':state.get('Running') is False and state.get('OOMKilled') is False
+            and type(state.get('ExitCode')) is int and state['ExitCode'] in (0,143),'rpc_closed':not socket['listening']}
+
+    def start(self,mode,timeout):
+        end=time.monotonic()+self.budget(timeout)
+        require(type(mode.value) is tuple and mode.value in ((True,False),(False,True),(True,True)))
+        self.stop(min(25,end-time.monotonic()))
+        self.mutate(['rm','-f','sso-service'],min(15,end-time.monotonic()))
+        path=self.runner.directory/('packaged-mode-'+secrets.token_hex(8)+'.json')
+        flags={'INTERNAL_RPC_TRANSPORT':'grpc' if mode.value[0] else 'http','INTERNAL_GRPC_ENABLED':'true' if mode.value[1] else 'false'}
+        descriptor=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+        with os.fdopen(descriptor,'w') as stream:json.dump({'services':{'sso-service':{'environment':flags}}},stream,separators=(',',':'))
+        self.runner.compose+=['--file',str(path)]
+        self.mutate(['--profile','runtime','up','--no-build','--no-deps','-d','sso-service'],min(30,end-time.monotonic()))
+        self.runner.inject('sso-service',self.runner.data['inject']['sso-service']);self.runner.release('sso-service')
+        self.mode=mode
+        while True:
+            require(time.monotonic()<end)
+            if self.remote('ready',min(5,end-time.monotonic()))=={'ready':True}:
+                if not mode.value[1]:break
+                try:
+                    require(self.remote('health',min(9,end-time.monotonic()))=={'serving':True});break
+                except CommandFailure:pass
+            time.sleep(min(.1,max(0,end-time.monotonic())))
+
+    def observe(self,timeout):
+        running=self.runner.call(['docker','inspect','--format','{{.State.Running}}',self.runner.cid('sso-service')],timeout=self.budget(timeout)).strip()
+        ready=self.remote('ready',timeout);socket=self.remote('socket',timeout)
+        require(type(ready) is dict and set(ready)=={'ready'} and type(ready['ready']) is bool)
+        require(type(socket) is dict and set(socket)=={'listening'} and type(socket['listening']) is bool)
+        require(running in (b'true',b'false'))
+        if self.mode is not None and self.mode.value[1]:require(self.remote('health',timeout)=={'serving':True})
+        return {'process_alive':running==b'true','ready':ready['ready'],'rpc_listening':socket['listening']}
+
+    def tls(self,mode,timeout):
+        require(mode in self.runner.data['packaged_tls_modes'])
+        end=time.monotonic()+self.budget(timeout)
+        self.mutate(['--profile','packaged','stop','--timeout','1','packaged-tls'],max(.001,end-time.monotonic()))
+        self.mutate(['--profile','packaged','rm','-f','packaged-tls'],max(.001,end-time.monotonic()))
+        self.mutate(['--profile','packaged','up','--no-build','--no-deps','-d','packaged-tls'],max(.001,end-time.monotonic()))
+        self.runner.inject('packaged-tls',self.runner.data['packaged_tls_modes'][mode]);self.runner.release('packaged-tls')
+        identity=self.runner.cid('packaged-tls')
+        require(self.runner.call(['docker','wait',identity],timeout=max(.001,end-time.monotonic())).strip()==b'0')
+        raw=self.runner.call(['docker','logs',identity],timeout=max(.001,end-time.monotonic()))
+        require(len(raw)<=512);result=json.loads(raw)
+        require(result=={'phase':'packaged_tls','mode':mode,'status':'accepted' if mode=='TRUSTED' else 'rejected'})
+        return result
+
+    def typed_observation(self,timeout):
+        if self.binding is None:
+            require(self.remote('health',timeout)=={'serving':True})
+        else:
+            positive=self.remote('login',timeout,actor='control')
+            require(positive['sid']!=self.binding['sid'])
+            result=self.remote('positive',timeout)
+            require(result=={'state':'ACTIVE','binding_tag':packaged_binding_tag(self.control_key,positive)})
+        return {'serving':True}
+
+    def capture_genuine_session(self,timeout):
+        if self.binding is not None:
+            self.binding=None
+            self.restart_peer(min(30,timeout))
+            self.start(self.mode,self.budget(timeout))
+        require(self.remote('arm',timeout)=={'state':'capture_armed'})
+        self.binding=self.remote('login',timeout)
+        require(self.observe_captured_session(timeout)=='ACTIVE')
+
+    def observe_captured_session(self,timeout):
+        require(self.binding is not None)
+        result=self.remote('observe',timeout)
+        require(type(result) is dict and set(result)=={'state','binding_tag'}
+            and result['state'] in ('ACTIVE','REJECTED_UNAVAILABLE')
+            and hmac.compare_digest(result['binding_tag'],packaged_binding_tag(self.control_key,self.binding)))
+        return result['state']
+
+    def realm_session_policy(self,timeout):return self.remote('policy',timeout)
+
+    def wait_quiescent(self,seconds):
+        require(type(seconds) in (int,float) and 0<seconds<=60)
+        require(seconds<=self.budget(seconds));time.sleep(seconds)
+
+    def remove(self,kind,timeout):
+        require(kind in ('session','user') and self.binding is not None)
+        require(self.remote('remove_'+kind,timeout,self.binding)=={'removed':True})
+
+    def close(self):
+        failure=None;end=time.monotonic()+30
+        def cleanup_budget(cap):
+            remaining=end-time.monotonic();require(remaining>0);return min(cap,remaining)
+        try:
+            self.stop(cleanup_budget(20))
+            require(self.stopped(cleanup_budget(4))=={'process_exited':True,'rpc_closed':True})
+        except Exception as unavailable:failure=unavailable
+        finally:
+            self.mutate(['--profile','packaged','stop','--timeout','1',*PACKAGED_SERVICES],cleanup_budget(3))
+            self.mutate(['--profile','packaged','rm','-f',*PACKAGED_SERVICES],cleanup_budget(3))
+            require(not self.runner.call(self.runner.compose+['--profile','packaged','ps','-aq',*PACKAGED_SERVICES],timeout=cleanup_budget(2)).strip())
+        cleanup_budget(.001)
+        if failure is not None:raise failure
+
+
 def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument('--manifest', required=True)
+    parser.add_argument('--packaged',action='store_true')
     args = parser.parse_args()
     def interrupted(signum, frame):
         raise Refused() from None
     signal.signal(signal.SIGTERM, interrupted)
-    runner, receipt = None, {'phase': 'sso_rpc_acceptance', 'status': 'not_verified', 'whole_issue_complete': False}
+    runner, receipts = None, []
     try:
         require(os.environ.get('CI') == 'true'
                 and os.environ.get('ARMONEY_DISPOSABLE_CI') == 'true'
                 and os.environ.get('DOCKER_HOST') == 'unix:///run/inner-docker/docker.sock'
                 and not os.environ.get('DOCKER_CONTEXT') and not os.environ.get('COMPOSE_FILE'))
+        requested_mode=os.environ.get('SSO_PROOF_MODE','Baseline')
+        require(requested_mode in ('Baseline','Packaged') and args.packaged==(requested_mode=='Packaged'))
         path = Path(args.manifest)
         data = parse_manifest(path)
+        if args.packaged:require('packaged_tls_modes' in data and 'packaged_victim' in data)
         if os.environ.get('GITHUB_ACTIONS') == 'true':
             require(not os.environ.get('SSO_PROOF_CUSTODY_FILE'))
             manual = None
         else:
             manual = manual_guard((data['source_revision'], data['source_archive_sha256']))
+            mode=manual.get('mode','Baseline')
+            require(mode==requested_mode)
         runner = Runner(data, path.parent, manual)
-        receipt = runner.execute()
+        receipts.append(runner.execute())
+        if args.packaged:
+            for receipt in runner.execute_packaged():receipts.append(receipt)
     except Exception as error:
+        phase=('sso_'+runner.phase) if runner is not None and runner.phase in ('packaged_setup','packaged_lifecycle','packaged_natural_expiry','packaged_removal') else 'sso_rpc_acceptance'
+        receipt={'phase':phase,'status':'not_verified','whole_issue_complete':False}
         receipt.update(closed_runtime_failure(error,getattr(runner,'current_operation',None)))
+        if runner is not None:receipt.update(runner.runtime_failure_state(error))
         receipt['checkpoint'] = runner.phase if runner is not None else 'custody'
+        receipts.append(receipt)
     finally:
         if runner is not None:
             try:
                 runner.cleanup()
             except Exception:
-                receipt = {'phase': 'sso_rpc_acceptance', 'status': 'cleanup_failed', 'whole_issue_complete': False}
-    print(json.dumps(receipt, separators=(',', ':')))
-    return 0 if receipt['status'] == 'scoped_passed' else 1
+                failure={'phase':'sso_rpc_acceptance','status':'cleanup_failed','whole_issue_complete':False}
+                if args.packaged:receipts.append(failure)
+                else:receipts=[failure]
+    for receipt in receipts:print(json.dumps(receipt,separators=(',',':')))
+    return 0 if receipts and all(receipt['status']=='scoped_passed' for receipt in receipts) else 1
 
 
 if __name__ == '__main__':

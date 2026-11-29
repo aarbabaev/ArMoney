@@ -163,6 +163,27 @@ uncertain-result and recovery acceptance remains mandatory; the configuration
 overlay is not financial evidence. Record the deployed revision and evidence;
 pending/failed checks must remain explicit.
 
+## Disposable packaged SSO acceptance
+
+`infra/local-ci/Start-SsoProof.ps1` defaults to `-Mode Baseline`. The explicit
+`-Mode Packaged` extension requires that unchanged baseline first, followed by
+four separately recorded phases: setup, lifecycle, natural expiry and removal.
+Mode, source revision/archive and all seven actual application images must match
+the custody record. This is a manual disposable proof, not a GitHub CI result.
+
+The lifecycle phase checks packaged listener/client flags, real TLS rejection and
+shutdown/recovery. Natural expiry uses a fresh genuine provider session and a
+quiescent 1921-second observation interval for the pinned 1800-second idle policy;
+the short observation response lease is not session expiry. It runs separately
+from the original 900-second baseline budget. A distinct live control session and
+typed provider rejection distinguish absence from a transport outage. Removal
+also requires actual provider session absence.
+
+A failed later phase can retain validated completed-prefix receipts for diagnosis.
+It cannot turn a nonzero child exit, incomplete phase or unverified cleanup into
+success. Source tests and driver compilation do not establish that these runtime
+cases passed; packaged execution and deployment remain separate gates.
+
 ## Scoped generator verification
 
 The external generator passed a network-isolated ephemeral proof for all eight

@@ -68,6 +68,47 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual(R.parse_manifest(self.write(root, data)), data)
             process.assert_not_called()
 
+    def packaged(self,root):
+        data=self.fixture(root)
+        def write(name,body):
+            path=root/name;path.write_bytes(body);path.chmod(0o600);return name
+        baseline=json.loads((root/'acceptance.json').read_bytes())
+        baseline.update(username='+971501234567',email='baseline@fixture.test')
+        write('acceptance.json',json.dumps(baseline).encode())
+        victim=dict(baseline,username='+971501234569',email='victim@fixture.test')
+        write('packaged-victim.json',json.dumps(victim).encode())
+        original='AUTH_PRODUCTION_ACCEPTANCE_USERNAME='+baseline['username']+'\nAUTH_PRODUCTION_ACCEPTANCE_EMAIL='+baseline['email']+'\nDB_URL=synthetic-owning-db\n'
+        write('controller.env',original.encode());data['environments']['CONTROLLER']='controller.env'
+        write('controller-packaged.env',original.replace(baseline['username'],victim['username']).replace(baseline['email'],victim['email']).encode())
+        data['packaged_victim']={'configuration':'packaged-victim.json','controller_environment':'controller-packaged.env'}
+        data['inject']['tools']['packaged-victim.json']='packaged-victim.json'
+        modes={}
+        for mode in ('TRUSTED','MISSING_CLIENT_CERT','UNTRUSTED_CLIENT_CERT','WRONG_HOSTNAME'):
+            name=write('packaged-'+mode+'.properties',('mode='+mode+'\ntrust_password='+'a'*64+'\nkey_password='+'b'*64+'\n').encode())
+            modes[mode]={'packaged-tls.properties':name,'trust.p12':'private.dat','key.p12':'private.dat'}
+        data['packaged_tls_modes']=modes
+        return data
+
+    def test_packaged_optional_block_is_closed_and_never_claims_certificate_validity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);data=self.packaged(root)
+            self.assertEqual(R.parse_manifest(self.write(root,data)),data)
+            for key in ('packaged_victim','packaged_tls_modes'):
+                changed=dict(data);changed.pop(key)
+                with self.assertRaises(R.Refused):R.parse_manifest(self.write(root,changed))
+            data['packaged_tls_modes']['OTHER']=data['packaged_tls_modes']['TRUSTED']
+            with self.assertRaises(R.Refused):R.parse_manifest(self.write(root,data))
+
+    def test_packaged_actor_cannot_change_database_authority_or_reuse_baseline_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);data=self.packaged(root)
+            controller=root/'controller-packaged.env';original=controller.read_bytes()
+            controller.write_bytes(original.replace(b'synthetic-owning-db',b'foreign-db'))
+            with self.assertRaises(R.Refused):R.parse_manifest(self.write(root,data))
+            controller.write_bytes(original)
+            victim=root/'packaged-victim.json';value=json.loads(victim.read_bytes());value['email']='baseline@fixture.test';victim.write_text(json.dumps(value))
+            with self.assertRaises(R.Refused):R.parse_manifest(self.write(root,data))
+
     def test_mutable_images_external_paths_and_unknown_roles_rejected(self):
         for mutation in ('image', 'path', 'role'):
             with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as directory:
@@ -356,6 +397,69 @@ class BeforeIoTests(unittest.TestCase):
         self.assertIn('RPC_ACCEPTANCE_SSO_IMAGE', source)
 
 
+class PackagedHookGuards(unittest.TestCase):
+    def adapter(self):
+        value=R.PackagedAdapter.__new__(R.PackagedAdapter)
+        value.deadline=100;value.control_key='C'*64
+        value.binding={'iss':'https://fixture.local:8443/sso/realms/armoney','sub':'synthetic-subject','sid':'session-one'}
+        return value
+    def test_original_phase_budget_never_resets_and_expiry_fails_closed(self):
+        adapter=self.adapter()
+        with patch.object(R.time,'monotonic',return_value=95):self.assertEqual(adapter.budget(20),5)
+        with patch.object(R.time,'monotonic',return_value=100):
+            with self.assertRaises(R.Refused):adapter.budget(20)
+        with patch.object(R.time,'monotonic',return_value=95),patch.object(R.time,'sleep') as pause:
+            with self.assertRaises(R.Refused):adapter.wait_quiescent(6)
+            pause.assert_not_called()
+    def test_hmac_tag_binds_length_delimited_issuer_subject_session_and_private_key(self):
+        adapter=self.adapter();binding=adapter.binding
+        tag=R.packaged_binding_tag(adapter.control_key,binding)
+        self.assertRegex(tag,r'^[A-Za-z0-9_-]{43}$')
+        self.assertNotEqual(tag,R.packaged_binding_tag('D'*64,binding))
+        for field in binding:
+            self.assertNotEqual(tag,R.packaged_binding_tag(adapter.control_key,dict(binding,**{field:binding[field]+'x'})))
+        self.assertNotIn(binding['sub'],tag)
+    def test_captured_status_requires_exact_tag_and_closed_status(self):
+        adapter=self.adapter();tag=R.packaged_binding_tag(adapter.control_key,adapter.binding)
+        for result in ({'state':'INACTIVE','binding_tag':tag},{'state':'REJECTED_UNAVAILABLE','binding_tag':'wrong'},
+                       {'state':'ACTIVE','binding_tag':tag,'unknown':True}):
+            adapter.remote=Mock(return_value=result)
+            with self.assertRaises(R.Refused):adapter.observe_captured_session(1)
+    def test_separate_positive_control_must_have_distinct_real_session(self):
+        adapter=self.adapter();adapter.remote=Mock(return_value=dict(adapter.binding))
+        with self.assertRaises(R.Refused):adapter.typed_observation(10)
+        adapter.remote.assert_called_once_with('login',10,actor='control')
+    def test_failed_setup_always_closes_owned_helpers_without_receipt(self):
+        runner=R.Runner.__new__(R.Runner);runner.data={'packaged_victim':{},'packaged_tls_modes':{}};runner.cases=list(R.RUNTIME_CASES)
+        adapter=Mock();adapter.setup.side_effect=R.Refused()
+        with patch.object(R,'verify_source'),patch.object(R,'PackagedAdapter',return_value=adapter):
+            with self.assertRaises(R.Refused):list(runner.execute_packaged())
+        adapter.close.assert_called_once();self.assertEqual(runner.cases,list(R.RUNTIME_CASES))
+    def test_remote_source_never_returns_tokens_or_uses_jwt_expiry_as_session_expiry(self):
+        compile(R.PACKAGED_REMOTE,'packaged-remote-hook','exec')
+        self.assertIn("C.proof(C.introspect(wire,tokens['access_token']),True)",R.PACKAGED_REMOTE)
+        self.assertIn("result={key:claims[key] for key in ('iss','sub','sid')}",R.PACKAGED_REMOTE)
+        self.assertNotIn("claims['exp']",R.PACKAGED_REMOTE)
+        self.assertIn("realm.get(key,0)",R.PACKAGED_REMOTE)
+        self.assertIn("admin.call('DELETE',P.REALM+'/sessions/'",R.PACKAGED_REMOTE)
+        self.assertEqual(len(R.RUNTIME_CASES),16)
+    def test_malformed_socket_result_cannot_pass_client_only_closed_listener(self):
+        adapter=self.adapter();adapter.runner=Mock();adapter.runner.cid.return_value='a'*64;adapter.runner.call.return_value=b'true'
+        adapter.remote=Mock(side_effect=[{'ready':True},{'listening':0}]);adapter.mode=None
+        with patch.object(R.time,'monotonic',return_value=95):
+            with self.assertRaises(R.Refused):adapter.observe(4)
+    def test_forced_kill_cannot_pass_graceful_provider_shutdown(self):
+        adapter=self.adapter();adapter.runner=Mock();adapter.stopped_id='a'*64
+        adapter.runner.cid.return_value=adapter.stopped_id
+        adapter.runner.call.return_value=json.dumps({'Running':False,'OOMKilled':False,'ExitCode':137}).encode()
+        adapter.remote=Mock(return_value={'listening':False})
+        self.assertEqual(adapter.stopped(10),{'process_exited':False,'rpc_closed':True})
+    def test_baseline_failure_prevents_any_packaged_resource_or_identity_setup(self):
+        runner=Mock();runner.cases=[]
+        with self.assertRaises(R.Refused):R.PackagedAdapter(runner,900)
+        runner.call.assert_not_called()
+
+
 class RunnerHelperCopyRegression(unittest.TestCase):
     def test_real_constructor_keeps_helper_copy_callable_and_custody_identity_separate(self):
         manifest={'source_revision':'a'*40,'source_archive_sha256':'b'*64,'images':{},'environments':{}}
@@ -366,6 +470,85 @@ class RunnerHelperCopyRegression(unittest.TestCase):
         runner.inject_bytes=Mock()
         runner.source(source,'provision.py')
         runner.inject_bytes.assert_called_once_with('tools',{'provision.py':b'# public fixture helper\n'},item='provisioner')
+
+
+class FailedChildEvidenceGuards(unittest.TestCase):
+    """Synthetic protocol receipts, never packaged/runtime success evidence."""
+    def context(self,packaged=True):
+        return {'source_revision':'a'*40,'source_archive_sha256':'b'*64,'execution_kind':'manual-owned-dind',
+            'image_ids':{role:'sha256:'+'c'*64 for role in ('SSO','AUTH','USER','GATEWAY','SMS','DRIVER','CONTROLLER')},'packaged':packaged}
+    def baseline(self):
+        context=self.context()
+        return {'phase':'sso_rpc_acceptance','status':'scoped_passed','execution_kind':context['execution_kind'],
+            'source_revision':context['source_revision'],'source_archive_sha256':context['source_archive_sha256'],
+            'github_ci_green':False,'whole_issue_complete':False,'cases':list(R.BASELINE_CASES),'pending':list(R.PENDING)}
+    def packaged(self,phase):
+        result=self.baseline();result.pop('pending');result.update(phase=phase,cases=list(R.PACKAGED_CASES[phase]),
+            image_ids=self.context()['image_ids'],phase_cleanup_complete=True);return result
+    def buffers(self,*rows):return ((b'\n'.join(json.dumps(row).encode() for row in rows)+b'\n'),b'')
+    def test_only_completed_source_bound_ordered_prefix_survives_later_failure(self):
+        baseline=self.baseline();first=self.packaged('sso_packaged_setup')
+        result=R.validated_success_receipts(self.buffers(baseline,first,{'phase':'sso_packaged_lifecycle','status':'not_verified','private':'PRIVATE_SENTINEL'}),self.context())
+        self.assertEqual(result,[baseline,first]);self.assertNotIn('PRIVATE_SENTINEL',repr(result))
+    def test_wrong_source_extra_fields_images_and_duplicate_phase_never_preserve_success(self):
+        baseline=self.baseline()
+        for row in (dict(baseline,source_revision='d'*40),dict(baseline,private='PRIVATE_SENTINEL')):
+            self.assertEqual(R.validated_success_receipts(self.buffers(row),self.context()),[])
+        bad=self.packaged('sso_packaged_setup');bad['image_ids']={}
+        self.assertEqual(R.validated_success_receipts(self.buffers(baseline,bad),self.context()),[baseline])
+        self.assertEqual(R.validated_success_receipts(self.buffers(baseline,baseline),self.context()),[])
+    def test_unrequested_packaged_mode_and_incomplete_stdout_line_are_rejected(self):
+        self.assertEqual(R.validated_success_receipts(self.buffers(self.baseline(),self.packaged('sso_packaged_setup')),self.context(False)),[])
+        raw=json.dumps(self.baseline()).encode()
+        self.assertEqual(R.validated_success_receipts((raw,b''),self.context()),[])
+    def test_real_nonzero_child_stays_failed_even_with_valid_partial_baseline(self):
+        import sys
+        runner=R.Runner.__new__(R.Runner);runner.manual=None;runner.environment=dict(os.environ)
+        program='import sys;print('+repr(json.dumps(self.baseline()))+');sys.exit(7)'
+        with self.assertRaises(R.CommandFailure) as caught:
+            runner.call([sys.executable,'-c',program],success_context=self.context())
+        self.assertEqual(caught.exception.metadata['exit_code'],7)
+        self.assertEqual(caught.exception.metadata['validated_success_receipts'],[self.baseline()])
+
+
+class RuntimeFailureDiagnosticsTests(unittest.TestCase):
+    def runner(self):
+        runner=R.Runner.__new__(R.Runner);runner.phase='runtime';runner.project='synthetic-owned-project'
+        runner.compose=['docker','compose','--project-name',runner.project];runner.current_operation=None
+        return runner
+    def test_failed_actual_readiness_helper_keeps_exact_target_and_operation(self):
+        runner=self.runner();runner.tools=Mock(side_effect=R.CommandFailure(1))
+        with self.assertRaises(R.CommandFailure) as caught:runner.ready('http://auth-backend:8080/ready')
+        detail=R.closed_runtime_failure(caught.exception,runner.current_operation)
+        self.assertEqual(detail['service'],'auth-backend');self.assertEqual(detail['operation'],'readiness_http')
+        self.assertEqual(detail['exit_code'],1)
+    def test_owned_container_snapshot_retains_only_closed_state_health_exit_and_oom(self):
+        runner=self.runner();runner.runtime_operation('auth-backend','readiness_http')
+        state={'state':'exited','exit':1,'oom':False,'health':'unhealthy','private':'PRIVATE_SENTINEL'}
+        runner.call=Mock(side_effect=[b'a'*64,runner.project.encode(),json.dumps(state).encode()])
+        result=runner.runtime_failure_state(R.CommandFailure(1))
+        self.assertEqual(result,{'container_state':'exited','container_exit_code':1,'container_oom_killed':False,'container_health':'unhealthy'})
+        self.assertNotIn('PRIVATE_SENTINEL',repr(result))
+        template=runner.call.call_args.args[0][3]
+        self.assertIn('.State.Status',template)
+        self.assertNotIn('.Log',template);self.assertNotIn('.Env',template);self.assertNotIn('.Error',template)
+        raw=json.dumps(dict(result,phase='sso_rpc_acceptance',status='not_verified',service='auth-backend',operation='readiness_http',private='PRIVATE_SENTINEL')).encode()+b'\n'
+        retained=R.sanitized_child_receipts([raw,b''])[0]
+        self.assertEqual(retained['container_exit_code'],1);self.assertEqual(retained['operation'],'readiness_http')
+        self.assertNotIn('PRIVATE_SENTINEL',repr(retained))
+    def test_wrong_owner_or_missing_container_is_not_adopted(self):
+        runner=self.runner();runner.runtime_operation('sso-service','runtime_up')
+        runner.call=Mock(side_effect=[b'a'*64,b'foreign-project'])
+        self.assertEqual(runner.runtime_failure_state(R.CommandFailure(1)),{'container_state':'unavailable'})
+        self.assertEqual(runner.call.call_count,2)
+        runner.call=Mock(return_value=b'')
+        self.assertEqual(runner.runtime_failure_state(R.CommandFailure(1)),{'container_state':'missing'})
+    def test_prepare_diagnostic_and_sms_readiness_do_not_broaden_injection_targets(self):
+        runner=self.runner();runner.phase='provision';runner.tools=Mock(side_effect=R.CommandFailure(1))
+        with self.assertRaises(R.CommandFailure):runner.ready('http://sso-service:8080/sso/realms/master')
+        self.assertEqual(runner.current_operation['service'],'sso-prepare')
+        self.assertIn('sms-sandbox',R.DIAGNOSTIC_SERVICES);self.assertNotIn('sms-sandbox',R.SERVICES)
+        with self.assertRaises(R.Refused):runner.inject_bytes('sms-sandbox',{'ready':b'x'})
 
 
 if __name__ == '__main__':

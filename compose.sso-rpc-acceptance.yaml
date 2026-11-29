@@ -114,5 +114,31 @@ services:
     user: "1000:1000"
     entrypoint: [python, -B, -c]
     command: ['import time; time.sleep(900)']
+  packaged-tools:
+    <<: *process
+    profiles: [packaged]
+    image: ${RPC_ACCEPTANCE_PYTHON_IMAGE:?Supply pinned disposable Python image}
+    environment: {CI: "true", ARMONEY_DISPOSABLE_CI: "true"}
+    user: "1000:1000"
+    entrypoint: [python, -B, -c]
+    command: ['import time; time.sleep(2100)']
+  packaged-peer:
+    <<: *process
+    profiles: [packaged]
+    image: ${RPC_ACCEPTANCE_DRIVER_IMAGE:?Supply disposable typed RPC peer image}
+    environment: {CI: "true", ARMONEY_DISPOSABLE_CI: "true"}
+    user: "1000:1000"
+    networks:
+      rpc-acceptance: {aliases: [auth-service]}
+    entrypoint: [/bin/sh, -ec]
+    command: ['i=0; while [ ! -f /run/armoney-rpc/ready ]; do i=$$((i+1)); [ "$$i" -lt 120 ]; sleep 1; done; exec java -cp "/opt/rpc-driver/lib/*" com.arman.bank.sso.acceptance.RpcAcceptanceMain /run/armoney-rpc/peer.properties']
+  packaged-tls:
+    <<: *process
+    profiles: [packaged]
+    image: ${RPC_ACCEPTANCE_DRIVER_IMAGE:?Supply disposable typed RPC driver image}
+    environment: {CI: "true", ARMONEY_DISPOSABLE_CI: "true"}
+    user: "1000:1000"
+    entrypoint: [/bin/sh, -ec]
+    command: ['i=0; while [ ! -f /run/armoney-rpc/ready ]; do i=$$((i+1)); [ "$$i" -lt 120 ]; sleep 1; done; exec java -cp "/opt/rpc-driver/lib/*" com.arman.bank.sso.acceptance.PackagedTlsProbeMain /run/armoney-rpc/packaged-tls.properties']
 networks:
   rpc-acceptance: {internal: true}

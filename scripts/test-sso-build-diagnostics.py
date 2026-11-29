@@ -14,6 +14,51 @@ spec.loader.exec_module(B)
 R = B.R
 
 class DiagnosticsTests(unittest.TestCase):
+    def acceptance_fixture(self,packaged):
+        context={'source_revision':'a'*40,'source_archive_sha256':'b'*64,'execution_kind':'manual-owned-dind','image_ids':{role:'sha256:'+str(i)*64 for i,role in enumerate(('SSO','AUTH','USER','GATEWAY','SMS','DRIVER','CONTROLLER'),1)},'packaged':packaged}
+        baseline={'phase':'sso_rpc_acceptance','status':'scoped_passed','execution_kind':'manual-owned-dind','github_ci_green':False,'source_revision':'a'*40,'source_archive_sha256':'b'*64,'cases':list(R.BASELINE_CASES),'pending':list(R.PENDING),'whole_issue_complete':False}
+        rows=[baseline]
+        if packaged:
+            for phase,cases in R.PACKAGED_CASES.items():rows.append({key:value for key,value in baseline.items() if key not in ('pending','cases','phase')}|{'phase':phase,'cases':list(cases),'image_ids':context['image_ids'],'phase_cleanup_complete':True})
+        return context,rows
+
+    def test_caller_closed_mode_and_exact_receipt_vectors_reject_scope_confusion(self):
+        import copy
+        for packaged in (False,True):
+            context,rows=self.acceptance_fixture(packaged)
+            raw=lambda r:(chr(10).join(json.dumps(row) for row in r)+chr(10)).encode()
+            self.assertEqual(B.validate_acceptance(raw(rows),context),rows)
+            args=B.acceptance_arguments('Packaged' if packaged else 'Baseline','receipt','dist')
+            self.assertEqual(args[-1]=='--packaged',packaged)
+            for change in ('source','case','status','extra','cleanup','mode'):
+                bad=copy.deepcopy(rows);target=bad[-1]
+                if change=='source':target['source_revision']='c'*40
+                elif change=='case':target['cases'].append('invented')
+                elif change=='status':target['status']='passed'
+                elif change=='extra':target['private']='PRIVATE_SENTINEL'
+                elif change=='cleanup':target['whole_issue_complete']=True
+                else:bad.append({'phase':'sso_packaged_unknown','status':'scoped_passed'})
+                with self.subTest(packaged=packaged,change=change),self.assertRaises(Exception):B.validate_acceptance(raw(bad),context)
+            if packaged:
+                for missing in range(1,5):
+                    with self.assertRaises(Exception):B.validate_acceptance(raw(rows[:missing]),context)
+                other=dict(context,packaged=False)
+                with self.assertRaises(Exception):B.validate_acceptance(raw(rows),other)
+        with self.assertRaises(Exception):B.acceptance_arguments('arbitrary','receipt','dist')
+
+    def test_actual_nonzero_child_preserves_validated_baseline_without_success(self):
+        context,rows=self.acceptance_fixture(True)
+        script='import sys;print('+repr(json.dumps(rows[0]))+');print('+repr(json.dumps({'phase':'sso_packaged_setup','status':'not_verified','checkpoint':'packaged_setup'}))+');sys.exit(7)'
+        with self.assertRaises(R.CommandFailure) as error:self.runner().call([sys.executable,'-c',script],child_diagnostics=True,success_context=context)
+        self.assertEqual(error.exception.metadata['exit_code'],7)
+        self.assertEqual(error.exception.metadata['validated_success_receipts'],rows[:1])
+        prior=B.result;B.result={'status':'pending','cleanup_verified':False,'baseline_verified':False,'packaged_verified':False}
+        try:
+            saved=B.failed(error.exception)
+            self.assertEqual(saved['status'],'not_verified');self.assertFalse(saved['cleanup_verified']);self.assertFalse(saved['packaged_verified'])
+            self.assertEqual(saved['failure']['validated_success_receipts'],rows[:1])
+        finally:B.result=prior
+
     def runner(self):
         value = R.Runner.__new__(R.Runner)
         value.manual = None
@@ -59,7 +104,7 @@ class DiagnosticsTests(unittest.TestCase):
 
     def test_wrapper_admission_failure_emits_fixed_json_without_external_calls(self):
         import subprocess
-        value=subprocess.run(['bash',str(ROOT/'scripts/run-sso-rpc-acceptance.sh')],cwd=ROOT,env={**os.environ,'CI':'false'},capture_output=True)
+        value=subprocess.run([str(Path('C:/Program Files/Git/bin/bash.exe')) if os.name=='nt' else 'bash',str(ROOT/'scripts/run-sso-rpc-acceptance.sh')],cwd=ROOT,env={**os.environ,'CI':'false'},capture_output=True)
         self.assertNotEqual(value.returncode,0)
         self.assertEqual(json.loads(value.stdout),{'phase':'rpc_acceptance_wrapper','status':'not_verified','checkpoint':'admission','category':'command_failed'})
 

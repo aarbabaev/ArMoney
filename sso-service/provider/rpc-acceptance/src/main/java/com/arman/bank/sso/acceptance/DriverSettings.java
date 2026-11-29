@@ -15,18 +15,19 @@ final class DriverSettings {
         "SSO_CODE_INTENT_LOOKUP_KEY","SSO_LOGIN_PROOF_CONFIRM_KEY","AUTH_TO_SSO_STATUS_KEY","CONTROL_KEY");
     private final Map<String,String> values;
     DriverSettings(Map<String,String> values){
-        if(!KEYS.containsAll(values.keySet())||!Set.of("peer","probe").contains(values.get("mode")))throw refused();
+        if(!KEYS.containsAll(values.keySet())||!Set.of("peer","probe","packaged-peer").contains(values.get("mode")))throw refused();
+        if(values.get("mode").equals("packaged-peer")&&!values.getOrDefault("fixture_profile","sso").equals("sso"))throw refused();
         if(values.get("mode").equals("probe")&&(values.containsKey("INTERNAL_AUTH_KEY")||values.containsKey("AUTH_SECONDARY_TARGET")||values.containsKey("MIGRATION_DECISION_KEY")))throw refused();
         if(!Set.of("sso","replica").contains(values.getOrDefault("fixture_profile","sso")))throw refused();
         this.values=Map.copyOf(values);
         if(!get("SSO_TARGET").equals("sso-service:9090"))throw refused();
-        if(mode().equals("peer")&&!get("AUTH_BACKEND_TARGET").equals(values.getOrDefault("fixture_profile","sso").equals("replica")?"auth-service:9090":"auth-backend:9090"))throw refused();
-        if(mode().equals("peer")){if(!get("AUTH_SECONDARY_TARGET").equals(values.getOrDefault("fixture_profile","sso").equals("replica")?"auth-b:9090":"auth-secondary:9090"))throw refused();credential(get("INTERNAL_AUTH_KEY"));if(get("INTERNAL_AUTH_KEY").length()>256)throw refused();}
+        if(peer()&&!get("AUTH_BACKEND_TARGET").equals(values.getOrDefault("fixture_profile","sso").equals("replica")?"auth-service:9090":"auth-backend:9090"))throw refused();
+        if(peer()){if(!get("AUTH_SECONDARY_TARGET").equals(values.getOrDefault("fixture_profile","sso").equals("replica")?"auth-b:9090":"auth-secondary:9090"))throw refused();credential(get("INTERNAL_AUTH_KEY"));if(get("INTERNAL_AUTH_KEY").length()>256)throw refused();}
         for(String key:List.of("AUTH_TO_SSO_STATUS_KEY","CONTROL_KEY"))credential(get(key));
         var secrets=new HashSet<String>();for(String key:List.of("INTERNAL_AUTH_KEY","MIGRATION_DECISION_KEY","AUTH_TO_SSO_STATUS_KEY","CONTROL_KEY","SSO_VERIFICATION_BRIDGE_KEY","SSO_LOGIN_PROOF_WRITE_KEY","SSO_LOGIN_PROOF_RESOLVE_KEY","SSO_CODE_INTENT_LOOKUP_KEY","SSO_LOGIN_PROOF_CONFIRM_KEY")){
             if(values.containsKey(key)){credential(get(key));if(!secrets.add(get(key)))throw refused();}
         }
-        if(mode().equals("peer"))for(String key:List.of("SSO_VERIFICATION_BRIDGE_KEY","SSO_LOGIN_PROOF_WRITE_KEY","SSO_LOGIN_PROOF_RESOLVE_KEY","SSO_CODE_INTENT_LOOKUP_KEY","SSO_LOGIN_PROOF_CONFIRM_KEY"))credential(get(key));
+        if(peer())for(String key:List.of("SSO_VERIFICATION_BRIDGE_KEY","SSO_LOGIN_PROOF_WRITE_KEY","SSO_LOGIN_PROOF_RESOLVE_KEY","SSO_CODE_INTENT_LOOKUP_KEY","SSO_LOGIN_PROOF_CONFIRM_KEY"))credential(get(key));
     }
     static DriverSettings load(Path path,Map<String,String> environment)throws Exception{
         if(!"true".equals(environment.get("CI"))||!"true".equals(environment.get("ARMONEY_DISPOSABLE_CI"))
@@ -39,6 +40,8 @@ final class DriverSettings {
     }
     String get(String name){String value=values.get(name);if(value==null||value.isBlank())throw refused();return value;}
     String mode(){return get("mode");}
+    boolean peer(){return !mode().equals("probe");}
+    int lifetimeSeconds(){return mode().equals("packaged-peer")?2100:900;}
     RpcConfiguration transport(){return RpcConfiguration.fromPurpose(values);}
     RpcConfiguration coreTransport(){return RpcConfiguration.from(values);}
     Map<String,RpcClientMethodPolicy> authClientPolicies(){var out=new HashMap<String,RpcClientMethodPolicy>();

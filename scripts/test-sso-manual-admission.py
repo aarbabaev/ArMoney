@@ -13,7 +13,7 @@ SPEC.loader.exec_module(M)
 class ManualAdmissionTests(unittest.TestCase):
     def fixture(self):
         project = 'armoney-sso-proof-' + 'a' * 32
-        data = {'version': 1, 'execution_kind': 'manual-owned-dind', 'project': project,
+        data = {'mode':'Baseline','purpose':'baseline-sso-rpc','version': 1, 'execution_kind': 'manual-owned-dind', 'project': project,
             'acceptance_project': 'armoney-rpc-ci-' + 'a' * 32, 'source_revision': 'b' * 40,
             'source_archive_sha256': 'c' * 64, 'compose_sha256': 'd' * 64,
             'controller_sha256': 'e' * 64, 'source_bundle_sha256': 'f' * 64,
@@ -28,6 +28,17 @@ class ManualAdmissionTests(unittest.TestCase):
                 'Driver': 'overlay2', 'DockerRootDir': '/var/lib/docker', 'Containers': 0}
         return data, environment, root, ('b' * 40, 'c' * 64), info
 
+    def test_closed_mode_purpose_binding_and_default_baseline(self):
+        args=list(self.fixture());M.validate(*args,True,now=1000)
+        args[1]['SSO_PROOF_MODE']='Packaged'
+        with self.assertRaises(M.Refused):M.validate(*args,True,now=1000)
+        args[0].update(mode='Packaged',purpose='packaged-sso-rpc');M.validate(*args,True,now=1000)
+        for mode,purpose in [('Baseline','baseline-sso-rpc'),('Packaged','baseline-sso-rpc'),('Packaged','other')]:
+            bad=copy.deepcopy(args);bad[0].update(mode=mode,purpose=purpose)
+            with self.assertRaises(M.Refused):M.validate(*bad,True,now=1000)
+        for badmode in ('','baseline','Packaged --extra'):
+            bad=copy.deepcopy(args);bad[1]['SSO_PROOF_MODE']=badmode
+            with self.assertRaises(M.Refused):M.validate(*bad,True,now=1000)
     def test_complete_manual_custody_accepts_without_actions_identity(self):
         data, env, root, source, info = self.fixture()
         self.assertEqual(M.validate(data, env, root, source, info, True, now=1000), data)

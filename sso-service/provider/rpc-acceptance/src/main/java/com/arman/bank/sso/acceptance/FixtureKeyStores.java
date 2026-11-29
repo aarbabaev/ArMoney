@@ -10,7 +10,7 @@ import java.util.concurrent.TimeUnit;
 public final class FixtureKeyStores {
     static final List<String> ROLES=List.of("auth-backend","auth-secondary","user-service","production-controller","sso-service","auth-service","rpc-probe","edge","smtp-sink");
     private static void require(boolean valid){if(!valid)throw DriverSettings.refused();}
-    private static void command(String password,List<String> arguments)throws Exception{
+    static void command(String password,List<String> arguments)throws Exception{
         var all=new ArrayList<String>();all.add(Path.of(System.getProperty("java.home"),"bin","keytool").toString());all.addAll(arguments);
         var builder=new ProcessBuilder(all).redirectOutput(ProcessBuilder.Redirect.DISCARD).redirectError(ProcessBuilder.Redirect.DISCARD);
         builder.environment().clear();builder.environment().put("FIXTURE_STORE_PASSWORD",password);
@@ -18,9 +18,9 @@ public final class FixtureKeyStores {
         try{if(!process.waitFor(30,TimeUnit.SECONDS)){process.destroyForcibly();process.waitFor(5,TimeUnit.SECONDS);throw DriverSettings.refused();}require(process.exitValue()==0);}
         finally{if(process.isAlive())process.destroyForcibly();}
     }
-    private static List<String> args(String... value){return new ArrayList<>(List.of(value));}
-    private static void protect(Path path)throws Exception{Files.setPosixFilePermissions(path,PosixFilePermissions.fromString("rw-------"));}
-    private static void fresh(Path path){require(!Files.exists(path,LinkOption.NOFOLLOW_LINKS));}
+    static List<String> args(String... value){return new ArrayList<>(List.of(value));}
+    static void protect(Path path)throws Exception{Files.setPosixFilePermissions(path,PosixFilePermissions.fromString("rw-------"));}
+    static void fresh(Path path){require(!Files.exists(path,LinkOption.NOFOLLOW_LINKS));}
     static void create(Path configuration)throws Exception{
         require(configuration.isAbsolute()&&!Files.isSymbolicLink(configuration)&&Files.isRegularFile(configuration,LinkOption.NOFOLLOW_LINKS)&&Files.size(configuration)<=16384);
         Path directory=configuration.getParent();
