@@ -53,7 +53,11 @@ class EvidenceTests(unittest.TestCase):
                 responses=iter([(200,{},json.dumps({'access_token':'a'*43}).encode()),(503,{},b'{"error":"unavailable"}')])
                 core=SimpleNamespace(Wire=lambda data:SimpleNamespace(request=lambda *a,**k:next(responses)),
                     parse_json=json.loads,session_count=Mock(side_effect=[0,sessions,sessions]))
-                wire=SimpleNamespace(data={'gateway_origin':'https://fixture.local:8443'},request=lambda *a,**k:(200,{},b'{}'))
+                def final_request(url,**kwargs):
+                    # The original provider client session was detached by consumed-code reuse.
+                    token=kwargs['headers']['Authorization']
+                    return (200 if token=='Bearer '+'a'*43 else 503),{},b'{}'
+                wire=SimpleNamespace(data={'gateway_origin':'https://fixture.local:8443'},request=final_request)
                 final=dict(intent_count=1+delta,sent_count=1+delta,pending_count=0,trusted_event_count=1+delta)
                 scope=dict(vars(N),core=core,wire=wire,deadline=time.monotonic()+2,tokens={'access_token':'private'},
                     after=dict(intent_count=1,sent_count=1),accepted=0,sink=SimpleNamespace(snapshot=lambda:{'accepted':2}),

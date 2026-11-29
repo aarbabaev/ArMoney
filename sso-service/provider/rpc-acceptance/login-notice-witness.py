@@ -282,10 +282,10 @@ def execute(core, wire, ports, sink, deadline, diagnostic=None):
     with ThreadPoolExecutor(max_workers=2) as executor:
         futures=[executor.submit(concurrent_exchange,i) for i in range(2)]
         responses=[future.result(timeout=max(.1,deadline-time.monotonic())) for future in futures]
-    concurrent_result(core,responses)
+    concurrent_session=concurrent_result(core,responses)
     require(core.session_count(wire)==sessions_before+1,20)
     final=settle();require(final['intent_count']==after['intent_count']+1 and final['sent_count']==after['sent_count']+1 and sink.snapshot()['accepted']==accepted+2,20)
     require_http(exchange(tokens['access_token'])[0],401,12);stable(final)
     require(core.session_count(wire)==sessions_before+1 and sink.snapshot()['accepted']==accepted+2,20)
-    require_http(wire.request(wire.data['gateway_origin']+'/v1/auth/me',headers={'Authorization':'Bearer '+session['access_token']})[0],200,21)
+    require_http(wire.request(wire.data['gateway_origin']+'/v1/auth/me',headers={'Authorization':'Bearer '+concurrent_session['access_token']})[0],200,21)
     return ['genuine_login_notice_starttls','login_notice_refresh_replay_exclusion','login_notice_concurrent_event_dedup','managed_cutover_legacy_admission_denied']
