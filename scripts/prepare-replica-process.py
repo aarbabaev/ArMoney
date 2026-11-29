@@ -148,7 +148,7 @@ def runtime_checkpoint(step,role=None):
 def runtime_failure(error):
     # Source locations only: no exception messages, source text, locals or arguments.
     names={'RuntimeError','KeyError','ValueError','TypeError','OSError','PermissionError','FileNotFoundError','TimeoutExpired','CalledProcessError','KeyboardInterrupt','AssertionError'}
-    functions={'need','main','dc','inventory','admit_row','resources','cleanup','checked_command','runtime_checkpoint','runtime_failure','admit_process','compose_process','argv','__init__','tool','add_fault_helpers','wait_probe_exit','prepare_model','cover_fixture_image_volumes','renderer_preflight','tool_capabilities','admit_tool_capabilities','raise_tool_failure'}
+    functions={'need','main','dc','inventory','admit_row','resources','cleanup','checked_command','runtime_checkpoint','runtime_failure','admit_process','compose_process','argv','__init__','tool','add_fault_helpers','wait_probe_exit','prepare_model','prepare_profile_readers','cover_fixture_image_volumes','renderer_preflight','tool_capabilities','admit_tool_capabilities','raise_tool_failure'}
     frames=[];tb=error.__traceback__
     while tb is not None:
         code=tb.tb_frame.f_code
@@ -718,21 +718,32 @@ def prepare_model(directory,revision,images,pinned,nonce,kafka_network,managed_i
     for kind in ('networks','volumes'):
         for key,value in model.get(kind,{}).items():
             if not value.get('external'): value['name']=project+'_'+key
-    if profile is not None:
-        # Bind file readers only; the CA private directory is never a runtime mount.
-        readers=directory/'runtime-readers';readers.mkdir(mode=0o700)
-        root_inputs={str(profile.inputs['ca_file']),str(profile.inputs['provider_email'])}
-        for row in model['services'].values():
-            if row.get('user')=='1000:1000':
-                for mount in row.get('volumes',[]):
-                    path=Path(mount.get('source',''))
-                    if mount.get('type')=='bind' and directory in path.parents and path.is_file():
-                        if str(path) in root_inputs:
-                            copied=readers/path.name
-                            if not copied.exists():shutil.copyfile(path,copied);copied.chmod(0o600);os.chown(copied,1000,1000)
-                            mount['source']=str(copied)
-                        else:os.chown(path,1000,1000)
+    prepare_profile_readers(model,profile,directory)
     return model,env,observer,profile
+
+def prepare_profile_readers(model,profile,directory):
+    if profile is None:return
+    # The stock Keycloak image inherits UID 1000 even when Compose omits user.
+    # Make that existing non-root identity explicit so the same private reader
+    # preparation used by other fixture services also covers SSO's CA and leaves.
+    sso=model['services']['sso-service']
+    need(sso.get('user') in (None,'1000','1000:1000'))
+    need(image(sso['image'])['Config'].get('User') in ('1000','1000:1000'))
+    sso['user']='1000:1000'
+    # Bind file readers only; the CA private directory is never a runtime mount.
+    readers=directory/'runtime-readers';readers.mkdir(mode=0o700)
+    root_inputs={str(profile.inputs['ca_file']),str(profile.inputs['provider_email'])}
+    for row in model['services'].values():
+        if row.get('user')=='1000:1000':
+            for mount in row.get('volumes',[]):
+                path=Path(mount.get('source',''))
+                if mount.get('type')=='bind' and directory in path.parents and path.is_file():
+                    if str(path) in root_inputs:
+                        copied=readers/path.name
+                        if not copied.exists():shutil.copyfile(path,copied);copied.chmod(0o600);os.chown(copied,1000,1000)
+                        mount['source']=str(copied)
+                    else:os.chown(path,1000,1000)
+
 
 CADDY_VALIDATE_ARGS=('caddy','validate','--config','/etc/caddy/Caddyfile')
 TOOL_FAILURE_CATEGORIES=('EXEC_PERMISSION','FILE_PERMISSION','READ_ONLY','TLS_CERTIFICATE','CADDY_CONFIG','OTHER')

@@ -215,6 +215,11 @@ both sites; only the fixture site exposes authenticated test controllers. CA
 private material is never mounted. The normal renderer, its fifteen-role PKI
 and production edge variants do not select this fixture profile.
 
+The Full SSO fixture declares UID/GID 1000 explicitly before private reader
+preparation. Its dedicated public CA copy and leaf stores remain mode 0600
+and readable by that UID, even when the image originally declares only UID
+1000. The original CA inputs and private signing store are not changed.
+
 The Full profile's two Gradle-based drivers, `sso-auth-peer` and `rpc-probe`,
 cover the pinned image's inherited `/home/gradle/.gradle` volume with a fresh
 private 8 MiB tmpfs. Admission requires the exact declared image volume and

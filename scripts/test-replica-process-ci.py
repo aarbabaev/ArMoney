@@ -18,6 +18,51 @@ spec=importlib.util.spec_from_file_location('replica_builder',ROOT/'scripts/prep
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 
 class ReplicaBuilder(unittest.TestCase):
+    def reader_fixture(self,directory):
+        ca=directory/'ca';ca.mkdir();leaf=directory/'sso-service';leaf.mkdir()
+        certificate=m.private(ca/'ca.crt','public-ca-shape-fixture')
+        ca_private=m.private(ca/'ca.p12','private-ca-shape-fixture')
+        provider=m.private(directory/'provider-email.json',{'fixture':True})
+        keys=[m.private(leaf/name,'private-leaf-shape-fixture') for name in ('keystore.p12','truststore.p12')]
+        mounts=[m.bind(certificate,'/run/replica-managed/ca.crt')]+[m.bind(key,'/run/armoney-rpc/'+key.name) for key in keys]
+        model={'services':{'sso-service':{'image':'immutable-keycloak-uid1000','volumes':mounts},'unrelated':{'user':'0:0','volumes':[]}}}
+        profile=SimpleNamespace(inputs={'ca_file':str(certificate),'provider_email':str(provider)})
+        return model,profile,certificate,ca_private,keys
+
+    def test_inherited_keycloak_user_gets_private_ca_copy_and_readable_leaf_ownership(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory=Path(temp);model,profile,certificate,ca_private,keys=self.reader_fixture(directory)
+            original_model=copy.deepcopy(model);original_ca=certificate.read_bytes();original_private=ca_private.read_bytes()
+            real_posix=os.name=='posix' and os.geteuid()==0
+            chown=os.chown if real_posix else lambda *args:None
+            with patch.object(m,'image',return_value={'Config':{'User':'1000'}},create=True),patch.object(m.os,'chown',side_effect=chown,create=True) as ownership:
+                m.prepare_profile_readers(model,profile,directory)
+            sso=model['services']['sso-service'];self.assertEqual(sso['user'],'1000:1000')
+            self.assertEqual(model['services']['unrelated'],original_model['services']['unrelated'])
+            copied=directory/'runtime-readers/ca.crt'
+            self.assertEqual(sso['volumes'][0]['source'],str(copied));self.assertEqual(copied.read_bytes(),original_ca)
+            self.assertTrue(all(mount['read_only'] for mount in sso['volumes']))
+            self.assertEqual([v['target'] for v in sso['volumes']],[v['target'] for v in original_model['services']['sso-service']['volumes']])
+            self.assertEqual(certificate.read_bytes(),original_ca);self.assertEqual(ca_private.read_bytes(),original_private)
+            changed={Path(call.args[0]) for call in ownership.call_args_list}
+            self.assertEqual(changed,{copied,*keys});self.assertNotIn(certificate,changed);self.assertNotIn(ca_private,changed)
+            self.assertNotIn(str(ca_private),[value['source'] for value in sso['volumes']])
+            if real_posix:
+                for file in (copied,*keys):self.assertEqual((file.stat().st_uid,file.stat().st_gid,file.stat().st_mode&0o777),(1000,1000,0o600))
+                for file in (certificate,ca_private):self.assertEqual((file.stat().st_uid,file.stat().st_mode&0o777),(0,0o600))
+                self.assertEqual((directory/'runtime-readers').stat().st_mode&0o777,0o700)
+
+    def test_reader_preparation_legacy_unchanged_and_unexpected_sso_identity_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory=Path(temp);model,profile,*_=self.reader_fixture(directory);original=copy.deepcopy(model)
+            with patch.object(m,'image',create=True) as image:m.prepare_profile_readers(model,None,directory)
+            image.assert_not_called();self.assertEqual(model,original);self.assertFalse((directory/'runtime-readers').exists())
+            for user in ('0','root',''):
+                with patch.object(m,'image',return_value={'Config':{'User':user}},create=True),self.assertRaises(RuntimeError):m.prepare_profile_readers(copy.deepcopy(model),profile,directory)
+            bad=copy.deepcopy(model);bad['services']['sso-service']['user']='0:0'
+            with patch.object(m,'image',create=True),self.assertRaises(RuntimeError):m.prepare_profile_readers(bad,profile,directory)
+            self.assertFalse((directory/'runtime-readers').exists())
+
     def tool_harness(self,image_id,args,extra_caps=None,exit_code=0,container_code=0,stderr=''):
         identity='b'*64;calls=[];created={}
         runtime=SimpleNamespace(project='owned',nonce='nonce',jobs={},model={'networks':{'bank':{'name':'owned-bank'}}},inventory=lambda:m.runtime_checkpoint('ROW_TMPFS','sso-auth-peer'))
