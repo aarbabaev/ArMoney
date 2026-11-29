@@ -251,4 +251,77 @@ class GrpcNotificationContactsSpec extends Specification {
         context?.close()
         scheduler?.shutdownNow()
     }
+    static com.google.protobuf.UnknownFieldSet oversizedUnknownFields() {
+        com.google.protobuf.UnknownFieldSet.newBuilder().addField(100,
+            com.google.protobuf.UnknownFieldSet.Field.newBuilder().addLengthDelimited(
+                com.google.protobuf.ByteString.copyFrom(new byte[9000])).build()).build()
+    }
+    def 'contact reply exceeding existing HTTP bound stays unavailable even with otherwise valid known fields'() {
+        given:
+        def identity = owner
+        def placement = unknownPlacement
+        int calls = 0
+        connect(new AuthRpcGrpc.AuthRpcImplBase() {
+            @Override void getEmailContact(EmailContactRequest r, StreamObserver<EmailContactReply> o) {
+                calls++
+                def contact = EmailContact.newBuilder().setEmail('owner@example.test').setVerified(true)
+                def reply = EmailContactReply.newBuilder()
+                if (placement == 'contact') contact.setUnknownFields(GrpcNotificationContactsSpec.oversizedUnknownFields())
+                else reply.setUnknownFields(GrpcNotificationContactsSpec.oversizedUnknownFields())
+                def wire = reply.setContact(contact).build()
+                assert wire.serializedSize > 8192
+                o.onNext(wire); o.onCompleted()
+            }
+            @Override void getSmsContact(SmsContactRequest r, StreamObserver<SmsContactReply> o) {
+                calls++
+                def contact = SmsContact.newBuilder().setIdentityId(identity.toString()).setPhoneNumber('+971501234567')
+                    .setPhoneVerified(true).setContactVersion(4)
+                def reply = SmsContactReply.newBuilder()
+                if (placement == 'contact') contact.setUnknownFields(GrpcNotificationContactsSpec.oversizedUnknownFields())
+                else reply.setUnknownFields(GrpcNotificationContactsSpec.oversizedUnknownFields())
+                def wire = reply.setContact(contact).build()
+                assert wire.serializedSize > 8192
+                o.onNext(wire); o.onCompleted()
+            }
+        })
+        when:
+        if (channel == 'email') contacts.recipient(owner)
+        else contacts.contact(owner)
+        then:
+        thrown(IOException)
+        calls == 1
+        where:
+        [channel, unknownPlacement] << [['email', 'sms'], ['contact', 'envelope']].combinations()
+    }
+    def 'oversized optional profile reply keeps authoritative email and drops only presentation'() {
+        given:
+        def identity = owner
+        def placement = unknownPlacement
+        int authCalls = 0
+        int profileCalls = 0
+        connect(new AuthRpcGrpc.AuthRpcImplBase() {
+            @Override void getEmailContact(EmailContactRequest r, StreamObserver<EmailContactReply> o) {
+                authCalls++
+                o.onNext(EmailContactReply.newBuilder().setContact(EmailContact.newBuilder()
+                    .setEmail('owner@example.test').setVerified(true)).build()); o.onCompleted()
+            }
+        }, new UserRpcGrpc.UserRpcImplBase() {
+            @Override void getProfile(com.arman.bank.rpc.user.v1.Empty r, StreamObserver<com.arman.bank.rpc.user.v1.ProfileReply> o) {
+                profileCalls++
+                def profile = com.arman.bank.rpc.user.v1.Profile.newBuilder().setIdentityId(identity.toString()).setDisplayName('Synthetic')
+                def reply = com.arman.bank.rpc.user.v1.ProfileReply.newBuilder()
+                if (placement == 'profile') profile.setUnknownFields(GrpcNotificationContactsSpec.oversizedUnknownFields())
+                else reply.setUnknownFields(GrpcNotificationContactsSpec.oversizedUnknownFields())
+                def wire = reply.setProfile(profile).build()
+                assert wire.serializedSize > 8192
+                o.onNext(wire); o.onCompleted()
+            }
+        })
+        expect:
+        contacts.recipient(owner) == new EmailDelivery.Recipient('owner@example.test', true, null)
+        authCalls == 1
+        profileCalls == 1
+        where:
+        unknownPlacement << ['profile', 'envelope']
+    }
 }

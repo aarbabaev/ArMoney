@@ -5,10 +5,16 @@ SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 WORKDIR /workspace
 COPY gradlew ./gradlew
 COPY gradle/wrapper/ ./gradle/wrapper/
+# Same explicit composite inputs as the production provider package; no business service sources.
+COPY settings.gradle build.gradle ./
+COPY platform-runtime/build.gradle ./platform-runtime/
+COPY platform-runtime/src/main/ ./platform-runtime/src/main/
+COPY rpc-contracts/ ./rpc-contracts/
 COPY sso-service/Dockerfile ./sso-service/Dockerfile
 COPY sso-service/provider/build.gradle sso-service/provider/settings.gradle sso-service/provider/package-provider.sh ./sso-service/provider/
 COPY sso-service/provider/src/ ./sso-service/provider/src/
 COPY sso-service/themes/armoney/login/ ./sso-service/themes/armoney/login/
+COPY sso-service/themes/armoney/email/ ./sso-service/themes/armoney/email/
 COPY sso-service/provider/acceptance-fixture/build.gradle sso-service/provider/acceptance-fixture/settings.gradle sso-service/provider/acceptance-fixture/Dockerfile ./sso-service/provider/acceptance-fixture/
 COPY sso-service/provider/acceptance-fixture/src/ ./sso-service/provider/acceptance-fixture/src/
 RUN bash sso-service/provider/package-provider.sh /provider-package \

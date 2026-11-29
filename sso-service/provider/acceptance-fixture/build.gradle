@@ -6,7 +6,9 @@ java { toolchain { languageVersion = JavaLanguageVersion.of(21) } }
 def keycloakVersion = '26.7.4'
 // Pinned server APIs only: never bundled into the disposable fixture JAR.
 def reactiveVersion = '3.33.3.2'
-def providerArtifact = files('../build/libs/armoney-keycloak-provider-0.1.0.jar')
+// Consume the exact isolated production artifact created by package-provider.sh.
+// Its relocated technical dependencies remain inside that JAR; never add a full service runtime.
+def providerArtifact = files('../build/libs/armoney-keycloak-provider-0.1.0-isolated.jar')
 dependencies {
     compileOnly 'io.vertx:vertx-core:4.5.31'
     testImplementation 'io.vertx:vertx-core:4.5.31'

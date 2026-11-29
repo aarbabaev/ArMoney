@@ -27,7 +27,7 @@ public final class GrpcNotificationContacts implements EmailRecipientLookup, Sms
         auth = a; users = u;
     }
     private AuthRpcGrpc.AuthRpcBlockingStub auth(UUID owner, int seconds) {
-        return RpcCalls.bounded(RpcCalls.withContext(AuthRpcGrpc.newBlockingStub(auth.channel()), owner, null, null), Duration.ofSeconds(seconds));
+        return RpcCalls.bounded(RpcCalls.withContext(AuthRpcGrpc.newBlockingStub(auth.channel()).withMaxInboundMessageSize(8192), owner, null, null), Duration.ofSeconds(seconds));
     }
     private void acquire() throws IOException, InterruptedException {
         if (Thread.currentThread().isInterrupted()) throw new InterruptedException("Notification contact interrupted");
@@ -79,7 +79,7 @@ public final class GrpcNotificationContacts implements EmailRecipientLookup, Sms
         if (users == null) return null;
         try {
             if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
-            var reply = RpcCalls.bounded(RpcCalls.withContext(UserRpcGrpc.newBlockingStub(users.channel()), owner, null, null), Duration.ofSeconds(3))
+            var reply = RpcCalls.bounded(RpcCalls.withContext(UserRpcGrpc.newBlockingStub(users.channel()).withMaxInboundMessageSize(8192), owner, null, null), Duration.ofSeconds(3))
                 .getProfile(com.arman.bank.rpc.user.v1.Empty.getDefaultInstance());
             if (!reply.hasProfile()) return null;
             var profile = reply.getProfile();
