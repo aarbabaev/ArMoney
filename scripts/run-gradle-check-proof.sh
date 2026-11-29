@@ -19,18 +19,47 @@ def require(value):
 def output(args,timeout=30):
     return subprocess.check_output(args,stderr=subprocess.DEVNULL,timeout=timeout)
 
+DIAGNOSTIC=None
+
+def save_diagnostic():
+    if DIAGNOSTIC is not None:
+        (ARTIFACTS/'preflight.json').write_text(json.dumps(DIAGNOSTIC,separators=(',',':')))
+
+def checkpoint(name,details=None):
+    if DIAGNOSTIC is not None:
+        DIAGNOSTIC['checkpoint']=name
+        if details is not None:DIAGNOSTIC['details']=details
+        else:DIAGNOSTIC.pop('details',None)
+        save_diagnostic()
+
+def guard(name,value,details=None):
+    checkpoint(name,details)
+    require(value)
+    if DIAGNOSTIC is not None:DIAGNOSTIC['checks'][name]=True;save_diagnostic()
+
+def closed_id(value,lengths=(12,40,64)):
+    return value if type(value) is str and any(re.fullmatch('[a-f0-9]{'+str(n)+'}',value) for n in lengths) else 'OTHER'
+
 def verify_custody(env,custody,info,head,dirty,archive,hostname):
-    require(not any(env.get(key) for key in ('CI','GITHUB_ACTIONS','ARMONEY_DISPOSABLE_CI','DOCKER_CONTEXT','JAVA_TOOL_OPTIONS',
-        'TESTCONTAINERS_HOST_OVERRIDE','TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE','TESTCONTAINERS_RYUK_DISABLED')))
-    require(env.get('DOCKER_HOST')==SOCKET and env.get('GRADLE_CHECK_PROOF_CUSTODY_FILE')=='/work/gradle-check-proof-custody.json')
-    require(custody.get('execution_kind')=='manual-owned-dind' and custody.get('purpose')=='full-gradle-check' and custody.get('initial_empty') is True and custody.get('github_ci_green') is False)
-    require(re.fullmatch(r'armoney-gradle-check-proof-[a-f0-9]{32}',custody.get('project','')))
-    require(type(custody.get('expires_at')) is int and time.time()<custody['expires_at']<=time.time()+180*60)
-    require(custody.get('source_revision')==env.get('GRADLE_CHECK_PROOF_REVISION')==head and not dirty)
-    require(archive==custody.get('source_archive_sha256') and custody.get('docker_host')==SOCKET)
-    require(info.get('ID')==custody.get('inner_daemon_id') and info.get('Containers')==0 and 'io.armoney.gradle-check-proof='+custody['project'] in info.get('Labels',[]))
-    require(re.fullmatch(r'[a-f0-9]{64}',custody.get('runner_container','')) and hostname==custody['runner_container'][:12])
-    require(custody.get('runner_image')=='sha256:7cf4aea277ca4c4710b769b39aa91dac34d51c313cfddc0065d76acc718b7460')
+    forbidden=('CI','GITHUB_ACTIONS','ARMONEY_DISPOSABLE_CI','DOCKER_CONTEXT','JAVA_TOOL_OPTIONS',
+        'TESTCONTAINERS_HOST_OVERRIDE','TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE','TESTCONTAINERS_RYUK_DISABLED')
+    offending=[key for key in forbidden if env.get(key)]
+    guard('ambient_environment',not offending,{'offending_environment_names':offending})
+    guard('inner_socket_selection',env.get('DOCKER_HOST')==SOCKET and env.get('GRADLE_CHECK_PROOF_CUSTODY_FILE')=='/work/gradle-check-proof-custody.json',
+        {'docker_host_matches':env.get('DOCKER_HOST')==SOCKET,'custody_location_matches':env.get('GRADLE_CHECK_PROOF_CUSTODY_FILE')=='/work/gradle-check-proof-custody.json'})
+    guard('custody_kind',custody.get('execution_kind')=='manual-owned-dind' and custody.get('purpose')=='full-gradle-check' and custody.get('initial_empty') is True and custody.get('github_ci_green') is False)
+    guard('project_identity',bool(re.fullmatch(r'armoney-gradle-check-proof-[a-f0-9]{32}',custody.get('project',''))))
+    guard('finite_lifetime',type(custody.get('expires_at')) is int and time.time()<custody['expires_at']<=time.time()+180*60)
+    guard('source_revision_and_cleanliness',custody.get('source_revision')==env.get('GRADLE_CHECK_PROOF_REVISION')==head and not dirty,
+        {'expected_revision':closed_id(custody.get('source_revision')),'actual_revision':closed_id(head),'environment_revision_matches':env.get('GRADLE_CHECK_PROOF_REVISION')==head,'clean':not bool(dirty)})
+    guard('canonical_archive',archive==custody.get('source_archive_sha256') and custody.get('docker_host')==SOCKET,
+        {'expected_archive_sha256':closed_id(custody.get('source_archive_sha256')),'actual_archive_sha256':closed_id(archive),'custody_socket_matches':custody.get('docker_host')==SOCKET})
+    guard('fresh_owned_inner_daemon',info.get('ID')==custody.get('inner_daemon_id') and info.get('Containers')==0 and 'io.armoney.gradle-check-proof='+custody['project'] in info.get('Labels',[]),
+        {'daemon_id_matches':info.get('ID')==custody.get('inner_daemon_id'),'container_count':info.get('Containers') if type(info.get('Containers')) is int else None,'label_matches':'io.armoney.gradle-check-proof='+custody['project'] in info.get('Labels',[])})
+    runner=custody.get('runner_container','');kernel=os.uname().nodename if hasattr(os,'uname') else ''
+    guard('runner_hostname',bool(re.fullmatch(r'[a-f0-9]{64}',runner)) and hostname==runner[:12],
+        {'expected_runner_prefix':closed_id(runner[:12]),'environment_hostname':closed_id(hostname),'kernel_hostname':closed_id(kernel),'environment_matches_kernel':hostname==kernel})
+    guard('runner_image',custody.get('runner_image')=='sha256:7cf4aea277ca4c4710b769b39aa91dac34d51c313cfddc0065d76acc718b7460')
 
 def summarize(root):
     totals=dict(tests=0,failures=0,errors=0,skipped=0,integration_tests=0,integration_skipped=0,xml_files=0)
@@ -51,33 +80,52 @@ def summarize(root):
     return totals
 
 def main():
-    os.umask(0o077);require(Path.cwd()==ROOT)
-    ARTIFACTS.mkdir(parents=True,exist_ok=True)
+    global DIAGNOSTIC
+    os.umask(0o077);ARTIFACTS.mkdir(parents=True,exist_ok=True)
+    DIAGNOSTIC={'status':'preflight_running','checkpoint':'initial','checks':{},'gradle_started':False,'githubCiGreen':False}
+    save_diagnostic()
+    guard('canonical_workspace',Path.cwd()==ROOT)
     custody_path=Path(os.environ.get('GRADLE_CHECK_PROOF_CUSTODY_FILE','/invalid'))
-    metadata=custody_path.lstat();require(stat.S_ISREG(metadata.st_mode) and stat.S_IMODE(metadata.st_mode)==0o600 and metadata.st_size<=16384)
+    checkpoint('custody_metadata_read')
+    metadata=custody_path.lstat();guard('custody_metadata',stat.S_ISREG(metadata.st_mode) and stat.S_IMODE(metadata.st_mode)==0o600 and metadata.st_size<=16384,{'regular_file':stat.S_ISREG(metadata.st_mode),'mode':stat.S_IMODE(metadata.st_mode),'bytes':metadata.st_size})
+    checkpoint('custody_decode')
     custody=json.loads(custody_path.read_text())
+    checkpoint('canonical_archive_read')
     archive=hashlib.sha256(output(['git','-c','core.autocrlf=false','-c','core.eol=lf','archive','--format=tar','HEAD'],60)).hexdigest()
+    checkpoint('source_metadata_read')
     head=output(['git','rev-parse','HEAD']).decode().strip();dirty=output(['git','status','--porcelain','--untracked-files=all']).strip()
+    checkpoint('inner_daemon_read')
     info=json.loads(output(['docker','info','--format','{{json .}}']))
     verify_custody(os.environ,custody,info,head,dirty,archive,os.environ.get('HOSTNAME',''))
-    require(hashlib.sha256(Path('/work/source.bundle').read_bytes()).hexdigest()==custody.get('source_bundle_sha256'))
-    java=subprocess.run(['java','-version'],capture_output=True,timeout=15);require(java.returncode==0 and re.search(rb'version "21[.]',java.stderr))
+    checkpoint('source_bundle_read')
+    bundle_hash=hashlib.sha256(Path('/work/source.bundle').read_bytes()).hexdigest()
+    guard('source_bundle_hash',bundle_hash==custody.get('source_bundle_sha256'),{'expected_bundle_sha256':closed_id(custody.get('source_bundle_sha256')),'actual_bundle_sha256':closed_id(bundle_hash)})
+    checkpoint('jdk_version_read')
+    java=subprocess.run(['java','-version'],capture_output=True,timeout=15);guard('jdk_21',(java.returncode==0 and re.search(rb'version "21[.]',java.stderr)))
     for pin in (PG,REDIS):
-        image=json.loads(output(['docker','image','inspect',pin]))[0];require(pin in image.get('RepoDigests',[]) and image.get('Os')=='linux' and image.get('Architecture')=='amd64')
+        checkpoint('postgres_image_read' if pin==PG else 'redis_image_read')
+        image=json.loads(output(['docker','image','inspect',pin]))[0];guard('postgres_image' if pin==PG else 'redis_image',pin in image.get('RepoDigests',[]) and image.get('Os')=='linux' and image.get('Architecture')=='amd64',{'digest_matches':pin in image.get('RepoDigests',[]),'actual_image_id':closed_id(image.get('Id','').removeprefix('sha256:'))})
     # Use the approved PostgreSQL image for the unchanged Testcontainers source tag.
+    checkpoint('postgres_tag')
     subprocess.run(['docker','tag',PG,'postgres:17.6-alpine'],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     env=dict(os.environ,JAVA_TOOL_OPTIONS='-Dapi.version=1.44 -Darmoney.test.isolated.user.fixture=true',
         TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE='/run/inner-docker/docker.sock')
+    checkpoint('gradle_launch')
     code=-1
     with (ARTIFACTS/'gradle.log').open('xb') as log:
         try:
-            task=subprocess.run(['./gradlew','--no-daemon','--max-workers=1','check'],env=env,stdout=log,stderr=subprocess.STDOUT,
-                timeout=max(1,custody['expires_at']-time.time()-60))
-            code=task.returncode
-        except subprocess.TimeoutExpired:code=124
+            task=subprocess.Popen(['./gradlew','--no-daemon','--max-workers=1','check'],env=env,stdout=log,stderr=subprocess.STDOUT)
+            DIAGNOSTIC['gradle_started']=True;save_diagnostic()
+            code=task.wait(timeout=max(1,custody['expires_at']-time.time()-60))
+        except subprocess.TimeoutExpired:
+            task.kill();task.wait();code=124
+    DIAGNOSTIC['gradle_exit_code']=code;save_diagnostic()
+    checkpoint('junit_copy')
     for path in ROOT.glob('**/build/test-results/*/TEST-*.xml'):
         dest=ARTIFACTS/'junit'/path.relative_to(ROOT);dest.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(path,dest);dest.chmod(0o600)
+    checkpoint('junit_summary')
     counts=summarize(ROOT)
+    checkpoint('resolved_images')
     images=[]
     for line in output(['docker','image','ls','--digests','--no-trunc','--format','{{json .}}']).splitlines():
         require(len(images)<4096);row=json.loads(line);images.append({key:row.get(key) for key in ('ID','Repository','Tag','Digest')})
@@ -89,9 +137,21 @@ def main():
     print(json.dumps(summary,separators=(',',':')))
     return 0 if passed else code if 0<code<256 else 1
 
+def record_failure(failure):
+    category=type(failure).__name__ if type(failure).__name__ in ('CalledProcessError','TimeoutExpired','JSONDecodeError','FileNotFoundError','PermissionError') else 'GUARD_OR_EVIDENCE'
+    if DIAGNOSTIC is not None:
+        DIAGNOSTIC['status']='preflight_failed' if not DIAGNOSTIC['gradle_started'] else 'evidence_failed'
+        DIAGNOSTIC['category']=category
+        if isinstance(failure,subprocess.CalledProcessError):DIAGNOSTIC['operation_exit_code']=failure.returncode
+        save_diagnostic()
+        summary=dict(DIAGNOSTIC,status='manual_check_failed')
+        summary.setdefault('gradle_exit_code',None)
+        (ARTIFACTS/'summary.json').write_text(json.dumps(summary,separators=(',',':')))
+
 if __name__=='__main__':
     try:sys.exit(main())
-    except Exception:
+    except Exception as failure:
+        record_failure(failure)
         print('{"status":"manual_check_failed","category":"guard_or_evidence","githubCiGreen":false}')
         sys.exit(1)
 PY_GRADLE_CHECK

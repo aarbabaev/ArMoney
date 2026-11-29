@@ -40,6 +40,45 @@ class GuardTests(unittest.TestCase):
             output.write_text('<testsuite name="x.RealIntegrationSpec" tests="4" failures="1" errors="0" skipped="2"/>')
             counts=N['summarize'](root);self.assertEqual((counts['tests'],counts['failures'],counts['integration_skipped'],counts['missing_integration_suites']),(4,1,2,0))
             output.unlink();self.assertEqual(N['summarize'](root)['missing_integration_suites'],1)
+    def test_failure_checkpoint_preserves_only_offending_names_not_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            old_artifacts=N['ARTIFACTS'];old_diagnostic=N['DIAGNOSTIC']
+            try:
+                N['ARTIFACTS']=Path(directory);N['DIAGNOSTIC']={'status':'preflight_running','checkpoint':'initial','checks':{},'gradle_started':False,'githubCiGreen':False}
+                args=self.fixture();args[0]['JAVA_TOOL_OPTIONS']='private-value-must-never-appear'
+                try:N['verify_custody'](*args)
+                except RuntimeError as error:N['record_failure'](error)
+                summary=json.loads((Path(directory)/'summary.json').read_text())
+                self.assertEqual(summary['checkpoint'],'ambient_environment')
+                self.assertEqual(summary['details'],{'offending_environment_names':['JAVA_TOOL_OPTIONS']})
+                self.assertIsNone(summary['gradle_exit_code']);self.assertFalse(summary['gradle_started'])
+                self.assertNotIn('private-value',(Path(directory)/'preflight.json').read_text())
+            finally:N['ARTIFACTS']=old_artifacts;N['DIAGNOSTIC']=old_diagnostic
+    def test_hostname_rejection_has_closed_diagnostics_without_relaxing_guard(self):
+        with tempfile.TemporaryDirectory() as directory:
+            old_artifacts=N['ARTIFACTS'];old_diagnostic=N['DIAGNOSTIC']
+            try:
+                N['ARTIFACTS']=Path(directory);N['DIAGNOSTIC']={'status':'preflight_running','checkpoint':'initial','checks':{},'gradle_started':False,'githubCiGreen':False}
+                args=self.fixture();args[6]='private-hostname-value'
+                try:N['verify_custody'](*args)
+                except RuntimeError as error:N['record_failure'](error)
+                summary=json.loads((Path(directory)/'summary.json').read_text())
+                self.assertEqual(summary['checkpoint'],'runner_hostname')
+                self.assertEqual(summary['details']['environment_hostname'],'OTHER')
+                self.assertEqual(summary['details']['expected_runner_prefix'],'b'*12)
+                self.assertNotIn('private-hostname-value',json.dumps(summary))
+            finally:N['ARTIFACTS']=old_artifacts;N['DIAGNOSTIC']=old_diagnostic
+    def test_later_evidence_failure_retains_actual_gradle_exit_without_raw_exception(self):
+        with tempfile.TemporaryDirectory() as directory:
+            old_artifacts=N['ARTIFACTS'];old_diagnostic=N['DIAGNOSTIC']
+            try:
+                N['ARTIFACTS']=Path(directory);N['DIAGNOSTIC']={'status':'preflight_running','checkpoint':'junit_summary','checks':{},'gradle_started':True,'gradle_exit_code':7,'githubCiGreen':False}
+                N['record_failure'](ValueError('secret-exception-message'))
+                summary=json.loads((Path(directory)/'summary.json').read_text())
+                self.assertEqual(summary['gradle_exit_code'],7)
+                self.assertEqual(summary['status'],'manual_check_failed')
+                self.assertNotIn('secret-exception-message',json.dumps(summary))
+            finally:N['ARTIFACTS']=old_artifacts;N['DIAGNOSTIC']=old_diagnostic
     def test_full_unfiltered_command_and_properties_follow_custody(self):
         self.assertIn("['./gradlew','--no-daemon','--max-workers=1','check']",SHELL)
         self.assertLess(SHELL.index('verify_custody(os.environ'),SHELL.index("env=dict(os.environ,JAVA_TOOL_OPTIONS="))
