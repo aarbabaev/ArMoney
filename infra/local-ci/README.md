@@ -182,6 +182,16 @@ existing Linux guard tests and full backend/Compose acceptance.
 
 ## Toolchain and limits
 
+The backend job packages the installed distributions produced by its preceding
+successful Gradle checks with `Dockerfile.ci`. `BANK_SOURCE_REVISION` binds the
+generated provenance marker to the checked-out revision; missing or mismatched
+provenance fails image construction. The Dockerfile-specific context includes
+only the six service distributions, marker and runtime security properties,
+never runner credentials or home caches. Normal Compose builds retain the
+source-building `Dockerfile` when `BANK_DOCKERFILE` is unset. This avoids a second
+Gradle distribution download inside each isolated image build; it does not skip
+compilation, tests or Compose acceptance.
+
 The image contains Temurin Java 21.0.8+9, Docker CLI/Compose/Buildx from the Docker
 29.8.1 CLI image, Python 3 from Ubuntu Noble with Playwright 1.55.0 and Chromium,
 and Actions runner 2.338.0 (including its bundled Node runtimes). The runner archive
