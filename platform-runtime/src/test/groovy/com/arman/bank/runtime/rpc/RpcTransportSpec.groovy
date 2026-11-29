@@ -637,13 +637,25 @@ class RpcTransportSpec extends Specification {
             .getDeclaredConstructor(Map, ScheduledExecutorService)
         constructor.accessible = true
         ServerInterceptor guard = constructor.newInstance([(ECHO.fullMethodName): RpcMethodPolicy.core(KEY)], timer) as ServerInterceptor
+        def certificate = new java.security.cert.Certificate('synthetic') {
+            @Override byte[] getEncoded() { new byte[0] }
+            @Override void verify(java.security.PublicKey key) {}
+            @Override void verify(java.security.PublicKey key, String provider) {}
+            @Override java.security.PublicKey getPublicKey() { null }
+            @Override String toString() { 'synthetic transport certificate' }
+        }
         def session = Stub(javax.net.ssl.SSLSession) {
-            getPeerCertificates() >> ([Stub(java.security.cert.Certificate)] as java.security.cert.Certificate[])
+            getPeerCertificates() >> ([certificate] as java.security.cert.Certificate[])
         }
         def attributes = Attributes.newBuilder().set(Grpc.TRANSPORT_ATTR_SSL_SESSION, session).build()
-        def serverCall = Stub(ServerCall) {
-            getMethodDescriptor() >> ECHO
-            getAttributes() >> attributes
+        def serverCall = new ServerCall<byte[], byte[]>() {
+            @Override void request(int count) {}
+            @Override void sendHeaders(Metadata metadata) {}
+            @Override void sendMessage(byte[] value) {}
+            @Override void close(Status status, Metadata metadata) {}
+            @Override boolean isCancelled() { false }
+            @Override MethodDescriptor<byte[], byte[]> getMethodDescriptor() { ECHO }
+            @Override Attributes getAttributes() { attributes }
         }
         def headers = new Metadata(); headers.put(RpcMetadata.KEY, KEY)
         def failure = new AssertionError((Object) 'synthetic transport fixture')
