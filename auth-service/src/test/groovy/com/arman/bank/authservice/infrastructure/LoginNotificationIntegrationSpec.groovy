@@ -37,14 +37,14 @@ class LoginNotificationIntegrationSpec extends Specification {
         when:service.validate('Bearer '+original.session.accessToken())
         then:count('login_notification_outbox')==1
         when:service.exchange('different.raw.same.event',fixture.principal(original.input))
-        then:thrown(L.Failure);count('login_notification_outbox')==1
+        then:def replay=thrown(AuthFailure);replay.kind()==AuthFailure.Kind.UNAUTHORIZED;count('login_notification_outbox')==1
     }
     def 'default constructor and failed authentication never capture a notice'(){
         given:def input=fixture.confirmed()
         when:fixture.consumer().exchange('default.off',fixture.principal(input))
         then:count('login_notification_outbox')==0
         when:service.exchange('wrong.session',fixture.principal(input,'wrong-session'))
-        then:thrown(L.Failure);count('login_notification_outbox')==0
+        then:def wrongSession=thrown(AuthFailure);wrongSession.kind()==AuthFailure.Kind.UNAUTHORIZED;count('login_notification_outbox')==0
     }
     def 'notice insert failure rolls back session event consumption and accepted completion together'(){
         given:def input=fixture.confirmed()

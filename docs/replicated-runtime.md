@@ -216,8 +216,9 @@ private material is never mounted. The normal renderer, its fifteen-role PKI
 and production edge variants do not select this fixture profile.
 
 The profile retains the canonical HTTP bridge URL required by provider startup
-validation. Its gRPC peer target is configured separately; selecting gRPC does
-not bypass or broaden the production HTTP destination allowlist.
+validation. Its provider gRPC target uses the same Auth Main hostname, satisfying
+both production validators. The technical peer remains a separate control actor;
+selecting gRPC does not bypass or broaden the HTTP destination allowlist.
 
 The Full SSO fixture declares UID/GID 1000 explicitly before private reader
 preparation. Its dedicated public CA copy and leaf stores remain mode 0600

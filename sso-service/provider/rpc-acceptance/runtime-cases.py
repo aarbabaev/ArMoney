@@ -33,6 +33,8 @@ SMTP_VERBS=('OTHER','EHLO','HELO','STARTTLS','AUTH','MAIL','RCPT','DATA','RSET',
 
 NOTICE_ASSERTION_CODES={21: 'NOTICE_SMTP_PROTOCOL', 22: 'NOTICE_EVIDENCE_SCHEMA', 23: 'NOTICE_EVIDENCE_COUNTS', 24: 'NOTICE_EVIDENCE_BINDING', 25: 'NOTICE_DEADLINE', 26: 'NOTICE_SINK_HEALTHY', 27: 'NOTICE_FIRST_EXCHANGE', 28: 'NOTICE_SESSION_SCHEMA', 29: 'NOTICE_FIRST_DELTA', 30: 'NOTICE_SESSION_VALIDATION', 31: 'NOTICE_STABLE_COUNTS', 32: 'NOTICE_REPLAY_EXCLUSION', 33: 'NOTICE_FAILED_PASSWORD', 34: 'NOTICE_CODE_REUSE', 35: 'NOTICE_REFRESH_PRESENT', 36: 'NOTICE_REFRESH_EXCLUSION', 37: 'NOTICE_LEGACY_LOGIN', 38: 'NOTICE_LEGACY_REGISTER', 39: 'NOTICE_CONCURRENT_EXCHANGE', 40: 'NOTICE_CONCURRENT_DELTA', 41: 'NOTICE_FINAL_SESSION'}
 CHILD_ASSERTIONS.update(NOTICE_ASSERTION_CODES)
+CHILD_ASSERTIONS.update({42: 'http_status', 43: 'token_schema', 44: 'inactive_token', 45: 'unexpected_proof', 46: 'missing_proof', 47: 'proof_event', 48: 'proof_value', 49: 'jwt', 50: 'id_nonce', 51: 'id_binding', 52: 'id_proof', 53: 'form_override', 54: 'redirect_origin', 55: 'redirect_bound', 56: 'callback_target', 57: 'callback_fields', 58: 'callback_state', 59: 'callback_code', 60: 'callback_issuer', 61: 'body_bound', 62: 'json', 63: 'duplicate_field'})
+CHILD_CHECKPOINTS.update({19: 'NOTICE_FIRST_CODE', 20: 'NOTICE_FIRST_TOKEN', 21: 'NOTICE_FIRST_INTROSPECTION', 22: 'NOTICE_FAILED_PASSWORD_AUTHORIZE', 23: 'NOTICE_FAILED_PASSWORD_SUBMIT', 24: 'NOTICE_REFRESH_TOKEN', 25: 'NOTICE_REFRESH_INTROSPECTION', 26: 'NOTICE_SECOND_CODE', 27: 'NOTICE_SECOND_TOKEN', 28: 'NOTICE_SECOND_INTROSPECTION'})
 CHILD_HTTP_STATUSES={0,200,201,202,204,302,303,400,401,403,404,409,415,422,429,500,502,503,504}
 child_checkpoint=0
 child_http_status=0
@@ -42,6 +44,12 @@ def checkpoint(value):
     global child_checkpoint,child_http_status
     C.require(type(value) is int and value in CHILD_CHECKPOINTS)
     child_checkpoint=value;child_http_status=0
+
+def notice_diagnostic(stage,status):
+    global child_http_status
+    if stage is not None:checkpoint(stage)
+    if status is not None:child_http_status=status if type(status) is int and status in CHILD_HTTP_STATUSES else 0
+
 
 def failure_frame(error):
     # Exact known types only. Never inspect arbitrary message/cause/toString.
@@ -329,7 +337,7 @@ def _execute_phased(data,key,original_deadline,notice,sink,provider_email,mailbo
         'managed_session_cross_node_validation','verified_registration_sms_contact','managed_logout_cross_node_revocation'],'baseline_case_inventory')
     checkpoint(10)
     notice_wire=C.Wire(data);notice_wire.deadline=deadline;notice_wire.control_pacer=C.ControlPacer(deadline)
-    C.require(notice.execute(C,notice_wire,NoticePorts(notice_wire,deadline),sink,deadline)==
+    C.require(notice.execute(C,notice_wire,NoticePorts(notice_wire,deadline),sink,deadline,diagnostic=notice_diagnostic)==
         ['genuine_login_notice_starttls','login_notice_refresh_replay_exclusion','login_notice_concurrent_event_dedup','managed_cutover_legacy_admission_denied'],'notice_case_inventory')
     # A second genuine interactive authorization establishes the ordinary B witness.
     checkpoint(11)

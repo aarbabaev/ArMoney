@@ -9,6 +9,27 @@ ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('migration_runtime',ROOT/'sso-service/provider/rpc-acceptance/runtime-cases.py')
 R=importlib.util.module_from_spec(spec);spec.loader.exec_module(R)
 class PortsTests(unittest.TestCase):
+ def test_notice_observer_preserves_real_core_rejection_and_status(self):
+  spec=importlib.util.spec_from_file_location('notice_core_observer',ROOT/'sso-service/provider/rpc-acceptance/login-notice-witness.py')
+  notice=importlib.util.module_from_spec(spec);spec.loader.exec_module(notice)
+  wire=Mock();wire.data={'origin':'https://fixture.local:8443'}
+  raw=b'{"PRIVATE_CANARY":"never logged"}'
+  wire.request.return_value=(503,{},raw)
+  observed=notice.ObservedWire(wire,lambda status:R.notice_diagnostic(None,status))
+  R.notice_diagnostic(24,None)
+  with self.assertRaises(R.C.Rejected) as caught:R.C.token_response(observed,{'private':'canary'})
+  self.assertEqual(caught.exception.args,('http_status',))
+  self.assertEqual(R.failure_frame(caught.exception),b'FAIL 24 1 42 503\n')
+  self.assertIs(wire.request.return_value[2],raw)
+  self.assertNotIn('PRIVATE',repr(R.failure_frame(caught.exception)))
+ def test_notice_core_schema_and_nonce_predicates_remain_fail_closed(self):
+  R.notice_diagnostic(20,200)
+  wire=Mock();wire.data={'origin':'https://fixture.local:8443'};wire.request.return_value=(200,{},b'{}')
+  with self.assertRaises(R.C.Rejected) as caught:R.C.token_response(wire,{})
+  self.assertEqual(R.failure_frame(caught.exception),b'FAIL 20 1 43 200\n')
+  with self.assertRaises(R.C.Rejected):R.C.check_nonce({'id_token':'not-a-jwt'},'nonce','issuer')
+  self.assertEqual(R.failure_frame(R.C.Rejected('PRIVATE_CANARY')),b'FAIL 20 1 0 200\n')
+
  def test_real_notice_replay_failure_reports_actual_http_status_only(self):
   spec=importlib.util.spec_from_file_location('notice_status_contract',ROOT/'sso-service/provider/rpc-acceptance/login-notice-witness.py')
   notice=importlib.util.module_from_spec(spec);spec.loader.exec_module(notice);R.checkpoint(10)

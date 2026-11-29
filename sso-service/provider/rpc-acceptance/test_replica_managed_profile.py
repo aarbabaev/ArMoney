@@ -1,9 +1,13 @@
 """Offline closed model/profile guards. Dummy public certificate bytes are NOT TLS or runtime evidence."""
 import copy
+import base64
 import importlib.util
 import json
 import os
 import re
+import hashlib
+import subprocess
+import sys
 from urllib.parse import urlsplit
 from pathlib import Path
 import stat
@@ -34,6 +38,7 @@ class ProfileTests(unittest.TestCase):
    role={'auth-service':'AUTH','user-service':'USER','app-gateway':'GATEWAY'}.get(name)
    services[name]={'image':images[role] if role else 'sha256:'+'f'*64,'environment':env,'networks':{'bank':{}},'volumes':[]}
   services['sso-service']={'image':images['SSO'],'environment':{'KC_DB_URL':'jdbc:postgresql://sso-db:5432/keycloak','KC_DB_USERNAME':'keycloak','KC_DB_PASSWORD':'independent-sso'},'networks':{'bank':{}},'volumes':[]}
+  services['sso-service']['volumes']=[{'type':'bind','source':str(credentials/'sso-service'/name),'target':'/run/armoney-rpc/'+name,'read_only':True} for name in ('keystore.p12','truststore.p12')]
   services['edge']={'image':'sha256:'+'f'*64,'environment':{},'networks':{'bank':{}},'volumes':[{'source':'/public/Caddyfile','target':'/etc/caddy/Caddyfile'}]}
   return {'services':services,'networks':{'bank':{}}},images,credentials
  def build(self,root):
@@ -57,7 +62,7 @@ class ProfileTests(unittest.TestCase):
    self.assertEqual(profile.phase_environments['decision_primary']['auth-service']['AUTH_REPLICA_ROLE'],'primary')
    self.assertNotIn('AUTH_MANAGED_BANKING_KEY',profile.phase_environments['historical']['auth-service'])
    self.assertEqual(set(profile.model['services'])-set(original['services']),{'sms-sandbox','sso-auth-peer','production-controller','rpc-probe','provider-email-receiver'})
-   self.assertEqual(profile.model['services']['sso-service']['environment']['AUTH_PRIMARY_GRPC_TARGET'],'sso-auth-peer:9090')
+   self.assertEqual(profile.model['services']['sso-service']['environment']['AUTH_PRIMARY_GRPC_TARGET'],'auth-service:9090')
    for scope,path in profile.inputs['acceptance'].items():
     value=json.loads(Path(path).read_bytes());self.assertEqual(value['origin'],P.ORIGINS['sso'])
    self.assertNotIn('K'*64,repr(profile));self.assertNotIn('ca.p12',repr(profile.probe_mounts))
@@ -69,7 +74,7 @@ class ProfileTests(unittest.TestCase):
    self.assertNotIn('ports',receiver);self.assertTrue(receiver['read_only'])
    self.assertEqual(receiver['networks'],{'bank':{'aliases':['sandbox.smtp.mailtrap.io']}})
    self.assertEqual(profile.model['services']['sso-service']['environment']['KC_TRUSTSTORE_PATHS'],'/run/replica-managed/ca.crt')
- def test_bridge_url_preserves_production_allowed_host_and_rpc_peer_is_separate(self):
+ def test_bridge_url_and_provider_rpc_target_share_production_allowed_auth_host(self):
   source=(P.ROOT/'sso-service/provider/src/main/java/com/arman/bank/sso/Bridge.java').read_text()
   allowed=re.findall(r'"http"\.equals\(base\.getScheme\(\)\).*?"([^" ]+)"\.equals\(base\.getHost\(\)\)',source,re.S)
   self.assertEqual(allowed,['auth-service'])
@@ -78,9 +83,9 @@ class ProfileTests(unittest.TestCase):
    env=profile.model['services']['sso-service']['environment']
    uri=urlsplit(env['ARMONEY_AUTH_BRIDGE_URL'])
    self.assertEqual((uri.scheme,uri.hostname,uri.port,uri.path,uri.query,uri.fragment,uri.username),('http',allowed[0],8080,'','','',None))
-   self.assertEqual(env['AUTH_PRIMARY_GRPC_TARGET'],'sso-auth-peer:9090')
+   self.assertEqual(env['AUTH_PRIMARY_GRPC_TARGET'],'auth-service:9090')
    self.assertEqual(env['INTERNAL_RPC_TRANSPORT'],'grpc')
-   self.assertNotEqual(uri.hostname,env['AUTH_PRIMARY_GRPC_TARGET'].split(':')[0])
+   self.assertEqual(uri.hostname,env['AUTH_PRIMARY_GRPC_TARGET'].split(':')[0])
  def test_base_generator_technical_http_alias_regression_fails_before_startup(self):
   original_load=P.load
   def load(name,filename):
@@ -116,4 +121,84 @@ class ProfileTests(unittest.TestCase):
   self.assertEqual(P.ROLES,{'auth_primary':'auth-service','auth_secondary':'auth-b','peer':'sso-auth-peer'})
   self.assertEqual(P.ORIGINS,{'financial':'https://replica.fixture.local:8443','sso':'https://fixture.local:8443'})
   self.assertEqual(len(P.PKI_ROLES),20);self.assertEqual(len(set(P.PKI_ROLES)),20)
-if __name__=='__main__':unittest.main()
+SETTINGS_PROBE = r"""
+import java.lang.reflect.*;
+import java.nio.file.*;
+import java.security.*;
+import java.util.*;
+class SettingsProbe {
+ static String digest(Class<?> c)throws Exception {
+  Path jar=Path.of(c.getProtectionDomain().getCodeSource().getLocation().toURI());
+  return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(jar)));
+ }
+ public static void main(String[] ignored){try {
+  if(!System.getProperty("java.specification.version").equals("21"))throw new IllegalStateException();
+  Class<?> bridge=Class.forName("com.arman.bank.sso.Bridge");
+  Class<?> settings=Class.forName("com.arman.bank.sso.SsoRpcResources$Settings");
+  if(!digest(bridge).equals(digest(settings)))throw new IllegalStateException();
+  boolean bridgeAccepted=false,settingsAccepted=false;int policies=0;
+  Method validate=bridge.getDeclaredMethod("validateConfiguration");validate.setAccessible(true);
+  try{validate.invoke(null);bridgeAccepted=true;}catch(InvocationTargetException failure){if(!(failure.getCause() instanceof IllegalArgumentException))throw failure;}
+  Method from=settings.getDeclaredMethod("from",Map.class);from.setAccessible(true);
+  try {
+   Object value=from.invoke(null,new HashMap<String,String>(System.getenv()));settingsAccepted=true;
+   Method methods=Class.forName("com.arman.bank.sso.SsoRpcResources").getDeclaredMethod("clientPolicies",settings);methods.setAccessible(true);
+   policies=((Map<?,?>)methods.invoke(null,value)).size();
+  }catch(InvocationTargetException failure){if(!(failure.getCause() instanceof IllegalArgumentException))throw failure;}
+  System.out.println("{\"bridge_accepted\":"+bridgeAccepted+",\"settings_accepted\":"+settingsAccepted+",\"method_policy_count\":"+policies+",\"production_jar_sha256\":\""+digest(settings)+"\"}");
+ }catch(Throwable failure){System.out.println("{\"status\":\"PRODUCTION_SETTINGS_PROBE_FAILED\"}");System.exit(2);}}
+}
+"""
+
+def production_settings_regression(java,classpath,shared_directory):
+ """No network or Gradle. Calls real compiled production parsers, not ports.
+
+ Only TLS paths are rebased to the generated synthetic bind-source files.
+ The Windows-JDK/WSL combination uses a caller-owned shared temporary directory
+ for these PUBLIC DUMMY store bytes and the public reflection-only Java source.
+ No generated keys, credentials, environment values or stderr are printed/saved.
+ """
+ if os.name!='posix':raise RuntimeError('POSIX fixture generation required')
+ jar=P.ROOT/'sso-service/provider/build/libs/armoney-keycloak-provider-0.1.0-isolated.jar'
+ if not jar.is_file():raise RuntimeError('Existing checked provider archive required')
+ expected=hashlib.sha256(jar.read_bytes()).hexdigest()
+ with tempfile.TemporaryDirectory() as private_temp,tempfile.TemporaryDirectory(prefix='settings-probe-',dir=shared_directory) as public_temp:
+  test=ProfileTests();profile,_=test.build(Path(private_temp))
+  generated=dict(profile.model['services']['sso-service']['environment']);env=dict(generated)
+  def input_hash(values):return hashlib.sha256(json.dumps(values,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+  if env.get('ARMONEY_VERIFICATION_ENABLED')!='true' or env.get('ARMONEY_LOGIN_PROOF_ENABLED')!='true':raise AssertionError('Generated Full mode differs')
+  target=Path(public_temp);program=target/'SettingsProbe.java';program.write_text(SETTINGS_PROBE)
+  windows=java.lower().endswith('.exe')
+  def native(path):return subprocess.check_output(['wslpath','-w',str(path)],text=True).strip() if windows else str(path)
+  mounts={mount['target']:Path(mount['source']) for mount in profile.model['services']['sso-service']['volumes']}
+  for key in ('RPC_TLS_KEYSTORE_LOCATION','RPC_TLS_TRUSTSTORE_LOCATION'):
+   source=mounts[env[key]];rebased=target/source.name;rebased.write_bytes(source.read_bytes());rebased.chmod(0o600);env[key]=native(rebased)
+  tls_names={'RPC_TLS_KEYSTORE_LOCATION','RPC_TLS_TRUSTSTORE_LOCATION'}
+  if set(env)!=set(generated) or any(env[key]!=generated[key] for key in env if key not in tls_names):raise AssertionError('Generated environment changed beyond TLS path rebase')
+  cp_files={}
+  for entry in classpath.split(';' if windows else ':'):
+   path=Path(subprocess.check_output(['wslpath','-u',entry],text=True).strip()) if windows else Path(entry)
+   if not path.is_file() or path.name in cp_files:raise RuntimeError('Exact cached classpath jar inventory required')
+   cp_files[path.name]=hashlib.sha256(path.read_bytes()).hexdigest()
+  cases=(('mixed_hosts',{'AUTH_PRIMARY_GRPC_TARGET':'sso-auth-peer:9090'},True,False,0),
+         ('technical_http_pair',{'ARMONEY_AUTH_BRIDGE_URL':'http://sso-auth-peer:8080','AUTH_PRIMARY_GRPC_TARGET':'sso-auth-peer:9090'},False,False,0),
+         ('coherent_auth_pair',{},True,True,7))
+  results=[]
+  for name,changes,bridge,settings,policies in cases:
+   environment={k:v for k,v in os.environ.items() if k not in ('JAVA_TOOL_OPTIONS','JDK_JAVA_OPTIONS','_JAVA_OPTIONS','CLASSPATH')};environment.update(env);environment.update(changes)
+   if windows:
+    for key in ('JAVA_TOOL_OPTIONS','JDK_JAVA_OPTIONS','_JAVA_OPTIONS'):environment[key]=''
+    environment['WSLENV']=':'.join((*env.keys(),'JAVA_TOOL_OPTIONS','JDK_JAVA_OPTIONS','_JAVA_OPTIONS'))
+   result=subprocess.run([java,'-cp',classpath,native(program)],env=environment,capture_output=True,text=True,timeout=30)
+   if result.returncode:raise RuntimeError('Production parser probe unavailable; private diagnostics withheld')
+   value=json.loads(result.stdout)
+   if value!={'bridge_accepted':bridge,'settings_accepted':settings,'method_policy_count':policies,'production_jar_sha256':expected}:raise AssertionError('Actual production parser regression failed')
+   actual_input=dict(env);actual_input.update(changes)
+   results.append({'case':name,'input_sha256':input_hash(actual_input),**value})
+  print(json.dumps({'status':'PRODUCTION_CONFIGURATION_REGRESSION_PASSED','cases':results,'jdk_major':21,'provider_archive_sha256':expected,'classpath_jars_sha256':cp_files,'generated_environment_sha256':input_hash(generated),'rebased_environment_sha256':input_hash(env),'profile_source_sha256':hashlib.sha256(Path(P.__file__).read_bytes()).hexdigest(),'probe_source_sha256':hashlib.sha256(SETTINGS_PROBE.encode()).hexdigest(),'tls_path_rebase_only':True,'runtime_verified':False,'business_verified':False},separators=(',',':')))
+
+if __name__=='__main__':
+ if len(sys.argv)==5 and sys.argv[1]=='--production-settings':
+  classpath=base64.b64decode(sys.argv[3][7:],validate=True).decode() if sys.argv[3].startswith('base64:') else sys.argv[3]
+  production_settings_regression(sys.argv[2],classpath,sys.argv[4])
+ else:unittest.main()

@@ -100,9 +100,9 @@ def build_profile(model,directory,images,source_revision,source_archive_sha256,c
             env[name]=combined
     # The production provider validates its HTTP bridge configuration at init,
     # even when actual requests use gRPC. Keep the canonical base-generator URL;
-    # select the technical gRPC peer only through the independent RPC target.
+    # select the actual Auth primary through the same-host RPC target.
     need(env['sso.env'].get('ARMONEY_AUTH_BRIDGE_URL')=='http://auth-service:8080')
-    env['sso.env'].update(sso_database,KC_HOSTNAME=ORIGINS['sso']+'/sso',AUTH_PRIMARY_GRPC_TARGET='sso-auth-peer:9090')
+    env['sso.env'].update(sso_database,KC_HOSTNAME=ORIGINS['sso']+'/sso',AUTH_PRIMARY_GRPC_TARGET='auth-service:9090')
     env['user.env'].update(AUTH_MIGRATION_PRIMARY_ORIGIN='http://auth-service:8080',AUTH_PRIMARY_GRPC_TARGET='auth-service:9090')
     base=generated.strict(material['acceptance.json']);migration=generated.strict(material['migration.json'])
     recipient=copy.deepcopy(base);fresh=generated.strict(generated.B.bundle(True,True,str(ca))['acceptance.json'])

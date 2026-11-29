@@ -280,7 +280,7 @@ class ManagedBankingIntegrationSpec extends Specification {
     def 'concurrent one event exchange has exactly one winner'(){
         given:def input=confirmed();def executor=Executors.newFixedThreadPool(2);def start=new CountDownLatch(1)
         when:
-        def jobs=(1..2).collect{n->executor.submit({start.await(3,TimeUnit.SECONDS);try{consumer().exchange('concurrent.'+n,principal(input));true}catch(L.Failure denied){false}} as Callable<Boolean>)}
+        def jobs=(1..2).collect{n->executor.submit({start.await(3,TimeUnit.SECONDS);try{consumer().exchange('concurrent.'+n,principal(input));true}catch(AuthFailure denied){if(denied.kind()!=AuthFailure.Kind.UNAUTHORIZED)throw denied;false}catch(L.Failure denied){false}} as Callable<Boolean>)}
         start.countDown()
         def outcomes=jobs.collect{it.get(12,TimeUnit.SECONDS)}
         then:outcomes.count(true)==1;count('managed_banking_sessions')==1;count('managed_banking_event_consumptions')==1

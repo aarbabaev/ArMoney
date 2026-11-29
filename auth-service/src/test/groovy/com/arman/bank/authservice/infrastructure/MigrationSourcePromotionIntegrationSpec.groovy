@@ -298,8 +298,8 @@ class MigrationSourcePromotionIntegrationSpec extends Specification {
         awaitNaturalAdmissionCredits()
         service.exchange('migration.false.email.flag',principal(false))
         then:
-        def rejection=thrown(LoginProof.Failure)
-        rejection.error()==LoginProof.Error.CONFLICT
+        def rejection=thrown(AuthFailure)
+        rejection.kind()==AuthFailure.Kind.UNAUTHORIZED
         managed.count('managed_banking_operations')==0;managed.count('managed_banking_sessions')==0
         managed.count('managed_banking_event_consumptions')==0;managed.count('managed_banking_completions')==0
         when:

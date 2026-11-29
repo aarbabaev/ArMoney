@@ -10,6 +10,16 @@ ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('migration_runner',ROOT/'sso-service/provider/rpc-acceptance/run-acceptance.py')
 R=importlib.util.module_from_spec(spec);spec.loader.exec_module(R)
 class DuplexTests(unittest.TestCase):
+ def test_actual_core_failure_stage_status_and_exit_are_retained(self):
+  with self.assertRaises(R.CommandFailure) as caught:
+   self.run_child("print('FAIL 24 1 42 503');sys.stderr.write('PRIVATE_CANARY');sys.exit(7)",[],3)
+  value=R.closed_runtime_failure(caught.exception)
+  self.assertEqual(value['child_checkpoint'],'NOTICE_REFRESH_TOKEN')
+  self.assertEqual(value['child_assertion'],'http_status');self.assertEqual(value['child_http_status'],503)
+  self.assertEqual(value['exit_code'],7);self.assertNotIn('PRIVATE',repr(value))
+  for frame in (b'FAIL 24 1 999 503\n',b'FAIL 999 1 42 503\n',b'FAIL 24 1 42 999\n'):
+   self.assertIsNone(R.parse_duplex_failure(frame))
+
  def test_actual_notice_replay_status_survives_child_and_report_sanitization(self):
   directory=ROOT/'sso-service/provider/rpc-acceptance'
   script="import importlib.util;from pathlib import Path;root=Path("+repr(str(directory))+");\n"

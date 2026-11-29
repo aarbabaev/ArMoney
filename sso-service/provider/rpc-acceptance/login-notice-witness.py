@@ -204,11 +204,25 @@ def evidence(value):
     return dict(value)
 
 
-def execute(core, wire, ports, sink, deadline):
+class ObservedWire:
+    """Transparent notice-only observer; never retains request arguments or response data."""
+    def __init__(self,wire,observe):self._wire=wire;self._observe=observe
+    def __getattr__(self,name):return getattr(self._wire,name)
+    def request(self,*args,**kwargs):
+        result=self._wire.request(*args,**kwargs)
+        status=result[0]
+        self._observe(status if type(status) is int and status in NOTICE_HTTP_STATUSES else 0)
+        return result
+
+
+def execute(core, wire, ports, sink, deadline, diagnostic=None):
     """Only real public/Keycloak calls and fixed read-only evidence ports at runtime.
     ports.snapshot(deadline) returns counts from fixed-owner Auth outbox/proof rows.
     No timestamp/provider authority is supplied by this witness or synthesized in SQL.
     """
+    def stage(value):
+        if diagnostic is not None:diagnostic(value,None)
+    if diagnostic is not None:wire=ObservedWire(wire,lambda status:diagnostic(None,status))
     def bounded():require(time.monotonic()<deadline,5)
     def snapshot():bounded();return evidence(ports.snapshot(deadline))
     def stable(before):require(snapshot()==before,11)
@@ -220,26 +234,28 @@ def execute(core, wire, ports, sink, deadline):
             if state['pending_count']==0:return state
             bounded();time.sleep(.1)
     before=settle();accepted=sink.snapshot()['accepted']
-    form,nonce=core.fresh_code(wire);tokens=core.token_response(wire,form,nonce)
-    core.proof(core.introspect(wire,tokens['access_token']),True)
+    stage(19);form,nonce=core.fresh_code(wire)
+    stage(20);tokens=core.token_response(wire,form,nonce)
+    stage(21);core.proof(core.introspect(wire,tokens['access_token']),True)
     status,_,raw=exchange(tokens['access_token']);require_http(status,200,7)
     session=core.parse_json(raw);require(type(session.get('access_token')) is str and re.fullmatch(r'[A-Za-z0-9_-]{43}',session['access_token']),8)
     after=settle();require(after['intent_count']==before['intent_count']+1 and after['sent_count']==before['sent_count']+1 and sink.snapshot()['accepted']==accepted+1,9)
     require_http(wire.request(wire.data['gateway_origin']+'/v1/auth/me',headers={'Authorization':'Bearer '+session['access_token']})[0],200,10);stable(after)
     require_http(exchange(tokens['access_token'])[0],401,12);stable(after)
-    wire.cookies.clear();failed_page,_,_,_=core.authorize(wire)
-    failed=core.submit(wire,failed_page,'kc-form-login',{'username':wire.data['username'],'password':'synthetic-wrong-password-never-accepted'})
+    wire.cookies.clear();stage(22);failed_page,_,_,_=core.authorize(wire)
+    stage(23);failed=core.submit(wire,failed_page,'kc-form-login',{'username':wire.data['username'],'password':'synthetic-wrong-password-never-accepted'})
     require(failed[0]==200 and 'Location' not in failed[1],13,http_status=failed[0]);stable(after)
     require_http(wire.request(wire.data['origin']+'/sso/realms/armoney/protocol/openid-connect/token',form=form)[0],400,14);stable(after)
     require(type(tokens.get('refresh_token')) is str,15)
-    refreshed=core.token_response(wire,{'grant_type':'refresh_token','client_id':core.CLIENT,'refresh_token':tokens['refresh_token']})
-    core.proof(core.introspect(wire,refreshed['access_token']),False)
+    stage(24);refreshed=core.token_response(wire,{'grant_type':'refresh_token','client_id':core.CLIENT,'refresh_token':tokens['refresh_token']})
+    stage(25);core.proof(core.introspect(wire,refreshed['access_token']),False)
     require_http(exchange(refreshed['access_token'])[0],401,16);stable(after)
     for path,body in (('/v1/auth/login',{'email':wire.data['email'],'password':wire.data['password']}),
                       ('/v1/auth/register',{'email':wire.data['email'],'password':wire.data['password'],'phone_number':wire.data['username']})):
         require_http(wire.request(wire.data['gateway_origin']+path,document=body)[0],401,17 if path.endswith('/login') else 18);stable(after)
-    form,nonce=core.fresh_code(wire);tokens=core.token_response(wire,form,nonce)
-    core.proof(core.introspect(wire,tokens['access_token']),True)
+    stage(26);form,nonce=core.fresh_code(wire)
+    stage(27);tokens=core.token_response(wire,form,nonce)
+    stage(28);core.proof(core.introspect(wire,tokens['access_token']),True)
     # Independent HTTP clients avoid sharing the browser cookie jar across threads.
     def concurrent_exchange(_):
         own=core.Wire(wire.data);own.deadline=deadline
