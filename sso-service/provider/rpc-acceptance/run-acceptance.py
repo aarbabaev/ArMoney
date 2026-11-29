@@ -38,6 +38,71 @@ PENDING = ('migration_v2_positive', 'untrusted_client_certificate', 'missing_cli
            'historical_proof_direct_auth_rpc')
 
 
+# Keycloak's minimal image has no tar. This script uses POSIX shell builtins only.
+KEYCLOAK_IMPORT = r"""
+PATH=/__no_external_commands
+export PATH
+umask 077
+set -C
+cd /run/armoney-rpc || exit 1
+IFS= read -r version || exit 1
+[ "$version" = ARMONEY_PRIVATE_V1 ] || exit 1
+IFS= read -r count || exit 1
+case "$count" in 1|2|3) ;; *) exit 1 ;; esac
+n1= n2= n3= d1= d2= d3=
+i=1
+while [ "$i" -le "$count" ]; do
+  IFS= read -r name || exit 1
+  case "$name" in key.p12|trust.p12|ready) ;; *) exit 1 ;; esac
+  [ "$name" != "$n1" ] && [ "$name" != "$n2" ] && [ "$name" != "$n3" ] || exit 1
+  IFS= read -r size || exit 1
+  case "$size" in ''|*[!0-9]*|0[0-9]*) exit 1 ;; esac
+  [ "${#size}" -le 5 ] && [ "$size" -le 16384 ] || exit 1
+  IFS= read -r data || exit 1
+  [ "${#data}" -eq "$((size * 5))" ] || exit 1
+  rest=$data
+  while [ -n "$rest" ]; do
+    tail=${rest#?????}
+    [ "$tail" != "$rest" ] || exit 1
+    group=${rest%"$tail"}
+    case "$group" in \\0[0-3][0-7][0-7]) ;; *) exit 1 ;; esac
+    rest=$tail
+  done
+  case "$i" in 1) n1=$name; d1=$data ;; 2) n2=$name; d2=$data ;; 3) n3=$name; d3=$data ;; esac
+  i=$((i + 1))
+done
+IFS= read -r end || exit 1
+[ "$end" = END ] || exit 1
+extra=
+if IFS= read -r extra || [ -n "$extra" ]; then exit 1; fi
+for name in "$n1" "$n2" "$n3"; do
+  [ -z "$name" ] && continue
+  [ ! -e "./$name" ] && [ ! -L "./$name" ] || exit 1
+done
+write_file() {
+  [ -z "$1" ] && return 0
+  printf '%b' "$2" > "./$1" || return 1
+}
+# Ready is always written last, after all frames and destinations were validated.
+[ "$n1" = ready ] || write_file "$n1" "$d1" || exit 1
+[ "$n2" = ready ] || write_file "$n2" "$d2" || exit 1
+[ "$n3" = ready ] || write_file "$n3" "$d3" || exit 1
+[ "$n1" != ready ] || write_file "$n1" "$d1" || exit 1
+[ "$n2" != ready ] || write_file "$n2" "$d2" || exit 1
+[ "$n3" != ready ] || write_file "$n3" "$d3" || exit 1
+"""
+
+
+def keycloak_payload(entries):
+    require(type(entries) is dict and 1<=len(entries)<=3 and set(entries)<= {'key.p12','trust.p12','ready'})
+    frames=[b'ARMONEY_PRIVATE_V1',str(len(entries)).encode('ascii')]
+    for name,body in entries.items():
+        require(type(body) is bytes and len(body)<=16384)
+        encoded=''.join('\\0%03o'%value for value in body).encode('ascii')
+        frames.extend((name.encode('ascii'),str(len(body)).encode('ascii'),encoded))
+    return b'\n'.join((*frames,b'END'))+b'\n'
+
+
 class Refused(Exception):
     pass
 
@@ -401,15 +466,24 @@ class Runner:
         return value
 
     def inject_bytes(self, service, entries):
+        require(type(service) is str and service in SERVICES and type(entries) is dict and len(entries)<=16)
+        if service=='sso-service':
+            payload=keycloak_payload(entries)
+            identifier=self.cid(service)
+            output=self.call(['docker','exec','-i','--user','1000:1000',identifier,'/bin/sh','-c',KEYCLOAK_IMPORT],payload=payload)
+            require(output==b'')
+            return
         archive = io.BytesIO()
         with tarfile.open(fileobj=archive, mode='w') as tar:
             for name, body in entries.items():
-                require(re.fullmatch(r'[A-Za-z0-9_.-]{1,100}', name) is not None and len(body) <= 1024 * 1024)
+                require(type(name) is str and name not in ('.','..') and re.fullmatch(r'[A-Za-z0-9_.-]{1,100}', name) is not None
+                    and type(body) is bytes and len(body) <= 1024 * 1024)
                 info = tarfile.TarInfo(name)
                 info.uid = info.gid = 1000
                 info.mode, info.size = 0o600, len(body)
                 tar.addfile(info, io.BytesIO(body))
-        self.call(['docker', 'cp', '-', self.cid(service) + ':/run/armoney-rpc'], payload=archive.getvalue())
+        identifier=self.cid(service)  # Re-admit exact project ownership before exec.
+        self.call(['docker','exec','-i','--user','1000:1000',identifier,'tar','-xf','-','-C','/run/armoney-rpc'],payload=archive.getvalue())
 
     def inject(self, service, entries):
         self.inject_bytes(service, {name: (self.directory / source).read_bytes() for name, source in entries.items()})

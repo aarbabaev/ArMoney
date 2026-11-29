@@ -2,12 +2,15 @@
 import contextlib
 import importlib.util
 import io
+import tarfile
 import json
 import os
 from pathlib import Path
 import tempfile
+import subprocess
+import stat
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('sso_rpc_runner', ROOT / 'sso-service/provider/rpc-acceptance/run-acceptance.py')
@@ -180,6 +183,79 @@ class SourceArchiveTests(unittest.TestCase):
             with self.assertRaises(R.Refused): R.current_source()
         self.assertEqual(calls.call_count, 1)
         self.assertEqual(calls.call_args.args[0], ['git', 'status', '--porcelain', '--untracked-files=all'])
+
+class InjectionTests(unittest.TestCase):
+    def runner(self):
+        value=R.Runner.__new__(R.Runner)
+        value.cid=Mock(return_value='a'*64)
+        value.call=Mock(return_value=b'')
+        return value
+    def test_readonly_tmpfs_injection_uses_owned_unprivileged_exec_and_exact_tar(self):
+        runner=self.runner();runner.inject_bytes('tools',{'private.dat':b'PRIVATE_SENTINEL'})
+        runner.cid.assert_called_once_with('tools')
+        args=runner.call.call_args.args[0]
+        self.assertEqual(args,['docker','exec','-i','--user','1000:1000','a'*64,'tar','-xf','-','-C','/run/armoney-rpc'])
+        self.assertNotIn('PRIVATE_SENTINEL',repr(args))
+        with tarfile.open(fileobj=io.BytesIO(runner.call.call_args.kwargs['payload'])) as archive:
+            self.assertEqual(archive.getnames(),['private.dat'])
+            entry=archive.getmembers()[0]
+            self.assertTrue(entry.isfile());self.assertEqual((entry.uid,entry.gid,entry.mode),(1000,1000,0o600))
+            self.assertEqual(archive.extractfile(entry).read(),b'PRIVATE_SENTINEL')
+    def test_traversal_names_and_nonbytes_are_rejected_before_container_access(self):
+        for name in ('.','..','../escape','/absolute','nested/file','bad\\name'):
+            runner=self.runner()
+            with self.assertRaises(R.Refused):runner.inject_bytes('tools',{name:b'x'})
+            runner.cid.assert_not_called();runner.call.assert_not_called()
+        runner=self.runner()
+        with self.assertRaises(R.Refused):runner.inject_bytes('unowned-service',{'private.dat':b'x'})
+        runner.cid.assert_not_called()
+        runner=self.runner()
+        with self.assertRaises(R.Refused):runner.inject_bytes('tools',{'private.dat':'not-bytes'})
+        runner.cid.assert_not_called()
+
+
+@unittest.skipUnless(os.name=='posix','actual POSIX shell parser contract')
+class KeycloakImporterTests(unittest.TestCase):
+    def receiver(self,directory,payload):
+        # Test construction alone changes the fixed base; runtime script has no target argument.
+        script=R.KEYCLOAK_IMPORT.replace('cd /run/armoney-rpc || exit 1','cd '+__import__('shlex').quote(str(directory))+' || exit 1')
+        return subprocess.run(['/bin/sh','-c',script],input=payload,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=10)
+    def test_actual_builtin_shell_roundtrips_all_bytes_and_empty_file_with_0600(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);root.chmod(0o700)
+            values={'key.p12':bytes(range(256)),'trust.p12':b'','ready':b'public-ready\n'}
+            result=self.receiver(root,R.keycloak_payload(values))
+            self.assertEqual((result.returncode,result.stdout),(0,b''))
+            for name,body in values.items():
+                path=root/name;self.assertEqual(path.read_bytes(),body)
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode),0o600)
+    def test_existing_file_and_symlink_are_never_overwritten(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);target=root/'key.p12';target.write_bytes(b'original')
+            result=self.receiver(root,R.keycloak_payload({'ready':b'x','key.p12':b'new'}))
+            self.assertNotEqual(result.returncode,0);self.assertEqual(target.read_bytes(),b'original');self.assertFalse((root/'ready').exists())
+            target.unlink();target.symlink_to(root/'missing')
+            self.assertNotEqual(self.receiver(root,R.keycloak_payload({'key.p12':b'new'})).returncode,0)
+            self.assertFalse((root/'missing').exists())
+    def test_malformed_truncated_duplicate_and_traversal_frames_fail_before_ready(self):
+        good=R.keycloak_payload({'key.p12':b'x','ready':b''})
+        samples=[good.replace(b'ARMONEY_PRIVATE_V1',b'OTHER'),good.replace(b'key.p12',b'../escape'),
+            good.replace(b'\\0170',b'\\0777'),good.replace(b'\\0170',b'\\017'),good.replace(b'key.p12',b'ready'),
+            good.replace(b'\n1\n',b'\n2\n',1),good[:-5],good+b'extra',good.replace(b'END',b'BAD')]
+        for raw in samples:
+            with tempfile.TemporaryDirectory() as directory:
+                root=Path(directory);result=self.receiver(root,raw)
+                self.assertNotEqual(result.returncode,0)
+                self.assertEqual(list(root.iterdir()),[])
+    def test_runtime_scope_and_stdin_only_payload_remain_fixed(self):
+        runner=R.Runner.__new__(R.Runner);runner.cid=Mock(return_value='a'*64);runner.call=Mock(return_value=b'')
+        runner.inject_bytes('sso-service',{'key.p12':b'PRIVATE_SENTINEL'})
+        arguments=runner.call.call_args.args[0]
+        self.assertEqual(arguments,['docker','exec','-i','--user','1000:1000','a'*64,'/bin/sh','-c',R.KEYCLOAK_IMPORT])
+        self.assertNotIn('PRIVATE_SENTINEL',repr(arguments));self.assertIn('PATH=/__no_external_commands',R.KEYCLOAK_IMPORT)
+        for values in ({'other':b'x'},{'key.p12':b'x'*16385},{'ready':'notbytes'}):
+            with self.assertRaises(R.Refused):R.keycloak_payload(values)
+
 
 class BeforeIoTests(unittest.TestCase):
     def test_missing_ci_custody_refuses_before_process_or_file_reads(self):
