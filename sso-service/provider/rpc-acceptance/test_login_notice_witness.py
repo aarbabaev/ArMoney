@@ -18,6 +18,48 @@ N=importlib.util.module_from_spec(spec);spec.loader.exec_module(N)
 OPENSSL=shutil.which('openssl') or (r'C:\Program Files\Git\usr\bin\openssl.exe' if Path(r'C:\Program Files\Git\usr\bin\openssl.exe').is_file() else None)
 
 class EvidenceTests(unittest.TestCase):
+    def test_actual_witness_refreshes_before_consumed_code_detaches_client_session(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        class ReuseReached(Exception):pass
+        events=[];state={'exchanged':False,'detached':False}
+        class Wire:
+            data={'origin':'https://fixture.local:8443','gateway_origin':'https://fixture.local:8443',
+                  'username':'synthetic-owner','password':'synthetic-password'}
+            cookies=Mock()
+            def request(self,url,**kwargs):
+                if url.endswith('/v1/auth/sso'):
+                    token=kwargs['document']['access_token'];events.append('exchange-'+token)
+                    if token=='original' and not state['exchanged']:
+                        state['exchanged']=True;return 200,{},b'{}'
+                    return 401,{},b'{}'
+                if url.endswith('/v1/auth/me'):return 200,{},b'{}'
+                if kwargs.get('form')=={'code':'consumed'}:
+                    state['detached']=True;events.append('consumed-code-400')
+                    self_test.assertIn('refresh-no-proof',events)
+                    self_test.assertIn('exchange-refreshed',events)
+                    raise ReuseReached()
+                raise AssertionError('Unexpected witness operation')
+        self_test=self
+        def tokens(wire,form,nonce=None):
+            if form.get('grant_type')=='refresh_token':
+                self.assertFalse(state['detached']);events.append('refresh-200')
+                return {'access_token':'refreshed'}
+            return {'access_token':'original','refresh_token':'private-refresh'}
+        def proof(value,present):
+            if not present:events.append('refresh-no-proof')
+        core=SimpleNamespace(CLIENT='client',fresh_code=lambda wire:({'code':'consumed'},'nonce'),
+            token_response=tokens,introspect=lambda wire,token:token,proof=proof,
+            parse_json=lambda raw:{'access_token':'a'*43},authorize=lambda wire:(None,None,None,None),
+            submit=lambda *args:(200,{},b'',None))
+        def snapshot(deadline):
+            count=int(state['exchanged'])
+            return dict(intent_count=count,sent_count=count,pending_count=0,trusted_event_count=count)
+        sink=SimpleNamespace(snapshot=lambda:dict(accepted=int(state['exchanged']),failed=False))
+        with self.assertRaises(ReuseReached):
+            N.execute(core,Wire(),SimpleNamespace(snapshot=snapshot),sink,time.monotonic()+3)
+        self.assertLess(events.index('refresh-200'),events.index('consumed-code-400'))
+
     def test_status_failures_preserve_predicate_and_only_closed_http_status(self):
         N.require_http(401,401,12)
         for status in (200,400,429,503):

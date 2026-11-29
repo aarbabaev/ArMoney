@@ -245,11 +245,12 @@ def execute(core, wire, ports, sink, deadline, diagnostic=None):
     wire.cookies.clear();stage(22);failed_page,_,_,_=core.authorize(wire)
     stage(23);failed=core.submit(wire,failed_page,'kc-form-login',{'username':wire.data['username'],'password':'synthetic-wrong-password-never-accepted'})
     require(failed[0]==200 and 'Location' not in failed[1],13,http_status=failed[0]);stable(after)
-    require_http(wire.request(wire.data['origin']+'/sso/realms/armoney/protocol/openid-connect/token',form=form)[0],400,14);stable(after)
     require(type(tokens.get('refresh_token')) is str,15)
     stage(24);refreshed=core.token_response(wire,{'grant_type':'refresh_token','client_id':core.CLIENT,'refresh_token':tokens['refresh_token']})
     stage(25);core.proof(core.introspect(wire,refreshed['access_token']),False)
     require_http(exchange(refreshed['access_token'])[0],401,16);stable(after)
+    # Keycloak 26.7.4 detaches the client session on consumed-code reuse. Test it after refresh.
+    require_http(wire.request(wire.data['origin']+'/sso/realms/armoney/protocol/openid-connect/token',form=form)[0],400,14);stable(after)
     for path,body in (('/v1/auth/login',{'email':wire.data['email'],'password':wire.data['password']}),
                       ('/v1/auth/register',{'email':wire.data['email'],'password':wire.data['password'],'phone_number':wire.data['username']})):
         require_http(wire.request(wire.data['gateway_origin']+path,document=body)[0],401,17 if path.endswith('/login') else 18);stable(after)
