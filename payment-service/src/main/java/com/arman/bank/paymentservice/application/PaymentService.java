@@ -7,8 +7,12 @@ import java.util.concurrent.Semaphore;
 public final class PaymentService {
     private final PaymentStore store;
     private final PaymentPeers peers;
+    private final boolean recoveryFenced;
     private final Semaphore resolutions = new Semaphore(8);
-    public PaymentService(PaymentStore store, PaymentPeers peers) { this.store = store; this.peers = peers; }
+    public PaymentService(PaymentStore store, PaymentPeers peers) { this(store, peers, false); }
+    public PaymentService(PaymentStore store, PaymentPeers peers, boolean recoveryFenced) {
+        this.store = store; this.peers = peers; this.recoveryFenced = recoveryFenced;
+    }
 
     public Payment submit(UUID requester, String key, PaymentRequest request) {
         if (key == null || !key.matches("[A-Za-z0-9_-]{1,128}") || requester.equals(request.recipientId()))
@@ -16,6 +20,7 @@ public final class PaymentService {
         // A durable replay never consults mutable phone/wallet mappings or remote availability.
         var existing = store.findKey(requester, key, request);
         if (existing.isPresent()) return existing.get();
+        if (recoveryFenced) throw new PaymentFailure(503, "recovery_fenced");
         if (!request.recipientPhone().matches("\\+9715[024568][0-9]{7}"))
             throw new PaymentFailure(400, "invalid_request");
         if (!resolutions.tryAcquire()) throw new PaymentFailure(503, "service_unavailable");

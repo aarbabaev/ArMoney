@@ -1,8 +1,10 @@
 # Proposed Kafka and payment Saga contract
 
-Status: #30 design only. No topics, Kafka clients, Saga tables or broker deployment
-are implemented by this document. #31/#32 own implementation and verification;
-their assignments must freeze schemas and operational settings before code.
+Status: #30 defines the contract; #31 supplies the optional private infrastructure.
+The current #32 candidate implements service-owned Kafka clients and Saga/outbox/
+inbox persistence behind explicit switches. Integrated broker/failure acceptance
+and deployment remain separate gates; this document alone is not execution evidence.
+[ADR 0061](adr/0061-durable-kafka-payment-saga.md) records implementation boundaries.
 [ADR 0022](adr/0022-kafka-payment-saga.md) records the decision.
 
 ## Current boundaries
@@ -271,7 +273,7 @@ changed payload needs a separately reviewed correction contract.
    cohort is terminal and retention gates are met. Reverting to an old binary
    that cannot understand Saga ownership is not a safe rollback plan.
 
-## Failure acceptance matrix (required, not executed)
+## Failure acceptance matrix (required; execution evidence belongs to the delivery PR)
 
 Use disposable Kafka and real PostgreSQL with synthetic clearing-funded balanced
 fixtures. CI must run the required repository checks and applicable isolated

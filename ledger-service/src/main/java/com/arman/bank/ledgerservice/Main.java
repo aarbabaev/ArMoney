@@ -23,26 +23,37 @@ public final class Main {
         var db = new Database(ServiceRuntime.required("DB_URL"), ServiceRuntime.required("DB_USER"), ServiceRuntime.required("DB_PASSWORD"));
         LedgerReads reads = null;
         LedgerReplicaObservation observation = null;
+        LedgerKafka kafka = null;
         try {
             reads = new LedgerReads(db, System.getenv().getOrDefault("LEDGER_READ_DB_URLS", ""), ServiceRuntime.required("DB_USER"), ServiceRuntime.required("DB_PASSWORD"),
                 Boolean.parseBoolean(System.getenv().getOrDefault("LEDGER_REQUIRE_SYNC_CONFIRMATION", "false")));
             var ownedReads = reads;
-            var routes = new LedgerRoutes(new LedgerService(new PostgresLedger(db, reads)), ServiceRuntime.required("INTERNAL_AUTH_KEY"));
-            java.util.function.BooleanSupplier readiness = ownedReads::ready;
+            var recovery = LedgerRecoveryFence.from(System.getenv());
+            var routes = new LedgerRoutes(new LedgerService(new PostgresLedger(db, reads, recovery)), ServiceRuntime.required("INTERNAL_AUTH_KEY"), recovery);
+            java.util.function.BooleanSupplier readiness = () -> !recovery.fenced() && ownedReads.ready();
             var metrics = new OperationalMetrics();
             observation = new LedgerReplicaObservation(System.getenv(), metrics);
             var ownedObservation = observation;
+            if (LedgerKafka.enabled(System.getenv()) && !recovery.fenced()) {
+                kafka = new LedgerKafka(System.getenv(), new PostgresLedgerMessages(db, recovery), () -> { recovery.requireUnfenced(); ownedReads.confirmDurable(); });
+            }
+            var ownedKafka = kafka;
             var runtime = ServiceRuntime.start("ledger-service", Integer.parseInt(System.getenv().getOrDefault("PORT", "8080")), readiness,
-                () -> { try { ownedObservation.close(); } finally {
-                    try { ownedReads.close(); } finally { db.close(); }
+                () -> { try { if (ownedKafka != null) ownedKafka.close(); } finally {
+                    try { ownedObservation.close(); } finally {
+                        try { ownedReads.close(); } finally { db.close(); }
+                    }
                 } }, config -> {
                     routes.configure(config);
                     configureMetrics(config, System.getenv(), metrics, readiness, ownedObservation::observe);
                 });
+            if (kafka != null) kafka.start();
             Runtime.getRuntime().addShutdownHook(new Thread(runtime::close, "ledger-shutdown"));
         } catch (Exception e) {
-            try { if (observation != null) observation.close(); } finally {
-                try { if (reads != null) reads.close(); } finally { db.close(); }
+            try { if (kafka != null) kafka.close(); } finally {
+                try { if (observation != null) observation.close(); } finally {
+                    try { if (reads != null) reads.close(); } finally { db.close(); }
+                }
             }
             throw e;
         }

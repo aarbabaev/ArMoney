@@ -9,7 +9,9 @@ import org.jooq.DSLContext;
 
 public final class PostgresPayments implements PaymentStore {
     private final Database db;
-    public PostgresPayments(Database db) { this.db = db; }
+    private final boolean kafkaAdmission;
+    public PostgresPayments(Database db) { this(db, false); }
+    public PostgresPayments(Database db, boolean kafkaAdmission) { this.db = db; this.kafkaAdmission = kafkaAdmission; }
 
     @Override public Optional<Payment> findKey(UUID requester, String key, PaymentRequest request) {
         return db.transaction(sql -> {
@@ -22,13 +24,22 @@ public final class PostgresPayments implements PaymentStore {
                 || request.sourceWalletId().equals(mapping.destinationWalletId()) || mapping.debitAccountId().equals(mapping.creditAccountId()))
             throw new PaymentFailure(503, "invalid_mapping");
         return db.transaction(sql -> {
-            sql.execute("""
+            if (kafkaAdmission) {
+                sql.fetch("select pg_advisory_xact_lock(736276321)");
+                var existing = sql.fetchOne("select * from payments where requester_id = ? and idempotency_key = ?", requester, key);
+                if (existing != null) return replay(existing, request);
+                if (sql.fetchOne("select count(*) from payment_sagas where state in ('WAITING_LEDGER','RECONCILING')").get(0, Long.class) >= 10000)
+                    throw new PaymentFailure(503, "service_unavailable");
+            }
+            int inserted = sql.execute("""
                 insert into payments(id,requester_id,idempotency_key,request_hash,source_wallet_id,destination_wallet_id,
-                    currency,amount_minor,status,recipient_id,recipient_phone,debit_account_id,credit_account_id)
-                values (?,?,?,?,?,?,?,?,'PENDING',?,?,?,?) on conflict(requester_id,idempotency_key) do nothing
+                    currency,amount_minor,status,recipient_id,recipient_phone,debit_account_id,credit_account_id,transport_mode)
+                values (?,?,?,?,?,?,?,?,'PENDING',?,?,?,?,?) on conflict(requester_id,idempotency_key) do nothing
                 """, UUID.randomUUID(), requester, key, request.hash(), request.sourceWalletId(), mapping.destinationWalletId(),
-                    request.currency(), request.amountMinor(), request.recipientId(), request.recipientPhone(), mapping.debitAccountId(), mapping.creditAccountId());
-            return replay(sql.fetchOne("select * from payments where requester_id = ? and idempotency_key = ?", requester, key), request);
+                    request.currency(), request.amountMinor(), request.recipientId(), request.recipientPhone(), mapping.debitAccountId(), mapping.creditAccountId(), kafkaAdmission ? "KAFKA" : "HTTP");
+            var accepted = replay(sql.fetchOne("select * from payments where requester_id = ? and idempotency_key = ?", requester, key), request);
+            if (inserted == 1 && kafkaAdmission) PostgresPaymentSaga.accept(sql, accepted);
+            return accepted;
         });
     }
     private static Payment replay(org.jooq.Record row, PaymentRequest request) {
@@ -85,7 +96,7 @@ public final class PostgresPayments implements PaymentStore {
     @Override public Optional<Claim> claim() {
         return db.transaction(sql -> {
             var row = sql.fetchOne("""
-                select * from payments where status = 'PENDING' and recipient_id is not null
+                select * from payments where status = 'PENDING' and recipient_id is not null and transport_mode = 'HTTP'
                   and next_attempt_at <= clock_timestamp() and (lease_until is null or lease_until <= clock_timestamp())
                 order by next_attempt_at, created_at, id for update skip locked limit 1
                 """);
@@ -105,7 +116,7 @@ public final class PostgresPayments implements PaymentStore {
             String reason = outcome == PaymentPeers.Outcome.POSTED ? null : outcome.name();
             var row = sql.fetchOne("""
                 update payments set status = ?, rejection_reason = ?, updated_at = clock_timestamp(), lease_token = null, lease_until = null
-                where id = ? and status = 'PENDING' and lease_token = ? and lease_until > clock_timestamp() returning *
+                where id = ? and status = 'PENDING' and transport_mode = 'HTTP' and lease_token = ? and lease_until > clock_timestamp() returning *
                 """, status, reason, claim.payment().id(), claim.token());
             if (row == null) return false;
             var p = payment(row);
@@ -114,7 +125,7 @@ public final class PostgresPayments implements PaymentStore {
             return true;
         });
     }
-    private static void notify(DSLContext sql, UUID owner, Payment p, String type) {
+    static void notify(DSLContext sql, UUID owner, Payment p, String type) {
         sql.execute("""
             insert into notifications(id,owner_id,payment_id,type,currency,amount_minor) values (?,?,?,?,?,?)
             on conflict(owner_id,payment_id,type) do nothing
@@ -129,14 +140,14 @@ public final class PostgresPayments implements PaymentStore {
         db.transaction(sql -> sql.execute("""
             update payments set lease_token = null, lease_until = null,
               next_attempt_at = clock_timestamp() + (? * interval '1 second')
-            where id = ? and status = 'PENDING' and lease_token = ? and lease_until > clock_timestamp()
+            where id = ? and status = 'PENDING' and transport_mode = 'HTTP' and lease_token = ? and lease_until > clock_timestamp()
             """, seconds, claim.payment().id(), claim.token()));
     }
     private static Instant time(org.jooq.Record r, String field) {
         var value = r.get(field, OffsetDateTime.class);
         return value == null ? null : value.toInstant();
     }
-    private static Payment payment(org.jooq.Record r) {
+    static Payment payment(org.jooq.Record r) {
         var request = new PaymentRequest(r.get("source_wallet_id", UUID.class), r.get("recipient_id", UUID.class),
                 r.get("recipient_phone", String.class), r.get("currency", String.class), r.get("amount_minor", Long.class));
         return new Payment(r.get("id", UUID.class), r.get("requester_id", UUID.class), request, r.get("destination_wallet_id", UUID.class),

@@ -10,17 +10,21 @@ import java.util.*;
 public final class LedgerRoutes {
     private final LedgerService service;
     private final String key;
-    public LedgerRoutes(LedgerService service, String key) { this.service = service; this.key = key; }
+    private final LedgerRecoveryFence recovery;
+    public LedgerRoutes(LedgerService service, String key) { this(service, key, new LedgerRecoveryFence(false)); }
+    public LedgerRoutes(LedgerService service, String key, LedgerRecoveryFence recovery) { this.service = service; this.key = key; this.recovery = recovery; }
     public void configure(JavalinConfig config) {
         InternalHttp.configure(config, key);
         config.routes.exception(LedgerConflict.class, (e, ctx) -> InternalHttp.reply(ctx, 409, Map.of("error", "idempotency_conflict")));
         config.routes.post("/v1/ledger/accounts", ctx -> {
+            recovery.requireUnfenced();
             var body = InternalHttp.body(ctx, "wallet_id", "currency");
             InternalHttp.reply(ctx, 200, view(service.open(InternalHttp.owner(ctx), uuid(body.get("wallet_id").asText()), body.get("currency").asText())));
         });
         config.routes.get("/v1/ledger/accounts/{id}", ctx -> InternalHttp.reply(ctx, 200,
             view(service.account(InternalHttp.owner(ctx), uuid(ctx.pathParam("id"))).orElseThrow(NotFoundResponse::new))));
         config.routes.post("/v1/ledger/transfers", ctx -> {
+            recovery.requireUnfenced();
             var b = transferBody(ctx);
             var transfer = new Transfer(uuid(b.get("payment_id").asText()), uuid(b.get("debit_account_id").asText()),
                 uuid(b.get("credit_account_id").asText()), Currency.getInstance(b.get("currency").asText()), b.get("amount_minor").longValue());
