@@ -37,7 +37,7 @@ CASES = ('financial-failover','replica-eligibility','shared-auth-quota','assista
          'redis-owner-capacity','redis-uncertainty','drain-and-origin','purpose-isolation')
 LABEL = 'io.armoney.replica-process'
 SELECTED_COMPOSE=('compose.yaml','compose.sso.yaml','compose.assistant.yaml','compose.private-rpc.yaml')
-PRIVATE_STEPS=('GENERATE_RPC','GENERATE_QUOTA','SELECT_INPUTS','CHECK_REQUIRED_INPUTS','RESOLVE_SELECTED','RENDER_REPLICAS','EXTEND_QUOTA','CONFIGURE_TRANSPORT','NAME_RESOURCES')
+PRIVATE_STEPS=('GENERATE_RPC','GENERATE_QUOTA','SELECT_INPUTS','CHECK_REQUIRED_INPUTS','RESOLVE_SELECTED','RENDER_REPLICAS','INSPECT_FIXTURE_VOLUMES','EXTEND_QUOTA','CONFIGURE_TRANSPORT','NAME_RESOURCES')
 private_render_step=None
 last_command_failure=None
 PINS = {
@@ -135,7 +135,7 @@ def private_failure(error):
     if globals().get('private_render_reason') is not None:result['reason']=private_render_reason
     return result
 
-RUNTIME_STEPS=('COMPOSE','CONTAINER_IDENTITY','RESOURCE_IDENTITY','ROW_IMAGE','ROW_NETWORK','ROW_ALIASES','ROW_USER','ROW_ENVIRONMENT','ROW_COMMAND','ROW_MOUNTS','ROW_BINDS','ROW_TMPFS','RESOURCE_GRAPH','CLEANUP_INVENTORY','CLEANUP_CONTAINERS','CLEANUP_RESOURCES')
+RUNTIME_STEPS=('COMPOSE','CONTAINER_IDENTITY','RESOURCE_IDENTITY','ROW_IMAGE','ROW_NETWORK','ROW_ALIASES','ROW_USER','ROW_ENVIRONMENT','ROW_COMMAND','ROW_MOUNTS','ROW_BINDS','ROW_TMPFS','RESOURCE_GRAPH','FIXTURE_IMAGE_VOLUMES','CLEANUP_INVENTORY','CLEANUP_CONTAINERS','CLEANUP_RESOURCES')
 runtime_step=None
 RUNTIME_ROLES=frozenset((*JAVA,'gateway-g2','auth-b','user-b','wallet-b','payment-b','ledger-b','ai-assistant-service','assistant-b','edge','sso-service','sso-auth-peer','production-controller','rpc-probe','provider-email-receiver','sms-sandbox','replica-proof-probe','redis-quota','fault-gateway','fault-assistant','auth-db','user-db','wallet-db','payment-db','ledger-db','assistant-db','sso-db'))
 runtime_role=None
@@ -148,7 +148,7 @@ def runtime_checkpoint(step,role=None):
 def runtime_failure(error):
     # Source locations only: no exception messages, source text, locals or arguments.
     names={'RuntimeError','KeyError','ValueError','TypeError','OSError','PermissionError','FileNotFoundError','TimeoutExpired','CalledProcessError','KeyboardInterrupt','AssertionError'}
-    functions={'need','main','dc','inventory','admit_row','resources','cleanup','checked_command','runtime_checkpoint','runtime_failure','admit_process','compose_process','argv','__init__','tool','add_fault_helpers','wait_probe_exit'}
+    functions={'need','main','dc','inventory','admit_row','resources','cleanup','checked_command','runtime_checkpoint','runtime_failure','admit_process','compose_process','argv','__init__','tool','add_fault_helpers','wait_probe_exit','prepare_model','cover_fixture_image_volumes','renderer_preflight'}
     frames=[];tb=error.__traceback__
     while tb is not None:
         code=tb.tb_frame.f_code
@@ -467,7 +467,7 @@ class OwnedRuntime:
         runtime_checkpoint('ROW_TMPFS')
         need(set(hc.get('Tmpfs') or {}) == {value.split(':',1)[0] for value in spec.get('tmpfs',[])})
         if FIXTURE_CACHE_TARGET in (hc.get('Tmpfs') or {}):
-            need(role in ('sso-auth-peer','rpc-probe','production-controller') and FIXTURE_CACHE_TMPFS in spec.get('tmpfs',[]))
+            need(role in ('sso-auth-peer','rpc-probe') and FIXTURE_CACHE_TMPFS in spec.get('tmpfs',[]))
             actual_options=hc['Tmpfs'][FIXTURE_CACHE_TARGET].replace('mode=0700','mode=700').split(',')
             wanted_options=FIXTURE_CACHE_TMPFS.split(':',1)[1].replace('mode=0700','mode=700').split(',')
             need(len(actual_options)==len(wanted_options) and set(actual_options)==set(wanted_options))
@@ -550,19 +550,25 @@ FIXTURE_CACHE_TARGET='/home/gradle/.gradle'
 FIXTURE_CACHE_TMPFS=FIXTURE_CACHE_TARGET+':rw,noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700,size=8388608'
 
 def cover_fixture_image_volumes(model):
-    # These three technical images use the pinned Gradle runtime, whose declared
-    # cache VOLUME would otherwise allocate an unmodelled anonymous data volume.
-    # Override only that exact target with fresh bounded private RAM; never admit
-    # anonymous mounts or loosen any source/target/read-only binding comparison.
+    # DRIVER is built FROM pinned Gradle and declares its cache VOLUME. The
+    # selected CONTROLLER is instead a minimal pinned JRE image, with no VOLUME.
+    # Inspect each exact role contract; never adopt anonymous data volumes.
     for role in ('sso-auth-peer','rpc-probe','production-controller'):
         if role not in model['services']:continue
+        runtime_checkpoint('FIXTURE_IMAGE_VOLUMES',role)
         row=model['services'][role]
-        require_volumes=image(row['image'])['Config'].get('Volumes') or {}
-        need(type(require_volumes) is dict and set(require_volumes)=={FIXTURE_CACHE_TARGET})
+        declared=image(row['image'])['Config'].get('Volumes')
+        need(declared is None or type(declared) is dict)
+        require_volumes={} if declared is None else declared
         need(row.get('user')=='1000:1000')
         need(not any(m.get('target')==FIXTURE_CACHE_TARGET for m in row.get('volumes',[])))
         need(not any(value.split(':',1)[0]==FIXTURE_CACHE_TARGET for value in row.get('tmpfs',[])))
-        row.setdefault('tmpfs',[]).append(FIXTURE_CACHE_TMPFS)
+        if role=='production-controller':
+            need(not require_volumes)
+        else:
+            need(set(require_volumes)=={FIXTURE_CACHE_TARGET})
+            row.setdefault('tmpfs',[]).append(FIXTURE_CACHE_TMPFS)
+
 
 def controller_fixture_classes(source):
     families=('Main','Controller','Delivery','Evidence','Policy','Transport','Migration','Historical')
@@ -674,6 +680,7 @@ def prepare_model(directory,revision,images,pinned,nonce,kafka_network,managed_i
         # The initial admitted phase is explicitly historical on both Auth nodes.
         for role,environment in profile.phase_environments['historical'].items():
             model['services'][role]['environment']=environment
+    private_step('INSPECT_FIXTURE_VOLUMES')
     cover_fixture_image_volumes(model)
     private_step('EXTEND_QUOTA');acl,observer=quota_extension(directory)
     model['services']['redis-quota']['image']=pinned['redis']

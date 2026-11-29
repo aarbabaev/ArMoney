@@ -110,23 +110,45 @@ class ReplicaBuilder(unittest.TestCase):
             self.assertNotIn('/health/ready',script)
         with patch.object(m,'tool') as tool,self.assertRaises(RuntimeError):m.managed_ready('owned','probe','sso-auth-peer','private',[])
         tool.assert_not_called()
-    def test_pinned_gradle_fixture_volume_is_covered_by_exact_private_ram_only(self):
+    def test_mixed_driver_gradle_and_minimal_jre_controller_volume_contracts(self):
         roles=('sso-auth-peer','rpc-probe','production-controller')
-        model={'services':{role:{'image':'sha256:'+'a'*64,'user':'1000:1000','tmpfs':['/tmp:rw'],'volumes':[{'type':'bind','source':'/work/private/key.p12','target':'/run/armoney-rpc/key.p12','read_only':True}]} for role in roles}}
+        model={'services':{role:{'image':role,'user':'1000:1000','tmpfs':['/tmp:rw'],'volumes':[{'type':'bind','source':'/work/private/key.p12','target':'/run/armoney-rpc/key.p12','read_only':True}]} for role in roles}}
         original=copy.deepcopy(model)
-        with patch.object(m,'image',return_value={'Config':{'Volumes':{'/home/gradle/.gradle':{}}}},create=True):m.cover_fixture_image_volumes(model)
+        def image(role):return {'Config':{'Volumes':None if role=='production-controller' else {m.FIXTURE_CACHE_TARGET:{}}}}
+        with patch.object(m,'image',side_effect=image,create=True):m.cover_fixture_image_volumes(model)
         for role in roles:
             self.assertEqual(model['services'][role]['volumes'],original['services'][role]['volumes'])
-            self.assertEqual(model['services'][role]['tmpfs'],['/tmp:rw',m.FIXTURE_CACHE_TMPFS])
-        for volumes in ({},{'/private/foreign':{}},{'/home/gradle/.gradle':{},'/extra':{}}):
-            with patch.object(m,'image',return_value={'Config':{'Volumes':volumes}},create=True),self.assertRaises(RuntimeError):m.cover_fixture_image_volumes(copy.deepcopy(original))
+            self.assertEqual(model['services'][role]['tmpfs'],['/tmp:rw']+([] if role=='production-controller' else [m.FIXTURE_CACHE_TMPFS]))
+        # Anchor the distinction in the actual owned image recipes, not the
+        # former incorrect assumption that all technical images use Gradle.
+        source=(ROOT/'scripts/prepare-replica-process.py').read_text()
+        self.assertIn("(controller/'Dockerfile').write_text('FROM '+PINS['jre']",source)
+        self.assertIn('FROM '+m.PINS['gradle'],(ROOT/'sso-service/provider/rpc-acceptance/Dockerfile').read_text())
+        for role,volumes in [('rpc-probe',{}),('rpc-probe',{'/foreign':{}}),('rpc-probe',{m.FIXTURE_CACHE_TARGET:{},'/extra':{}}),('production-controller',{m.FIXTURE_CACHE_TARGET:{}}),('production-controller',{'/foreign':{}}),('production-controller',[])]:
+            def wrong_image(name):return {'Config':{'Volumes':volumes}} if name==role else image(name)
+            with patch.object(m,'image',side_effect=wrong_image,create=True),self.assertRaises(RuntimeError):m.cover_fixture_image_volumes(copy.deepcopy(original))
         for change in ('bind','tmpfs','user'):
             bad=copy.deepcopy(original);row=bad['services']['rpc-probe']
             if change=='bind':row['volumes'].append({'target':m.FIXTURE_CACHE_TARGET})
             elif change=='tmpfs':row['tmpfs'].append(m.FIXTURE_CACHE_TARGET)
             else:row['user']='0:0'
-            with patch.object(m,'image',return_value={'Config':{'Volumes':{m.FIXTURE_CACHE_TARGET:{}}}},create=True),self.assertRaises(RuntimeError):m.cover_fixture_image_volumes(bad)
+            with patch.object(m,'image',side_effect=image,create=True),self.assertRaises(RuntimeError):m.cover_fixture_image_volumes(bad)
         m.cover_fixture_image_volumes({'services':{}})
+
+    def test_fixture_volume_failure_keeps_closed_role_and_nested_source_location(self):
+        model={'services':{'production-controller':{'image':'immutable','user':'1000:1000','volumes':[],'tmpfs':[]}}}
+        m.private_step('INSPECT_FIXTURE_VOLUMES')
+        with patch.object(m,'image',return_value={'Config':{'Volumes':{'/unexpected':{}}}},create=True):
+            try:m.cover_fixture_image_volumes(model)
+            except RuntimeError as error:
+                diagnostic=m.runtime_failure(error)
+                self.assertEqual(diagnostic['step'],'FIXTURE_IMAGE_VOLUMES')
+                self.assertEqual(diagnostic['service'],'production-controller')
+                self.assertIn('cover_fixture_image_volumes',[frame['function'] for frame in diagnostic['trace']])
+                self.assertEqual(m.private_failure(error)['step'],'INSPECT_FIXTURE_VOLUMES')
+                self.assertNotIn('/unexpected',json.dumps(diagnostic))
+            else:self.fail('unknown image volume admitted')
+
     def test_engine_cache_tmpfs_replaces_anonymous_volume_without_relaxing_mount_checks(self):
         runtime=m.OwnedRuntime.__new__(m.OwnedRuntime);runtime.model={'networks':{'bank':{'name':'owned-bank'}},'volumes':{}};runtime.volumes={}
         desired={'image':'sha256:'+'a'*64,'user':'1000:1000','entrypoint':['driver'],'command':['probe.properties'],'read_only':True,'networks':{'bank':None},'volumes':[],'tmpfs':[m.FIXTURE_CACHE_TMPFS]}
