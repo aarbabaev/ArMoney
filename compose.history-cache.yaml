@@ -1,0 +1,85 @@
+# Optional private, rebuildable history cache. No financial database resource changes.
+services:
+  payment-service:
+    environment:
+      PAYMENT_HISTORY_CACHE_ENABLED: ${PAYMENT_HISTORY_CACHE_ENABLED:-false}
+      PAYMENT_HISTORY_REDIS_HOST: history-cache
+      PAYMENT_HISTORY_REDIS_PORT: "6379"
+      PAYMENT_HISTORY_REDIS_USERNAME: payment-history
+      PAYMENT_HISTORY_REDIS_PASSWORD_FILE: /run/secrets/history-cache-app-password
+      PAYMENT_HISTORY_REDIS_CA_STORE_PATH: /run/history-cache/truststore.p12
+      PAYMENT_HISTORY_REDIS_CA_STORE_PASSWORD_FILE: /run/secrets/history-cache-store-password
+      PAYMENT_HISTORY_REDIS_CLIENT_STORE_PATH: /run/history-cache/client.p12
+      PAYMENT_HISTORY_REDIS_CLIENT_STORE_PASSWORD_FILE: /run/secrets/history-cache-store-password
+    secrets: [history-cache-app-password, history-cache-store-password]
+    volumes:
+      - type: bind
+        source: ${HISTORY_CACHE_TLS_DIR:?Set an external private TLS directory}/truststore.p12
+        target: /run/history-cache/truststore.p12
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${HISTORY_CACHE_TLS_DIR:?}/client.p12
+        target: /run/history-cache/client.p12
+        read_only: true
+        bind: {create_host_path: false}
+    networks: [bank, history-cache]
+    # Redis availability never gates Payment startup/readiness or transfers.
+  history-cache:
+    image: redis:8.10.3-alpine@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3
+    user: "1000:1000"
+    command: [redis-server, /usr/local/etc/redis/redis.conf]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 128m
+    cpus: 0.5
+    pids_limit: 64
+    tmpfs: ["/tmp:uid=1000,gid=1000,mode=0700,size=16777216"]
+    secrets: [history-cache-users-acl, history-cache-observer-password]
+    volumes:
+      - ./infra/history-cache/redis.conf:/usr/local/etc/redis/redis.conf:ro
+      - ./infra/history-cache/health.sh:/usr/local/bin/history-cache-health.sh:ro
+      - type: bind
+        source: ${HISTORY_CACHE_TLS_DIR:?}/server.crt
+        target: /run/history-cache/server.crt
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${HISTORY_CACHE_TLS_DIR:?}/server.key
+        target: /run/history-cache/server.key
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${HISTORY_CACHE_TLS_DIR:?}/ca.crt
+        target: /run/history-cache/ca.crt
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${HISTORY_CACHE_TLS_DIR:?}/observer.crt
+        target: /run/history-cache/observer.crt
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${HISTORY_CACHE_TLS_DIR:?}/observer.key
+        target: /run/history-cache/observer.key
+        read_only: true
+        bind: {create_host_path: false}
+    healthcheck:
+      test: [CMD, sh, /usr/local/bin/history-cache-health.sh]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+    networks: [history-cache]
+secrets:
+  history-cache-app-password:
+    file: ${HISTORY_CACHE_SECRETS_DIR:?Set an external private secrets directory}/app-password
+  history-cache-store-password:
+    file: ${HISTORY_CACHE_SECRETS_DIR:?}/store-password
+  history-cache-observer-password:
+    file: ${HISTORY_CACHE_SECRETS_DIR:?}/observer-password
+  history-cache-users-acl:
+    file: ${HISTORY_CACHE_SECRETS_DIR:?}/users.acl
+networks:
+  history-cache:
+    internal: true

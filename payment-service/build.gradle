@@ -1,4 +1,5 @@
 // Application conventions are configured in the root build.
 dependencies {
+    implementation 'redis.clients:jedis:8.0.2'
     implementation 'org.eclipse.angus:jakarta.mail:2.0.5'
 }

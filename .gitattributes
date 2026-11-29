@@ -9,3 +9,5 @@ sso-service/Dockerfile text eol=lf
 infra/local-ci/entrypoint.sh text eol=lf
 infra/ledger-replication/*.sh text eol=lf
 scripts/run-application-recovery-ci.sh text eol=lf
+infra/history-cache/*.sh text eol=lf
+infra/history-cache/*.conf text eol=lf

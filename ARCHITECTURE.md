@@ -6,6 +6,17 @@
 > This revision adds the #30 Saga design and #31 optional Kafka infrastructure
 > source; Kafka cluster acceptance and deployment remain unverified.
 
+The #40 candidate adds an optional, default-off Redis payment-history projection
+cache. Every eligible read first obtains the owning PostgreSQL generation;
+transactional V8 triggers invalidate both participants on inserts and terminal
+changes. Owner/query/generation-bound HMAC entries are signed plaintext, not
+financial authority or encrypted storage. Cache failures fall back to PostgreSQL
+without gating readiness or transfers. Private mTLS, scoped ACLs, bounded pooling,
+TTL and no persistence protect the rebuildable projection. Local module and
+benchmark checks passed; actual deployment and integrated runtime acceptance
+remain separate gates. See [ADR 0064](docs/adr/0064-optional-payment-history-cache.md)
+and [the operations guide](docs/payment-history-cache.md).
+
 The integration implements registration completion, durable code-intent
 confirmation and strict managed-session admission behind default-off configuration.
 The staged consumer described in [ADR 0042](docs/adr/0042-staged-proof-eligibility-consumption.md)
@@ -93,7 +104,7 @@ Java 21, Gradle multi-project, Javalin, PostgreSQL, Flyway, jOOQ, HikariCP;
 Spock, Testcontainers, ArchUnit; REST/OpenAPI; Docker Compose, GitHub Actions.
 Exact versions: [build.gradle](build.gradle), [runtime build](platform-runtime/build.gradle),
 [Gradle wrapper](gradle/wrapper/gradle-wrapper.properties), [Compose](compose.yaml).
-Spring, Redis and Kubernetes are not implemented. Optional Kafka infrastructure
+Spring and Kubernetes are not implemented. Redis is optional only for the history projection candidate described above. Optional Kafka infrastructure
 is defined separately in [compose.kafka.yaml](compose.kafka.yaml); the banking
 services still use their existing HTTP transport. Native iOS uses SwiftUI; Android uses Kotlin and Jetpack Compose;
 Keycloak and Caddy are optional container services, configured by compose.sso.yaml.

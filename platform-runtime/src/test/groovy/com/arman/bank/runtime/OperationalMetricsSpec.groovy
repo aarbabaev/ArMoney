@@ -5,6 +5,23 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 class OperationalMetricsSpec extends Specification {
+    def "cache counters remain unknown until observed and cumulative snapshots cannot decrease them"() {
+        given:
+        def metrics = new OperationalMetrics()
+        expect:
+        !metrics.render().contains('armoney_history_cache_hits_total')
+        when:
+        metrics.observeCounter(OperationalMetrics.Counter.HISTORY_CACHE_HITS, 13)
+        metrics.increment(OperationalMetrics.Counter.HISTORY_CACHE_HITS)
+        metrics.observeCounter(OperationalMetrics.Counter.HISTORY_CACHE_HITS, 2)
+        then:
+        metrics.render().contains('armoney_history_cache_hits_total 14\n')
+        when:
+        metrics.observeCounter(OperationalMetrics.Counter.HISTORY_CACHE_HITS, -1)
+        then:
+        thrown(IllegalArgumentException)
+    }
+
     def "unknown and unavailable observations are absent instead of healthy zeroes"() {
         given:
         def metrics = new OperationalMetrics()

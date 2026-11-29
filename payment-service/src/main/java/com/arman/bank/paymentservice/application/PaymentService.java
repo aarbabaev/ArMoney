@@ -7,8 +7,14 @@ import java.util.concurrent.Semaphore;
 public final class PaymentService {
     private final PaymentStore store;
     private final PaymentPeers peers;
+    private final PaymentHistory history;
     private final Semaphore resolutions = new Semaphore(8);
-    public PaymentService(PaymentStore store, PaymentPeers peers) { this.store = store; this.peers = peers; }
+    public PaymentService(PaymentStore store, PaymentPeers peers) { this(store, peers, store); }
+    public PaymentService(PaymentStore store, PaymentPeers peers, PaymentHistory history) {
+        this.store = Objects.requireNonNull(store);
+        this.peers = Objects.requireNonNull(peers);
+        this.history = Objects.requireNonNull(history);
+    }
 
     public Payment submit(UUID requester, String key, PaymentRequest request) {
         if (key == null || !key.matches("[A-Za-z0-9_-]{1,128}") || requester.equals(request.recipientId()))
@@ -30,9 +36,9 @@ public final class PaymentService {
     public Payment payment(UUID owner, UUID id) {
         return store.visible(owner, id).orElseThrow(() -> new PaymentFailure(404, "not_found"));
     }
-    public List<Payment> history(UUID owner) { return store.history(owner); }
+    public List<Payment> history(UUID owner) { return history.history(owner); }
     public List<Notification> notifications(UUID owner) { return store.notifications(owner); }
-    public List<Payment> historyPage(UUID owner, PagePosition before, int limit) { return store.historyPage(owner, before, limit); }
+    public List<Payment> historyPage(UUID owner, PagePosition before, int limit) { return history.historyPage(owner, before, limit); }
     public List<Notification> notificationsPage(UUID owner, PagePosition before, int limit) { return store.notificationsPage(owner, before, limit); }
     public Notification readNotification(UUID owner, UUID id) {
         return store.readNotification(owner, id).orElseThrow(() -> new PaymentFailure(404, "not_found"));
