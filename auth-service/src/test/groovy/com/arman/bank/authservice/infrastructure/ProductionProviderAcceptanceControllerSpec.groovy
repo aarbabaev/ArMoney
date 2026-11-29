@@ -9,6 +9,34 @@ import java.util.concurrent.atomic.AtomicInteger
 import spock.lang.Specification
 
 class ProductionProviderAcceptanceControllerSpec extends Specification {
+    def 'historical namespace authenticates before bind and returns only six closed counts'(){
+        given:
+        controller.close()
+        def disabled=[delivery:{p,d->throw new ProductionProviderAcceptanceController.Rejected(503)},outcomes:{d->throw new ProductionProviderAcceptanceController.Rejected(503)},removePolicy:{d->},restorePolicy:{d->}] as ProductionProviderAcceptanceController.Operations
+        controller=new ProductionProviderAcceptanceController(KEY,USER,disabled)
+        def counts=[candidate_count:2,intent_count:1,pending_count:1,sent_count:0,excluded_count:0,session_count:1]
+        def open=new java.util.concurrent.atomic.AtomicBoolean(true)
+        int touched=0
+        controller.enableHistoricalEvidence([
+            bind:{context,deadline->touched++;[state:'bound']},observe:{context,deadline->touched++;[candidate:false]},snapshot:{deadline->touched++;counts}
+        ] as ProductionProviderAcceptanceController.HistoricalOperations,{open.get()} as java.util.function.BooleanSupplier)
+        controller.start('127.0.0.1',0)
+        def request={String operation,Object body,String key->
+            client.send(HttpRequest.newBuilder(URI.create('http://127.0.0.1:'+controller.port()+'/fixture/historical-login-notice/v1/'+operation))
+                .header('Content-Type','application/json').header(ProductionProviderAcceptanceController.HEADER,key)
+                .POST(HttpRequest.BodyPublishers.ofString(JsonOutput.toJson(body))).build(),HttpResponse.BodyHandlers.ofString())
+        }
+        when:def denied=request('bind',[issuer:'https://fixture.test',client_id:'armoney-web',subject:UUID.randomUUID().toString()],'wrong')
+        then:denied.statusCode()!=200;touched==0
+        when:def actual=request('outcomes',[:],KEY)
+        then:actual.statusCode()==200;new JsonSlurper().parseText(actual.body())==counts
+        when:counts=counts+[recovery_locator:'must never escape'];def unsafe=request('outcomes',[:],KEY)
+        then:unsafe.statusCode()==503;!unsafe.body().contains('must never escape')
+        when:def unknown=request('observe-token',[issuer:'https://fixture.test',client_id:'armoney-web',subject:'private',sid:'session',jti:'token',extra:true],KEY)
+        then:unknown.statusCode()==400
+        when:int before=touched;open.set(false);def expired=request('outcomes',[:],KEY)
+        then:expired.statusCode()==503;touched==before
+    }
     static final String KEY='synthetic-private-production-controller-key'
     static final String USER='+971501234567'
     ProductionProviderAcceptanceController controller

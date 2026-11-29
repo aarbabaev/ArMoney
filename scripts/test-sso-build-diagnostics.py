@@ -14,6 +14,50 @@ spec.loader.exec_module(B)
 R = B.R
 
 class DiagnosticsTests(unittest.TestCase):
+    def test_exact_eight_controller_class_families_require_historical_and_reject_ninth(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            families=('Main','Controller','Delivery','Evidence','Policy','Transport','Migration','Historical')
+            for family in families:(root/('ProductionProviderAcceptance'+family+'.class')).write_bytes(b'public-class-shape-fixture')
+            (root/'ProductionProviderAcceptanceHistorical$Event.class').write_bytes(b'public-inner-shape')
+            self.assertEqual(len(B.controller_fixture_classes(root)),9)
+            extra=root/'ProductionProviderAcceptanceUnknown.class';extra.write_bytes(b'unknown')
+            with self.assertRaises(Exception):B.controller_fixture_classes(root)
+            extra.unlink();(root/'ProductionProviderAcceptanceHistorical.class').unlink()
+            with self.assertRaises(Exception):B.controller_fixture_classes(root)
+
+    def test_historical_receipt_is_exact_ten_case_dict_and_separate_scope(self):
+        import ast,copy
+        tree=ast.parse((ROOT/'sso-service/provider/rpc-acceptance/historical-login-notice-witness.py').read_text())
+        vectors={node.targets[0].id:ast.literal_eval(node.value) for node in tree.body if isinstance(node,ast.Assign) and isinstance(node.targets[0],ast.Name) and node.targets[0].id in ('REQUIRED','OPTIONAL')}
+        self.assertEqual(B.HISTORICAL_CASES,vectors['REQUIRED']+vectors['OPTIONAL'])
+        context,_=self.acceptance_fixture(False);context.update(historical=True)
+        row={'phase':'historical_login_notice','status':'scoped_passed','cases':dict.fromkeys(B.HISTORICAL_CASES,'PASS_SCOPED'),'whole_issue_complete':False,'execution_kind':'manual-owned-dind','github_ci_green':False,'source_revision':context['source_revision'],'source_archive_sha256':context['source_archive_sha256'],'image_ids':context['image_ids'],'phase_cleanup_complete':True}
+        B.validate_historical_receipt(row,context)
+        raw=(json.dumps(row)+chr(10)).encode()
+        self.assertEqual(B.validate_acceptance(raw,context),[row])
+        for other in (dict(context,historical=False),dict(context,historical=False,packaged=True),dict(context,packaged=True)):
+            with self.assertRaises(Exception):B.validate_acceptance(raw,other)
+        script='import sys;print('+repr(json.dumps(row))+');sys.exit(7)'
+        with self.assertRaises(R.CommandFailure) as error:self.runner().call([sys.executable,'-c',script],child_diagnostics=True,success_context=context)
+        self.assertEqual(error.exception.metadata['exit_code'],7)
+        self.assertEqual(error.exception.metadata['validated_success_receipts'],[row])
+        prior=B.result;B.result={'historical_verified':True,'baseline_verified':True,'packaged_verified':True,'cleanup_verified':True}
+        try:
+            saved=B.failed(error.exception)
+            self.assertEqual(saved['status'],'not_verified')
+            self.assertFalse(saved['historical_verified']);self.assertFalse(saved['baseline_verified']);self.assertFalse(saved['packaged_verified']);self.assertFalse(saved['cleanup_verified'])
+        finally:B.result=prior
+        self.assertEqual(B.acceptance_arguments('Historical','receipt','driver')[-1],'--historical')
+        for key,value in [('cases',list(B.HISTORICAL_CASES)),('phase','sso_rpc_acceptance'),('status','passed'),('whole_issue_complete',True),('phase_cleanup_complete',False),('source_revision','d'*40),('image_ids',{})]:
+            bad=copy.deepcopy(row);bad[key]=value
+            with self.assertRaises(Exception):B.validate_historical_receipt(bad,context)
+        for case in B.HISTORICAL_CASES:
+            bad=copy.deepcopy(row);bad['cases'][case]='NOT_RUN'
+            with self.assertRaises(Exception):B.validate_historical_receipt(bad,context)
+        bad=copy.deepcopy(row);bad['baseline_verified']=True
+        with self.assertRaises(Exception):B.validate_historical_receipt(bad,context)
+
     def acceptance_fixture(self,packaged):
         context={'source_revision':'a'*40,'source_archive_sha256':'b'*64,'execution_kind':'manual-owned-dind','image_ids':{role:'sha256:'+str(i)*64 for i,role in enumerate(('SSO','AUTH','USER','GATEWAY','SMS','DRIVER','CONTROLLER'),1)},'packaged':packaged}
         baseline={'phase':'sso_rpc_acceptance','status':'scoped_passed','execution_kind':'manual-owned-dind','github_ci_green':False,'source_revision':'a'*40,'source_archive_sha256':'b'*64,'cases':list(R.BASELINE_CASES),'pending':list(R.PENDING),'whole_issue_complete':False}

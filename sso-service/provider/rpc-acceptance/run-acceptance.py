@@ -28,6 +28,7 @@ IMAGES = ('POSTGRES', 'SSO', 'USER', 'SMS', 'AUTH', 'DRIVER', 'GATEWAY', 'CONTRO
 ENVS = ('AUTH_DB', 'USER_DB', 'SSO_DB', 'SSO', 'USER', 'SMS', 'AUTH', 'AUTH_HISTORICAL', 'AUTH_MIGRATION', 'AUTH_MIGRATION_SECONDARY', 'AUTH_MIGRATION_PRIMARY_SECONDARY', 'CONTROLLER_MIGRATION', 'AUTH_SECONDARY', 'GATEWAY', 'CONTROLLER', 'DRIVER')
 SERVICES = ('sso-service', 'user-service', 'auth-backend', 'auth-secondary', 'auth-service', 'rpc-probe', 'app-gateway',
             'production-controller', 'acceptance-edge', 'tools')
+HISTORICAL_SERVICES=tuple(service for service in SERVICES if service not in ('auth-service','rpc-probe'))
 PACKAGED_SERVICES=('packaged-tools','packaged-peer','packaged-tls')
 DIAGNOSTIC_SERVICES=(*SERVICES,*PACKAGED_SERVICES,'sso-prepare','sms-sandbox')
 RUNTIME_OPERATIONS={'runtime_up','readiness_http'}
@@ -49,7 +50,6 @@ PROVIDER_ERROR_MARKERS={
 PROVIDER_EXCEPTION_CLASSES=('IllegalStateException','IllegalArgumentException','IOException','NoClassDefFoundError',
     'ClassNotFoundException','LinkageError','UnsatisfiedLinkError','SSLException','SSLHandshakeException',
     'SQLException','PSQLException','FlywayException','BindException','ConnectException','UnknownHostException')
-
 PROVIDER_STARTUP_STAGES={'ACTIVE_ORIGIN_VALIDATE','OUTBOUND_CHANNEL_OPEN','MODEL_PREPARE','WORKER_POOL','SERVER_OPEN'}
 PROVIDER_STARTUP_CLASSES={'ILLEGAL_ARGUMENT','ILLEGAL_STATE','NULL_POINTER','UNSUPPORTED_OPERATION','REJECTED_EXECUTION',
     'CONTEXT_NOT_ACTIVE','SECURITY','IO','MODEL','PERSISTENCE','UNKNOWN'}
@@ -80,7 +80,7 @@ def closed_dependency_states(value):
         if row:out[service]=row
     return out
 ALLOWED_NAMES = frozenset(('peer.properties', 'probe.properties', 'trust.p12', 'key.p12', 'ca.crt',
-                          'http-trust.args', 'Caddyfile', 'server.crt', 'server.key', 'provision.json', 'acceptance.json', 'migration.json', 'control.key', 'smtp-sink.crt', 'smtp-sink.key', 'login-notice.json','packaged-victim.json'))
+                          'http-trust.args', 'Caddyfile', 'server.crt', 'server.key', 'provision.json', 'acceptance.json', 'migration.json', 'control.key', 'smtp-sink.crt', 'smtp-sink.key', 'login-notice.json','packaged-victim.json','historical.json'))
 RUNTIME_CASES = ('actual_authority_and_standard_oidc', 'real_enrollment_observation', 'real_code_session_observation',
                  'edge_http_private_path_denial', 'separate_authorization_and_token_budgets',
                  'shared_lookup_confirmation_budget_no_false_token', 'managed_session_cross_node_validation',
@@ -212,7 +212,7 @@ def parse_manifest(path):
         return result
     data = json.loads(path.read_bytes(), object_pairs_hook=pairs)
     required={'version', 'isolated', 'source_revision', 'source_archive_sha256', 'images', 'built_sources', 'environments', 'inject'}
-    require(type(data) is dict and set(data) in (required,required|{'packaged_tls_modes','packaged_victim'}))
+    require(type(data) is dict and set(data) in (required,required|{'packaged_tls_modes','packaged_victim'},required|{'historical'}))
     require(type(data['version']) is int and data['version'] == 1 and data['isolated'] is True)
     require(type(data['source_revision']) is str and re.fullmatch(r'[0-9a-f]{40}', data['source_revision']) is not None)
     require(type(data['source_archive_sha256']) is str and re.fullmatch(r'[0-9a-f]{64}', data['source_archive_sha256']) is not None)
@@ -243,13 +243,14 @@ def parse_manifest(path):
         if 'RPC_TLS_KEY_PASSWORD' in values:
             key_password = values['RPC_TLS_KEY_PASSWORD']
             require(1 <= len(key_password) <= 4096 and key_password not in passwords)
-    require(type(data['inject']) is dict and set(data['inject']) == set(SERVICES))
+    require(type(data['inject']) is dict and set(data['inject']) == set(HISTORICAL_SERVICES if 'historical' in data else SERVICES))
     for entries in data['inject'].values():
         require(type(entries) is dict and len(entries) <= 16 and set(entries) <= ALLOWED_NAMES)
         for name, source in entries.items():
             private_file(source, directory, 1024 * 1024 if name.endswith('.p12') else 65536)
-    require({'peer.properties', 'trust.p12', 'key.p12'} <= set(data['inject']['auth-service']))
-    require({'probe.properties', 'trust.p12', 'key.p12'} <= set(data['inject']['rpc-probe']))
+    if 'historical' not in data:
+        require({'peer.properties', 'trust.p12', 'key.p12'} <= set(data['inject']['auth-service']))
+        require({'probe.properties', 'trust.p12', 'key.p12'} <= set(data['inject']['rpc-probe']))
     require({'trust.p12', 'key.p12'} <= set(data['inject']['sso-service']))
     require({'Caddyfile', 'server.crt', 'server.key'} <= set(data['inject']['acceptance-edge']))
     require({'provision.json', 'acceptance.json', 'migration.json', 'control.key', 'ca.crt','smtp-sink.crt','smtp-sink.key','login-notice.json'} <= set(data['inject']['tools']))
@@ -260,6 +261,36 @@ def parse_manifest(path):
         and acceptance.get('ca_file') == '/run/armoney-rpc/ca.crt')
     provision = json.loads((directory / supplied['provision.json']).read_bytes(), object_pairs_hook=pairs)
     require(type(provision) is dict and provision.get('expected_issuer') == 'https://fixture.local:8443/sso/realms/armoney')
+    if 'historical' in data:
+        require(data['historical']=={'configuration':'historical.json'} and supplied.get('historical.json')=='historical.json')
+        private_file('historical.json',directory)
+        settings=json.loads((directory/'historical.json').read_bytes(),object_pairs_hook=pairs)
+        require(type(settings) is dict and set(settings)=={'recipient','changed_recipient','smtp_username','smtp_password'})
+        require(settings['recipient']==acceptance.get('email') and settings['recipient']!=settings['changed_recipient'])
+        require(all(type(settings[key]) is str and re.fullmatch(r'[a-z0-9._+\-]+@[a-z0-9.\-]+\.(test|invalid)',settings[key]) for key in ('recipient','changed_recipient')))
+        def environment(role):
+            values={}
+            for line in (directory/data['environments'][role]).read_text(encoding='ascii').splitlines():
+                if not line or line.startswith('#'):continue
+                key,separator,value=line.partition('=');require(separator and key not in values)
+                values[key]=value[1:-1] if value.startswith("'") and value.endswith("'") else value
+            return values
+        auth=environment('AUTH');provider=environment('SSO');controller=environment('CONTROLLER')
+        require(auth.get('AUTH_HISTORICAL_LOGIN_NOTIFICATIONS_ENABLED')=='true' and provider.get('ARMONEY_HISTORICAL_LOGIN_NOTICE_ENABLED')=='true'
+            and controller.get('AUTH_PRODUCTION_ACCEPTANCE_HISTORICAL_NOTICE_ENABLED')=='true')
+        require(provider.get('AUTH_PRIMARY_GRPC_TARGET')=='auth-backend:9090' and auth.get('SSO_GRPC_TARGET')=='sso-service:9090')
+        for flag in ('AUTH_MANAGED_BANKING_ENABLED','AUTH_SSO_CODE_INTENT_STAGE_ENABLED','AUTH_SSO_CODE_INTENT_CONFIRMATION_ENABLED'):
+            require(auth.get(flag)=='false' and controller.get(flag)=='false')
+        for flag in ('ARMONEY_LOGIN_PROOF_ENABLED','ARMONEY_VERIFICATION_ENABLED','ARMONEY_CODE_SESSION_OBSERVATION_ENABLED'):
+            require(provider.get(flag)=='false')
+        for role in (auth,controller):
+            require(not set(role).intersection(('ARMONEY_SSO_MANAGED_PAIRS','ARMONEY_SSO_LEGACY_PAIRS','AUTH_MANAGED_BANKING_KEY_ID','AUTH_MANAGED_BANKING_KEY','AUTH_MANAGED_BANKING_PREVIOUS_KEYS')))
+        selected={'issuer':'https://fixture.local:8443/sso/realms/armoney','client_id':'armoney-android','redirect_uri':'com.armoney.android:/oauth/callback'}
+        require(json.loads(auth.get('AUTH_HISTORICAL_NOTICE_SOURCES','null'),object_pairs_hook=pairs)==[selected]
+            and json.loads(provider.get('ARMONEY_HISTORICAL_NOTICE_SOURCES','null'),object_pairs_hook=pairs)==[dict(selected,purpose='LEGACY_STOCK')])
+        for key in ('SSO_TO_AUTH_NOTICE_CANDIDATE_KEY','AUTH_TO_SSO_NOTICE_CONTACT_KEY'):
+            require(type(auth.get(key)) is str and re.fullmatch('[!-~]{32,256}',auth[key]) and auth[key]==provider.get(key))
+        require(auth['SSO_TO_AUTH_NOTICE_CANDIDATE_KEY']!=auth['AUTH_TO_SSO_NOTICE_CONTACT_KEY'])
     if 'packaged_tls_modes' in data:
         victim=data['packaged_victim']
         require(type(victim) is dict and set(victim)=={'configuration','controller_environment'})
@@ -348,7 +379,7 @@ def manual_guard(source):
     return module.admit(path, os.environ, ROOT, source)
 
 INJECT_OPERATIONS={'payload_validate','source_read','target_admission','tar_import','builtin_import','start_waiting_services'}
-INJECT_ITEMS={'configuration','ready','provisioner','production_core','concurrency','runtime_cases','migration_prefinal','migration_complete','migration_witness','login_notice_witness','provider_email_witness'}
+INJECT_ITEMS={'configuration','ready','provisioner','production_core','concurrency','runtime_cases','migration_prefinal','migration_complete','migration_witness','login_notice_witness','provider_email_witness','historical_runtime','historical_witness','historical_smtp'}
 STDERR_CATEGORIES={'permission_denied','readonly_filesystem','executable_missing','container_not_running','container_missing','invalid_archive','unclassified'}
 
 
@@ -383,10 +414,10 @@ def closed_runtime_failure(error, current=None):
 
 def sanitized_child_receipts(buffers):
     phases={'rpc_acceptance_wrapper','synthetic_rpc_bundle','sso_rpc_acceptance',
-        'sso_packaged_setup','sso_packaged_lifecycle','sso_packaged_natural_expiry','sso_packaged_removal'}
+        'sso_packaged_setup','sso_packaged_lifecycle','sso_packaged_natural_expiry','sso_packaged_removal','historical_login_notice'}
     checkpoints={'admission','bundle_directory','generation','acceptance','cleanup','material','bundle_write','driver_distribution','pki','source_custody',
         'custody','images','augmentation','create','inject','provision','runtime','probe','authority_budgets',
-        'packaged_setup','packaged_lifecycle','packaged_natural_expiry','packaged_removal'}
+        'packaged_setup','packaged_lifecycle','packaged_natural_expiry','packaged_removal','historical_login_notice'}
     categories={'command_failed','cleanup_failed','ValueError','OSError','KeyError','TimeoutExpired','FileNotFoundError','PermissionError','OtherException','guard_rejected','CommandFailure'}
     records=[]
     for line in bytes(buffers[0]).splitlines():
@@ -426,12 +457,15 @@ def validated_success_receipts(buffers,context):
     This metadata never changes the child's nonzero/timeout/overflow result.
     Unknown fields, wrong vectors, cross-mode receipts and secrets are omitted.
     """
-    require(type(context) is dict and set(context)=={'source_revision','source_archive_sha256','execution_kind','image_ids','packaged'})
+    require(type(context) is dict and set(context) in ({'source_revision','source_archive_sha256','execution_kind','image_ids','packaged'}, {'source_revision','source_archive_sha256','execution_kind','image_ids','packaged','historical'}))
+    historical=context.get('historical',False)
+    require(type(historical) is bool and not (historical and context['packaged']))
     require(re.fullmatch('[a-f0-9]{40}',context['source_revision']) and re.fullmatch('[a-f0-9]{64}',context['source_archive_sha256']))
     require(context['execution_kind'] in ('manual-owned-dind','github-actions') and type(context['packaged']) is bool)
     images=context['image_ids'];require(type(images) is dict and set(images)=={'SSO','AUTH','USER','GATEWAY','SMS','DRIVER','CONTROLLER'})
     require(all(type(value) is str and re.fullmatch('sha256:[a-f0-9]{64}',value) for value in images.values()))
-    order=['sso_rpc_acceptance']+(list(PACKAGED_CASES) if context['packaged'] else [])
+    historical_cases=('historical_verified_starttls','historical_repeated_concurrent_exchange_dedup','historical_new_password_event','historical_refresh_cookie_exclusion','historical_smtp_restart_logout_recovery','historical_contact_changed_fail_closed','historical_contact_unverified_fail_closed','historical_initially_unverified_exclusion','historical_policy_removal_after_code_fail_closed','historical_unselected_redirect_stock_compatibility')
+    order=['historical_login_notice'] if historical else ['sso_rpc_acceptance']+(list(PACKAGED_CASES) if context['packaged'] else [])
     records=[]
     def pairs(items):
         result={}
@@ -445,7 +479,7 @@ def validated_success_receipts(buffers,context):
         except (ValueError,UnicodeDecodeError):continue
         if type(value) is not dict or value.get('status')!='scoped_passed':continue
         phase=value.get('phase')
-        if phase not in ('sso_rpc_acceptance',*PACKAGED_CASES):continue
+        if phase not in ('sso_rpc_acceptance','historical_login_notice',*PACKAGED_CASES):continue
         if len(records)>=len(order) or phase!=order[len(records)]:return []
         keys={'phase','status','execution_kind','github_ci_green','source_revision','source_archive_sha256','cases','whole_issue_complete'}
         keys|={'pending'} if phase=='sso_rpc_acceptance' else {'image_ids','phase_cleanup_complete'}
@@ -453,6 +487,8 @@ def validated_success_receipts(buffers,context):
         if any(value[key]!=context[key] for key in ('execution_kind','source_revision','source_archive_sha256')):continue
         if phase=='sso_rpc_acceptance':
             if value['cases']!=list(BASELINE_CASES) or value['pending']!=list(PENDING):continue
+        elif phase=='historical_login_notice':
+            if value['cases']!={case:'PASS_SCOPED' for case in historical_cases} or value['image_ids']!=images or value['phase_cleanup_complete'] is not True:continue
         elif value['cases']!=list(PACKAGED_CASES[phase]) or value['image_ids']!=images or value['phase_cleanup_complete'] is not True:continue
         records.append(value)
     return records
@@ -586,6 +622,9 @@ class Runner:
         self.current_operation=None
 
     def call(self, arguments, timeout=60, payload=None, build_diagnostics=False, child_diagnostics=False,success_context=None,combine_output=False):
+        if hasattr(self,'historical_started') and getattr(self,'phase',None)!='cleanup':
+            remaining=self.historical_started+1200-time.monotonic();require(remaining>0)
+            timeout=min(timeout,remaining)
         if success_context is not None:validated_success_receipts((b'',b''),success_context)
         if self.manual is not None:
             admitted = manual_guard(self.source_identity)
@@ -662,13 +701,16 @@ class Runner:
         allowed={'HISTORICAL_READY','MANAGED_READY','BASELINE_COMPLETE','DELIVERY_CLOSED',
                  'PURPOSE_READS_READY','PRIMARY_RESTORED','CUTOVER_COMPLETE',
                  'MIGRATION_DELIVERY_READY','PRIMARY_STOPPED','COMPLETE'}
-        require(type(timeout) in (int,float) and 0<timeout<=900)
+        historical='historical' in self.data
+        if historical:allowed.update(('HISTORICAL_AUTH_RESTART','HISTORICAL_AUTH_READY','HISTORICAL_CASES_PASSED','HISTORICAL_ACK'))
+        require(type(timeout) in (int,float) and 0<timeout<=(1200 if historical else 900))
         require(all(expected in allowed and answer in allowed for expected,_,answer in exchanges))
         verify_source(self.data)
         if self.manual is not None:
             admitted=manual_guard(self.source_identity)
             require(admitted['acceptance_project']==self.project and admitted['inner_daemon_id']==self.manual['inner_daemon_id'])
         deadline=time.monotonic()+timeout
+        if historical:deadline=min(deadline,self.historical_started+1200)
         completed=False
         tools_id=self.cid('tools')
         process=subprocess.Popen(arguments,cwd=ROOT,env=self.environment,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
@@ -839,7 +881,8 @@ class Runner:
         items={'provision.py':'provisioner','test_production_provider_acceptance.py':'production_core',
             'test_production_provider_concurrency.py':'concurrency','runtime-cases.py':'runtime_cases',
             'test_production_provider_prefinal_migration.py':'migration_prefinal','test_production_provider_complete_migration.py':'migration_complete',
-            'migration-witness.py':'migration_witness','login-notice-witness.py':'login_notice_witness','provider-email-witness.py':'provider_email_witness'}
+    'migration-witness.py':'migration_witness','login-notice-witness.py':'login_notice_witness','provider-email-witness.py':'provider_email_witness',
+    'historical-runtime-cases.py':'historical_runtime','historical-login-notice-witness.py':'historical_witness','active-smtp-sink.py':'historical_smtp'}
         require(destination in items)
         self.injection_operation('tools','source_read',items[destination])
         self.inject_bytes('tools', {destination: source.read_bytes()},item=items[destination])
@@ -853,6 +896,7 @@ class Runner:
         wait = 'i=0; while [ ! -f /run/armoney-rpc/ready ]; do i=$((i+1)); [ "$i" -lt 300 ]; sleep 1; done; exec "$@"'
         wait = wait.replace('$', '$$')  # Compose must preserve the shell's own variables.
         for service, role in mapping.items():
+            if 'historical' in self.data and service in ('auth-service','rpc-probe'):continue
             if service == 'acceptance-edge':
                 original = ['caddy', 'run', '--config', '/run/armoney-rpc/Caddyfile', '--adapter', 'caddyfile']
             else:
@@ -871,6 +915,10 @@ class Runner:
             require(0 < len(original) <= 64 and all(type(arg) is str and 0 < len(arg) <= 4096
                     and all(32 <= ord(char) < 127 for char in arg) for arg in original))
             overrides[service] = {'entrypoint': ['/bin/sh', '-ec', wait, 'rpc-private-injection', *[arg.replace('$', '$$') for arg in original]], 'command': []}
+        if 'historical' in self.data:
+            overrides['tools']={'command':['import time; time.sleep(1200)']}
+            require(type(self.historical_epoch) is int and re.fullmatch('[0-9]{13}',str(self.historical_epoch)))
+            overrides['production-controller']['environment']={'AUTH_PRODUCTION_ACCEPTANCE_HISTORICAL_PHASE_STARTED_EPOCH_MS':str(self.historical_epoch)}
         path = self.directory / 'runtime-entrypoints.json'
         descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(descriptor, 'w') as stream:
@@ -940,12 +988,16 @@ class Runner:
         verify_source(self.data)
         self.phase = 'create'
         self.created = True
-        self.call(self.compose + profiles + ['create', '--no-build'], timeout=120)
+        selected=['sso-prepare','sms-sandbox',*HISTORICAL_SERVICES] if 'historical' in self.data else []
+        self.call(self.compose + profiles + ['create', '--no-build',*selected], timeout=120)
         self.phase = 'inject'
         # Start waiting shells first so every private tmpfs mount exists before injection.
-        self.tools_deadline=time.monotonic()+900
+        if 'historical' in self.data:self.tools_deadline=self.historical_started+1200
+        else:self.tools_deadline=time.monotonic()+900
         self.injection_operation('NONE','start_waiting_services')
-        self.call(self.compose + profiles + ['up', '--no-build', '-d', 'sso-prepare', 'tools', 'user-service', 'auth-backend', 'auth-secondary', 'sms-sandbox', 'auth-service', 'app-gateway', 'production-controller', 'acceptance-edge', 'rpc-probe'], timeout=180)
+        waiting=['sso-prepare','tools','user-service','auth-backend','auth-secondary','sms-sandbox','auth-service','app-gateway','production-controller','acceptance-edge','rpc-probe']
+        if 'historical' in self.data:waiting=[service for service in waiting if service not in ('auth-service','rpc-probe')]
+        self.call(self.compose + profiles + ['up', '--no-build', '-d',*waiting], timeout=180)
         self.current_operation=None
         for service, entries in self.data['inject'].items():
             if service != 'sso-service':
@@ -960,14 +1012,21 @@ class Runner:
         self.source(ROOT/'sso-service/provider/rpc-acceptance/migration-witness.py','migration-witness.py')
         self.source(ROOT/'sso-service/provider/rpc-acceptance/login-notice-witness.py','login-notice-witness.py')
         self.source(ROOT/'sso-service/provider/rpc-acceptance/provider-email-witness.py','provider-email-witness.py')
+        if 'historical' in self.data:
+            for module in ('historical-runtime-cases.py','historical-login-notice-witness.py','active-smtp-sink.py'):
+                self.source(ROOT/'sso-service/provider/rpc-acceptance'/module,module)
         for service in ('user-service', 'auth-backend'):
             self.release(service)
+        if 'historical' in self.data:self.release('auth-secondary')
         self.ready('http://sms-sandbox:8080/health/ready')
         self.phase = 'provision'
         self.ready('http://sso-service:8080/sso/realms/master')
         self.tools('-c', "import socket; s=socket.socket(); s.settimeout(2); result=s.connect_ex(('sso-service',9090)); s.close(); raise SystemExit(0 if result != 0 else 1)")
         self.cases.append('disabled_runtime_has_no_rpc_listener')
         self.tools('/run/armoney-rpc/provision.py', '--input', '/run/armoney-rpc/provision.json', '--result', '/tmp/provision-result.json', timeout=120)
+        if 'historical' in self.data:
+            self.tools('/run/armoney-rpc/historical-runtime-cases.py','--prepare','--started',str(self.historical_started),
+                '--deadline',str(self.tools_deadline),timeout=min(120,self.tools_deadline-time.monotonic()))
         self.call(self.compose + ['stop', '--timeout', '20', 'sso-prepare'])
         self.call(self.compose + ['rm', '-f', 'sso-prepare'])
         verify_source(self.data)
@@ -977,12 +1036,16 @@ class Runner:
         self.inject('sso-service', self.data['inject']['sso-service'])
         self.peer_deadline=min(self.tools_deadline,time.monotonic()+900)
         for service in ('auth-service', 'sso-service', 'app-gateway', 'acceptance-edge'):
+            if 'historical' in self.data and service=='auth-service':continue
             self.release(service)
         self.ready('http://auth-backend:8080/health/ready')
         self.ready('http://user-service:8080/health/ready')
         self.ready('http://sso-service:8080/sso/realms/armoney/armoney-status/rpc-ready')
         self.cases.append('fresh_realm_runtime_listener_ready')
         self.release('production-controller')
+        if 'historical' in self.data:
+            self.ready('http://auth-secondary:8080/health/ready')
+            return self.execute_historical()
         self.release('rpc-probe')
         self.phase = 'probe'
         probe = self.cid('rpc-probe')
@@ -1006,6 +1069,28 @@ class Runner:
         self.cases.extend(RUNTIME_CASES)
         return {'phase': 'sso_rpc_acceptance', 'status': 'scoped_passed', 'execution_kind': self.execution_kind, 'github_ci_green': False, 'source_revision': self.data['source_revision'],
                 'source_archive_sha256': self.data['source_archive_sha256'], 'cases': self.cases, 'pending': list(PENDING), 'whole_issue_complete': False}
+
+    def execute_historical(self):
+        require(time.monotonic()<self.tools_deadline<=self.historical_started+1200)
+        self.phase='historical_login_notice'
+        def restart(deadline):
+            verify_source(self.data)
+            for command in (['stop','--timeout','15','auth-backend'],['rm','-f','auth-backend'],['up','--no-build','-d','auth-backend']):
+                require(time.monotonic()<deadline)
+                self.call(self.compose+command,timeout=min(45,deadline-time.monotonic()))
+            self.inject('auth-backend',self.data['inject']['auth-backend']);self.release('auth-backend')
+            self.ready('http://auth-backend:8080/health/ready',deadline)
+        exchanges=[('HISTORICAL_AUTH_RESTART',restart,'HISTORICAL_AUTH_READY'),
+            ('HISTORICAL_CASES_PASSED',lambda deadline:require(time.monotonic()<deadline),'HISTORICAL_ACK')]
+        self.duplex(['docker','exec','-i',self.cid('tools'),'python','-B','/run/armoney-rpc/historical-runtime-cases.py',
+            '--started',str(self.historical_started),'--deadline',str(self.tools_deadline)],exchanges,
+            timeout=self.tools_deadline-time.monotonic())
+        spec=importlib.util.spec_from_file_location('frozen_historical_cases',ROOT/'sso-service/provider/rpc-acceptance/historical-login-notice-witness.py')
+        witness=importlib.util.module_from_spec(spec);spec.loader.exec_module(witness)
+        return {'phase':'historical_login_notice','status':'scoped_passed','execution_kind':self.execution_kind,
+            'github_ci_green':False,'whole_issue_complete':False,'source_revision':self.data['source_revision'],
+            'source_archive_sha256':self.data['source_archive_sha256'],'image_ids':{role:self.data['images'][role] for role in ('SSO','AUTH','USER','GATEWAY','SMS','DRIVER','CONTROLLER')},
+            'cases':{case:'PASS_SCOPED' for case in witness.REQUIRED+witness.OPTIONAL}}
 
     def execute_packaged(self):
         require(set(RUNTIME_CASES)<=set(self.cases) and 'packaged_victim' in self.data and 'packaged_tls_modes' in self.data)
@@ -1038,6 +1123,7 @@ class Runner:
                 'cases':list(cases),'image_ids':image_ids,'phase_cleanup_complete':True,'whole_issue_complete':False}
 
     def cleanup(self):
+        if hasattr(self,'historical_started'):self.phase='cleanup'
         if self.created:
             self.call(self.compose + ['--profile', 'prepare', '--profile', 'runtime', '--profile', 'probe', '--profile', 'controller', '--profile','packaged','down', '--volumes', '--remove-orphans', '--timeout', '20'], timeout=90)
         remaining = self.call(['docker', 'ps', '-aq', '--filter', 'label=com.docker.compose.project=' + self.project]).decode('ascii').split()
@@ -1271,7 +1357,9 @@ def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument('--manifest', required=True)
     parser.add_argument('--packaged',action='store_true')
+    parser.add_argument('--historical',action='store_true')
     args = parser.parse_args()
+    phase_started=time.monotonic();phase_epoch=int(time.time()*1000)
     def interrupted(signum, frame):
         raise Refused() from None
     signal.signal(signal.SIGTERM, interrupted)
@@ -1282,10 +1370,12 @@ def main():
                 and os.environ.get('DOCKER_HOST') == 'unix:///run/inner-docker/docker.sock'
                 and not os.environ.get('DOCKER_CONTEXT') and not os.environ.get('COMPOSE_FILE'))
         requested_mode=os.environ.get('SSO_PROOF_MODE','Baseline')
-        require(requested_mode in ('Baseline','Packaged') and args.packaged==(requested_mode=='Packaged'))
+        require(requested_mode in ('Baseline','Packaged','Historical') and args.packaged==(requested_mode=='Packaged')
+            and args.historical==(requested_mode=='Historical') and not (args.packaged and args.historical))
         path = Path(args.manifest)
         data = parse_manifest(path)
         if args.packaged:require('packaged_tls_modes' in data and 'packaged_victim' in data)
+        require(args.historical==('historical' in data))
         if os.environ.get('GITHUB_ACTIONS') == 'true':
             require(not os.environ.get('SSO_PROOF_CUSTODY_FILE'))
             manual = None
@@ -1294,11 +1384,12 @@ def main():
             mode=manual.get('mode','Baseline')
             require(mode==requested_mode)
         runner = Runner(data, path.parent, manual)
+        if args.historical:runner.historical_started=phase_started;runner.historical_epoch=phase_epoch
         receipts.append(runner.execute())
         if args.packaged:
             for receipt in runner.execute_packaged():receipts.append(receipt)
     except Exception as error:
-        phase=('sso_'+runner.phase) if runner is not None and runner.phase in ('packaged_setup','packaged_lifecycle','packaged_natural_expiry','packaged_removal') else 'sso_rpc_acceptance'
+        phase='historical_login_notice' if args.historical else (('sso_'+runner.phase) if runner is not None and runner.phase in ('packaged_setup','packaged_lifecycle','packaged_natural_expiry','packaged_removal') else 'sso_rpc_acceptance')
         receipt={'phase':phase,'status':'not_verified','whole_issue_complete':False}
         receipt.update(closed_runtime_failure(error,getattr(runner,'current_operation',None)))
         if runner is not None:receipt.update(runner.runtime_failure_state(error))
@@ -1309,9 +1400,12 @@ def main():
         if runner is not None:
             try:
                 runner.cleanup()
+                if args.historical:
+                    for receipt in receipts:
+                        if receipt.get('phase')=='historical_login_notice' and receipt.get('status')=='scoped_passed':receipt['phase_cleanup_complete']=True
             except Exception:
                 failure={'phase':'sso_rpc_acceptance','status':'cleanup_failed','whole_issue_complete':False}
-                if args.packaged:receipts.append(failure)
+                if args.packaged or args.historical:receipts.append(failure)
                 else:receipts=[failure]
     for receipt in receipts:print(json.dumps(receipt,separators=(',',':')))
     return 0 if receipts and all(receipt['status']=='scoped_passed' for receipt in receipts) else 1

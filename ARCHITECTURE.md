@@ -201,6 +201,16 @@ The worker path is opt-in and does not create an additional authentication
 factor. SMTP acknowledgement loss can duplicate delivery; it cannot change
 ledger balances or roll back an already committed login.
 
+The historical-login extension is an opt-in implementation candidate, with
+integrated acceptance and deployment pending. Its reviewed contract keeps existing admission and token
+formats: a separate provider-purpose RPC registers an ownerless event candidate;
+genuine Auth introspection and session commit activate a recoverable notice
+intent. A separate current-contact RPC supplies event-bound recipient checks for
+each SMTP attempt. Neither candidate nor contact lookup grants banking authority.
+This extension does not require enabling managed cutover for existing users. See
+[ADR 0067](docs/adr/0067-historical-login-notice-capture.md) for atomicity, replay,
+privacy and activation limits; the diagram above describes the managed producer.
+
 Auth contains default-off registration verification delivery, encrypted
 intent/challenge storage and separately gated authority/proof resources. Main
 conditionally registers their routes and owns their workers only when the

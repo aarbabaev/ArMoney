@@ -1,0 +1,224 @@
+"""Real notice-only ports; all contacts, tokens and action links stay in RAM.
+
+Container mutations belong to the admitted parent through a fixed signal ABI.
+No bank facts or verified-email claims are seeded by this module.
+"""
+import argparse
+import importlib.util
+import json
+import os
+from pathlib import Path
+import secrets
+import sys
+import time
+import urllib.parse
+
+HERE=Path(__file__).parent
+def load(name,filename):
+    path=HERE/filename
+    if not path.is_file() and filename=='provision.py':path=HERE.parents[2]/'scripts/provision-production-provider-fixture.py'
+    if not path.is_file() and filename=='test_production_provider_acceptance.py':path=HERE.parent/'acceptance-fixture'/filename
+    spec=importlib.util.spec_from_file_location(name,path)
+    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
+C=load('historical_actual_core','test_production_provider_acceptance.py')
+ORIGIN='https://fixture.local:8443'
+SELECTED='com.armoney.android:/oauth/callback'
+UNSELECTED=ORIGIN+'/oauth/callback'
+def require(value):
+    if not value:raise RuntimeError('historical_runtime_rejected') from None
+def phase_bound(started,deadline):
+    require(type(started) in (int,float) and type(deadline) in (int,float)
+        and started<=time.monotonic()<deadline<=started+1200)
+
+class Admin:
+    def __init__(self,deadline):
+        self.P=load('historical_private_admin','provision.py')
+        self.deadline=deadline;self.admin=self.P.Provisioner(self.P.Transport())
+        self.config=self.P.configuration(C.read_private('/run/armoney-rpc/provision.json'))
+        self.authenticate()
+    def authenticate(self):
+        require(time.monotonic()<self.deadline)
+        result=self.admin.call('POST',self.P.BASE+'/realms/master/protocol/openid-connect/token',200,
+            {'client_id':'admin-cli','grant_type':'password','username':self.config['admin_username'],'password':self.config['admin_password']},form=True)
+        require(type(result.get('expires_in')) is int and 5<result['expires_in']<=36000 and type(result.get('access_token')) is str)
+        self.token=result['access_token'];self.service_auth_deadline=time.monotonic()+min(45,result['expires_in']-5)
+    def call(self,method,path,status=200,body=None,document=True):
+        require(time.monotonic()<self.deadline)
+        if time.monotonic()>=self.service_auth_deadline:self.authenticate()
+        value=self.admin.call(method,path,status,body,token=self.token,document=document)
+        require(time.monotonic()<self.deadline);return value
+    def __repr__(self):return 'PrivateHistoricalAdmin[redacted]'
+
+def install_profile(deadline):
+    admin=Admin(deadline);realm=admin.P.REALM
+    profiles=admin.call('GET',realm+'/client-policies/profiles')
+    policies=admin.call('GET',realm+'/client-policies/policies')
+    require(type(profiles.get('profiles')) is list and type(policies.get('policies')) is list)
+    profile={'name':'armoney-historical-notice','executors':[{'executor':'armoney-code-intent-confirmation','configuration':{}}]}
+    policy={'name':'armoney-historical-notice','enabled':True,'conditions':[{'condition':'client-access-type',
+        'configuration':{'type':['public'],'is-negative-logic':False}}],'profiles':['armoney-historical-notice']}
+    admin.call('PUT',realm+'/client-policies/profiles',204,{'profiles':[profile]},False)
+    admin.call('PUT',realm+'/client-policies/policies',204,{'policies':[policy]},False)
+    require(admin.call('GET',realm+'/client-policies/profiles').get('profiles')==[profile])
+    require(admin.call('GET',realm+'/client-policies/policies').get('policies')==[policy])
+    clients=admin.call('GET',realm+'/clients?clientId=armoney-android');require(type(clients) is list and len(clients)==1)
+    client=clients[0];client['redirectUris']=list(dict.fromkeys([*client['redirectUris'],UNSELECTED]))
+    admin.call('PUT',realm+'/clients/'+admin.P.canonical_id(client['id']),204,client,False)
+    alias='armoney-historical-browser'
+    admin.call('POST',realm+'/authentication/flows',201,{'alias':alias,'providerId':'basic-flow','topLevel':True,'builtIn':False},False)
+    priorities={'auth-cookie':10,'armoney-password-proof':20}
+    for provider,priority in priorities.items():
+        admin.call('POST',realm+'/authentication/flows/'+alias+'/executions/execution',201,{'provider':provider,'priority':priority},False)
+    executions=admin.call('GET',realm+'/authentication/flows/'+alias+'/executions');require(type(executions) is list and len(executions)==2)
+    for execution in executions:
+        require(execution.get('providerId') in ('auth-cookie','armoney-password-proof'))
+        execution['requirement']='ALTERNATIVE';admin.call('PUT',realm+'/authentication/flows/'+alias+'/executions',204,execution,False)
+        detail=admin.call('GET',realm+'/authentication/executions/'+admin.P.canonical_id(execution['id']))
+        require(detail.get('requirement')=='ALTERNATIVE' and detail.get('authenticator')==execution['providerId']
+            and detail.get('priority')==priorities[execution['providerId']])
+    admin.call('PUT',realm,204,{'browserFlow':alias,'registrationAllowed':False},False)
+
+class HistoricalPorts:
+    def __init__(self,wire,settings,sink,mailboxes,admin,subject,deadline):
+        self.wire,self.settings,self.sink,self.mailboxes,self.admin,self.subject,self.deadline=wire,settings,sink,mailboxes,admin,subject,deadline
+        self.recipient=settings['recipient'];self.changed_recipient=settings['changed_recipient'];self.current=self.recipient
+        self.capabilities=frozenset(('smtp_restart_logout','contact_changed','contact_unverified','initially_unverified','policy_removal','unselected_redirect'))
+        self.refusal_origin=None
+    def require_custody(self,deadline):
+        require(deadline<=self.deadline and time.monotonic()<deadline and os.environ.get('CI')=='true'
+            and os.environ.get('ARMONEY_DISPOSABLE_CI')=='true' and self.wire.data['origin']==ORIGIN)
+        return {'isolated':True,'actual_auth_main':True,'auth_managed':False,'provider_code_intent':False}
+    def controller(self,operation,payload,deadline):
+        self.require_custody(deadline);require(operation in ('bind','observe-token','outcomes'))
+        require(len(json.dumps(payload,separators=(',',':')).encode('ascii'))<=2048)
+        original=self.wire.deadline
+        try:
+            self.wire.deadline=min(deadline,time.monotonic()+4)
+            status,_,raw=self.wire.request(ORIGIN+'/fixture/historical-login-notice/v1/'+operation,document=payload,
+                headers={'X-ArMoney-Production-Acceptance-Key':self.wire.data['controller_key']})
+            require(status==200 and len(raw)<=2048);return C.parse_json(raw)
+        finally:self.wire.deadline=original
+    def snapshot(self,deadline):return self.controller('outcomes',{},deadline)
+    def smtp_snapshot(self,deadline):self.require_custody(deadline);return self.sink.snapshot()
+    def observe_token(self,claims,deadline):
+        require(claims.get('iss')==ORIGIN+'/sso/realms/armoney' and claims.get('sub')==self.subject)
+        client=claims.get('client_id');require(client=='armoney-android' and claims.get('azp',client)==client)
+        require(all(type(claims.get(key)) is str and 1<=len(claims[key])<=255 for key in ('sid','jti')))
+        return self.controller('observe-token',{'issuer':claims['iss'],'client_id':client,'subject':self.subject,'sid':claims['sid'],'jti':claims['jti']},deadline)
+    def provider_email_ports(self):
+        owner=self;recipient=self.current
+        helper=load('historical_fresh_mailbox','provider-email-witness.py')
+        mailbox=helper.Mailbox(recipient);self.mailboxes[recipient]=mailbox
+        browser=C.Wire(self.wire.data);browser.deadline=self.deadline
+        class EmailPorts:
+            def provider_email_verified(self):
+                row=owner.admin.call('GET',owner.admin.P.REALM+'/users/'+owner.subject)
+                require(row.get('id')==owner.subject and row.get('email')==recipient and type(row.get('emailVerified')) is bool)
+                return row['emailVerified']
+            def trigger_verify_email(self):owner.admin.call('PUT',owner.admin.P.REALM+'/users/'+owner.subject+'/execute-actions-email',204,['VERIFY_EMAIL'],False)
+            def mailbox_messages(self,expected):return mailbox.messages(expected)
+            def browser_request(self,method,url,fields):
+                require(method in ('GET','POST'));return browser.request(url,form=fields if method=='POST' else None)
+        return EmailPorts()
+    def control(self,operation,deadline):
+        self.require_custody(deadline)
+        if operation=='smtp_block':self.refusal_origin=self.sink.set_blocked(True)
+        elif operation=='smtp_restore':self.sink.set_blocked(False)
+        elif operation=='await_smtp_refusal':
+            require(type(self.refusal_origin) is int)
+            while self.sink.refusal_count()<=self.refusal_origin:
+                self.require_custody(deadline);time.sleep(min(.05,max(0,deadline-time.monotonic())))
+        elif operation=='restart_auth':
+            sys.stdout.buffer.write(b'HISTORICAL_AUTH_RESTART\n');sys.stdout.buffer.flush()
+            require(sys.stdin.buffer.readline(65)==b'HISTORICAL_AUTH_READY\n');self.require_custody(deadline)
+        elif operation in ('change_contact','unverify_contact'):
+            if operation=='change_contact':self.current=self.changed_recipient
+            self.admin.call('PUT',self.admin.P.REALM+'/users/'+self.subject,204,{'email':self.current,'emailVerified':False},False)
+        elif operation in ('notice_policy_disable','notice_policy_restore'):
+            path=self.admin.P.REALM+'/client-policies/policies';value=self.admin.call('GET',path)
+            require(type(value.get('policies')) is list and len(value['policies'])==1 and value['policies'][0]['name']=='armoney-historical-notice')
+            value['policies'][0]['enabled']=operation=='notice_policy_restore';self.admin.call('PUT',path,204,value,False)
+        else:raise RuntimeError('historical_control_rejected')
+    def authorization(self,deadline,*,cookie=False,unselected=False):
+        self.require_custody(deadline);wire=self.wire
+        if not cookie:wire.cookies.clear()
+        verifier,challenge=C.pkce();state=secrets.token_urlsafe(32);nonce=secrets.token_urlsafe(32)
+        redirect=UNSELECTED if unselected else SELECTED
+        query={'client_id':'armoney-android','redirect_uri':redirect,'response_type':'code','scope':'openid',
+            'state':state,'nonce':nonce,'code_challenge':challenge,'code_challenge_method':'S256'}
+        if not cookie:query.update(prompt='login',max_age='0')
+        if unselected:query['response_mode']='form_post'
+        url=ORIGIN+'/sso/realms/armoney/protocol/openid-connect/auth?'+urllib.parse.urlencode(query)
+        status,headers,raw=wire.request(url);page=C.follow(wire,(status,headers,raw,url))
+        if not cookie:page=C.follow(wire,C.submit(wire,page,'kc-form-login',{'username':wire.data['username'],'password':wire.data['password']}))
+        if unselected:
+            require(page[0]==200)
+            from html.parser import HTMLParser
+            class Form(HTMLParser):
+                def __init__(self):super().__init__();self.action=None;self.fields={}
+                def handle_starttag(self,tag,attrs):
+                    row=dict(attrs)
+                    if tag=='form':require(self.action is None and row.get('method','').lower()=='post');self.action=row.get('action')
+                    if tag=='input':require(row.get('name') not in self.fields);self.fields[row.get('name')]=row.get('value','')
+            form=Form();form.feed(page[2].decode('utf-8'))
+            require(form.action==UNSELECTED and form.fields.get('state')==state and set(form.fields)<= {'state','session_state','iss','code'})
+            require(form.fields.get('iss',ORIGIN+'/sso/realms/armoney')==ORIGIN+'/sso/realms/armoney')
+            code=form.fields.get('code');require(type(code) is str and 1<=len(code)<=8192)
+        else:
+            require(page[0]==302);code=C.callback(page[1].get('Location',''),redirect,state,ORIGIN+'/sso/realms/armoney')
+        return C.token_response(wire,{'grant_type':'authorization_code','client_id':'armoney-android','redirect_uri':redirect,'code':code,'code_verifier':verifier},nonce)
+    def cookie_token(self,deadline):return self.authorization(deadline,cookie=True)
+    def unselected_form_post_token(self,deadline):return self.authorization(deadline,unselected=True)
+
+def execute(started,deadline):
+    phase_bound(started,deadline)
+    require(os.environ.get('CI')=='true' and os.environ.get('ARMONEY_DISPOSABLE_CI')=='true')
+    data=C.configuration(C.read_private('/run/armoney-rpc/acceptance.json'))
+    settings=C.parse_json(C.read_private('/run/armoney-rpc/historical.json'))
+    require(set(settings)=={'recipient','changed_recipient','smtp_username','smtp_password'} and settings['recipient']==data['email'])
+    email=load('historical_stock_mail','provider-email-witness.py')
+    smtp=load('historical_private_smtp','active-smtp-sink.py')
+    witness=load('historical_frozen_assertions','historical-login-notice-witness.py')
+    admin=Admin(deadline);realm=admin.P.REALM
+    query=realm+'/users?username='+urllib.parse.quote(data['username'],safe='')+'&exact=true'
+    require(admin.call('GET',query)==[])
+    admin.call('POST',realm+'/users',201,{'username':data['username'],'email':data['email'],'enabled':True,'emailVerified':False,
+        'firstName':data['first_name'],'lastName':data['last_name'],
+        'credentials':[{'type':'password','value':data['password'],'temporary':False}]},False)
+    users=admin.call('GET',query);require(type(users) is list and len(users)==1)
+    subject=admin.P.canonical_id(users[0]['id']);actual=admin.call('GET',realm+'/users/'+subject)
+    require(actual.get('id')==subject and actual.get('username')==data['username'] and actual.get('email')==data['email']
+        and actual.get('enabled') is True and actual.get('emailVerified') is False
+        and not actual.get('attributes') and not actual.get('federatedIdentities'))
+    admin.call('PUT',realm,204,{'smtpServer':{'host':'sandbox.smtp.mailtrap.io','port':'2525','starttls':'true','ssl':'false','auth':'true',
+        'user':settings['smtp_username'],'password':settings['smtp_password'],'from':'bank@fixture.test','fromDisplayName':'ArMoney fixture'}},False)
+    wire=C.Wire(data);wire.deadline=deadline
+    mailboxes={value:email.Mailbox(value) for value in (settings['recipient'],settings['changed_recipient'])}
+    with smtp.ActiveSmtpSink('/run/armoney-rpc/smtp-sink.crt','/run/armoney-rpc/smtp-sink.key',
+            settings['smtp_username'],settings['smtp_password'],tuple(mailboxes),deadline,
+            {key:(lambda message,recipient=key:mailboxes[recipient].accept(message)) for key in mailboxes}) as sink:
+        ports=HistoricalPorts(wire,settings,sink,mailboxes,admin,subject,deadline)
+        require(ports.controller('bind',{'issuer':ORIGIN+'/sso/realms/armoney','client_id':'armoney-android','subject':subject},deadline)=={'state':'bound'})
+        result=witness.execute(C,wire,ports,deadline,phase_started=started,phase_seconds=1200)
+        require(result['status']=='scoped_passed' and all(value=='PASS_SCOPED' for value in result['cases'].values()))
+    phase_bound(started,deadline)
+    sys.stdout.buffer.write(b'HISTORICAL_CASES_PASSED\n');sys.stdout.buffer.flush()
+    require(sys.stdin.buffer.readline(65)==b'HISTORICAL_ACK\n')
+    phase_bound(started,deadline)
+    sys.stdout.buffer.write(b'COMPLETE\n');sys.stdout.buffer.flush()
+
+def main():
+    parser=argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument('--prepare',action='store_true');parser.add_argument('--started',required=True,type=float)
+    parser.add_argument('--deadline',required=True,type=float);args=parser.parse_args()
+    try:
+        require(os.environ.get('CI')=='true' and os.environ.get('ARMONEY_DISPOSABLE_CI')=='true')
+        phase_bound(args.started,args.deadline)
+        if args.prepare:install_profile(args.deadline)
+        else:execute(args.started,args.deadline)
+        return 0
+    except Exception:
+        # Never serialize private exception messages, tokens, links or payloads.
+        sys.stdout.write('{"phase":"historical_login_notice","status":"not_verified","whole_issue_complete":false}\n')
+        return 1
+if __name__=='__main__':raise SystemExit(main())

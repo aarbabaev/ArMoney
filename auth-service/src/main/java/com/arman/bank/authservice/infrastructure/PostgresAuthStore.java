@@ -15,6 +15,9 @@ import java.util.UUID;
 public final class PostgresAuthStore implements AuthStore {
     private final Database database;
     private final boolean eligibilityEnforced;
+    private volatile PostgresHistoricalLoginNoticeIntents historicalNotices;
+    public synchronized PostgresAuthStore historicalNotices(PostgresHistoricalLoginNoticeIntents notices){if(historicalNotices!=null)throw new IllegalStateException("Historical notices already composed");historicalNotices=java.util.Objects.requireNonNull(notices);return this;}
+    @Override public boolean historicalNoticesEnabled(){return historicalNotices!=null;}
     public PostgresAuthStore(Database database) { this(database, false); }
     public PostgresAuthStore(Database database, boolean eligibilityEnforced) {
         this.database = java.util.Objects.requireNonNull(database);
@@ -161,12 +164,28 @@ public final class PostgresAuthStore implements AuthStore {
     }
 
     @Override public void saveSession(String tokenHash, UUID identityId, Instant now, Instant expiresAt) {
+        persistSession(tokenHash,identityId,now,expiresAt,null,null,false);
+    }
+    @Override public void saveHistoricalSession(String tokenHash,UUID identityId,Instant now,Instant expiresAt,SsoTokens.Principal principal){
+        saveHistoricalSession(tokenHash,identityId,now,expiresAt,principal,null);
+    }
+    @Override public void saveHistoricalSession(String tokenHash,UUID identityId,Instant now,Instant expiresAt,SsoTokens.Principal principal,Credentials credentials){
+        persistSession(tokenHash,identityId,now,expiresAt,principal,credentials,true);
+    }
+    private void persistSession(String tokenHash,UUID identityId,Instant now,Instant expiresAt,SsoTokens.Principal principal,Credentials credentials,boolean capture){
         database.transaction(sql -> {
             lockEligibility(sql);
             requireBankingAccess(sql, identityId);
+            if(capture&&historicalNotices!=null&&principal==null){
+                if(credentials==null||!identityId.equals(credentials.identity().id()))throw new AuthFailure(AuthFailure.Kind.UNAUTHORIZED);
+                var current=sql.fetchOne("select credential_generation,owner_generation from legacy_auth_generations where identity_id=? for update",identityId);
+                if(current==null||current.get("credential_generation",Long.class)!=credentials.credentialGeneration()||current.get("owner_generation",Long.class)!=credentials.ownerGeneration())throw new AuthFailure(AuthFailure.Kind.UNAUTHORIZED);
+            }
             sql.execute("delete from sessions where expires_at <= cast(? as timestamptz)", time(now));
-            return sql.execute("insert into sessions(token_hash, identity_id, created_at, expires_at) values (?, ?, cast(? as timestamptz), cast(? as timestamptz))",
+            sql.execute("insert into sessions(token_hash, identity_id, created_at, expires_at) values (?, ?, cast(? as timestamptz), cast(? as timestamptz))",
                 tokenHash, identityId, time(now), time(expiresAt));
+            if(capture&&historicalNotices!=null)historicalNotices.activate(sql,identityId,principal);
+            return null;
         });
     }
 

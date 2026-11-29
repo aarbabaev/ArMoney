@@ -1,7 +1,7 @@
 #requires -Version 7.2
 [CmdletBinding()]
 param(
-    [ValidateSet('Baseline','Packaged')][string]$Mode = 'Baseline',
+    [ValidateSet('Baseline','Packaged','Historical')][string]$Mode = 'Baseline',
     [Parameter(Mandatory)][string]$SourceDirectory,
     [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{40}$')][string]$Revision,
     [Parameter(Mandatory)][ValidatePattern('^armoney-sso-proof-[a-f0-9]{32}$')][string]$Project,
@@ -204,10 +204,12 @@ function Capture-ProofInventory {
 }
 function Test-ProofSummary {
     param($Summary)
-    $status=if($Mode -eq 'Baseline'){'scoped_passed'}else{'packaged_scoped_passed'}
-    $purpose=if($Mode -eq 'Baseline'){'baseline-sso-rpc'}else{'packaged-sso-rpc'}
+    $status=@{Baseline='scoped_passed';Packaged='packaged_scoped_passed';Historical='historical_scoped_passed'}[$Mode]
+    $purpose=@{Baseline='baseline-sso-rpc';Packaged='packaged-sso-rpc';Historical='historical-login-notice-sso'}[$Mode]
     if($Summary.mode -ne $Mode -or $Summary.purpose -ne $purpose -or $Summary.status -ne $status -or $Summary.phase -ne 'complete' -or $Summary.source_revision -ne $Revision -or $Summary.source_archive_sha256 -ne $proofSourceArchiveSha -or $Summary.github_ci_green -isnot [bool] -or $Summary.github_ci_green -or $Summary.whole_issue_complete -isnot [bool] -or $Summary.whole_issue_complete){return $false}
-    foreach($flag in @('cleanup_verified','baseline_verified')){if($Summary.$flag -isnot [bool] -or -not $Summary.$flag){return $false}}
+    foreach($flag in @('cleanup_verified')){if($Summary.$flag -isnot [bool] -or -not $Summary.$flag){return $false}}
+    if($Summary.baseline_verified -isnot [bool] -or $Summary.baseline_verified -ne ($Mode -ne 'Historical') -or $Summary.historical_verified -isnot [bool] -or $Summary.historical_verified -ne ($Mode -eq 'Historical')){return $false}
+    if(($Mode -eq 'Historical' -and ($null -ne $Summary.acceptance -or $Summary.historical_acceptance.phase -ne 'historical_login_notice')) -or ($Mode -ne 'Historical' -and $null -ne $Summary.historical_acceptance)){return $false}
     if($Summary.packaged_verified -isnot [bool] -or $Summary.packaged_verified -ne ($Mode -eq 'Packaged')){return $false}
     $expected=if($Mode -eq 'Packaged'){@('sso_packaged_setup','sso_packaged_lifecycle','sso_packaged_natural_expiry','sso_packaged_removal')}else{@()}
     if($null -eq $Summary.packaged_acceptance -or ($Summary.packaged_acceptance -isnot [System.Array]) -or $Summary.packaged_acceptance.Count -ne $expected.Count){return $false}
@@ -328,7 +330,7 @@ try {
         }
     }
     $proofCustody = @{
-        version=1; mode=$Mode; purpose=$(if($Mode -eq 'Baseline'){'baseline-sso-rpc'}else{'packaged-sso-rpc'}); execution_kind='manual-owned-dind'; project=$Project;
+        version=1; mode=$Mode; purpose=(@{Baseline='baseline-sso-rpc';Packaged='packaged-sso-rpc';Historical='historical-login-notice-sso'}[$Mode]); execution_kind='manual-owned-dind'; project=$Project;
         acceptance_project=('armoney-rpc-ci-' + $Project.Substring('armoney-sso-proof-'.Length));
         source_revision=$Revision; source_archive_sha256=$proofSourceArchiveSha;
         compose_sha256=$proofComposeSha.ToLowerInvariant(); controller_sha256=$proofControllerSha.ToLowerInvariant();
@@ -361,7 +363,7 @@ finally {
     $summaryPath=Join-Path $proofOutput 'reports/build-progress.json'
     if(Test-Path -LiteralPath $summaryPath -PathType Leaf){try{$summary=Get-Content -LiteralPath $summaryPath -Raw | ConvertFrom-Json;$proofSummaryValid=Test-ProofSummary $summary}catch{}}
     if (Test-Path -LiteralPath $proofOutput -PathType Container) {
-        @{ project=$Project; revision=$Revision; originalFailure=[bool]$proofFailure; failureMetadata=$proofOriginalDiagnostic; lastPhase=$proofPhase; lastDockerFailure=$proofLastDockerFailure; composeSha256=$proofComposeSha; reportsSaved=$proofReportsSaved; runnerExitCode=$proofRunnerExitCode; cleanupErrors=@($proofCleanupErrors); daemonContainer=$proofDaemon; runnerContainer=$proofRunner; resources=$proofResources; mode=$Mode; execution_kind='manual-owned-dind'; source_archive_sha256=$proofSourceArchiveSha; verified=($null -eq $proofFailure -and $proofReportsSaved -and $proofRunnerExitCode -eq 0 -and $proofSummaryValid -and $proofCleanupErrors.Count -eq 0); packagedVerified=($Mode -eq 'Packaged' -and $null -eq $proofFailure -and $proofRunnerExitCode -eq 0 -and $proofReportsSaved -and $proofSummaryValid -and $proofCleanupErrors.Count -eq 0); githubCiGreen=$false } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $proofOutput 'cleanup-receipt.json')
+        @{ project=$Project; revision=$Revision; originalFailure=[bool]$proofFailure; failureMetadata=$proofOriginalDiagnostic; lastPhase=$proofPhase; lastDockerFailure=$proofLastDockerFailure; composeSha256=$proofComposeSha; reportsSaved=$proofReportsSaved; runnerExitCode=$proofRunnerExitCode; cleanupErrors=@($proofCleanupErrors); daemonContainer=$proofDaemon; runnerContainer=$proofRunner; resources=$proofResources; mode=$Mode; execution_kind='manual-owned-dind'; source_archive_sha256=$proofSourceArchiveSha; verified=($null -eq $proofFailure -and $proofReportsSaved -and $proofRunnerExitCode -eq 0 -and $proofSummaryValid -and $proofCleanupErrors.Count -eq 0); packagedVerified=($Mode -eq 'Packaged' -and $null -eq $proofFailure -and $proofRunnerExitCode -eq 0 -and $proofReportsSaved -and $proofSummaryValid -and $proofCleanupErrors.Count -eq 0); wholeIssueComplete=$false; baselineVerified=($Mode -ne 'Historical' -and $null -eq $proofFailure -and $proofRunnerExitCode -eq 0 -and $proofReportsSaved -and $proofSummaryValid -and $proofCleanupErrors.Count -eq 0); historicalVerified=($Mode -eq 'Historical' -and $null -eq $proofFailure -and $proofRunnerExitCode -eq 0 -and $proofReportsSaved -and $proofSummaryValid -and $proofCleanupErrors.Count -eq 0); githubCiGreen=$false } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $proofOutput 'cleanup-receipt.json')
     }
     if ($proofMutexOwned -and $proofMutex) { $proofMutex.ReleaseMutex() }
     if ($proofMutex) { $proofMutex.Dispose() }

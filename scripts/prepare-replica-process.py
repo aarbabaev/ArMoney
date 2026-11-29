@@ -347,11 +347,7 @@ def build_managed_images(directory, revision, archive_sha, nonce, images):
     controller=directory/'managed-controller-image'
     classes=controller/'classes/com/arman/bank/authservice/infrastructure';classes.mkdir(parents=True)
     built=ROOT/'auth-service/build/classes/java/test/com/arman/bank/authservice/infrastructure'
-    families=('Main','Controller','Delivery','Evidence','Policy','Transport','Migration')
-    for family in families:need((built/('ProductionProviderAcceptance'+family+'.class')).is_file())
-    for path in built.glob('ProductionProviderAcceptance*.class'):
-        if re.fullmatch(r'ProductionProviderAcceptance(Main|Controller|Delivery|Evidence|Policy|Transport|Migration)(\$[^/]+)?\.class',path.name):
-            need(not path.is_symlink() and path.stat().st_nlink==1);shutil.copyfile(path,classes/path.name)
+    for path in controller_fixture_classes(built):shutil.copyfile(path,classes/path.name)
     copy_tree(ROOT/'auth-service/build/install/auth-service/lib',controller/'lib')
     shutil.copyfile(ROOT/'infra/runtime/java-security.properties',controller/'java-security.properties')
     (controller/'Dockerfile').write_text('FROM '+PINS['jre']+'\nWORKDIR /opt/acceptance\nCOPY --chown=1000:1000 classes/ ./classes/\nCOPY --chown=1000:1000 lib/ ./lib/\nCOPY java-security.properties ./\nUSER 1000:1000\nENTRYPOINT ["java","-Djava.security.properties=/opt/acceptance/java-security.properties","-cp","/opt/acceptance/classes:/opt/acceptance/lib/*","com.arman.bank.authservice.infrastructure.ProductionProviderAcceptanceMain"]\n')
@@ -567,6 +563,16 @@ def cover_fixture_image_volumes(model):
         need(not any(m.get('target')==FIXTURE_CACHE_TARGET for m in row.get('volumes',[])))
         need(not any(value.split(':',1)[0]==FIXTURE_CACHE_TARGET for value in row.get('tmpfs',[])))
         row.setdefault('tmpfs',[]).append(FIXTURE_CACHE_TMPFS)
+
+def controller_fixture_classes(source):
+    families=('Main','Controller','Delivery','Evidence','Policy','Transport','Migration','Historical')
+    pattern=r'ProductionProviderAcceptance(Main|Controller|Delivery|Evidence|Policy|Transport|Migration|Historical)(\$[^/]+)?\.class'
+    paths=sorted(source.glob('ProductionProviderAcceptance*.class'))
+    for family in families:need((source/('ProductionProviderAcceptance'+family+'.class')).is_file())
+    for path in paths:
+        need(re.fullmatch(pattern,path.name) is not None and path.is_file() and not path.is_symlink() and path.stat().st_nlink==1)
+    return paths
+
 
 def bind(origin,target,readonly=True):
     return {'type':'bind','source':str(origin),'target':target,'read_only':readonly,'bind':{'create_host_path':False}}

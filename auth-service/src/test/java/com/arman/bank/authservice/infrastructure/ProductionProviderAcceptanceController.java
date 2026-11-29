@@ -37,13 +37,22 @@ public final class ProductionProviderAcceptanceController implements AutoCloseab
         Map<String,?> journal(Deadline deadline) throws Exception;
         void closeDelivery();
     }
+    interface HistoricalOperations {
+        Map<String,?> bind(Map<String,String> context,Deadline deadline);
+        Map<String,?> observe(Map<String,String> context,Deadline deadline);
+        Map<String,?> snapshot(Deadline deadline);
+    }
     private MigrationOperations migration;
+    private HistoricalOperations historical;
+    private java.util.function.BooleanSupplier historicalPhaseOpen=()->true;
     private boolean loginNoticeEvidence;
     static final String NOTICE_PATH="/fixture/login-notice/v1/outcomes";
     void enableLoginNoticeEvidence(){if(listener!=null||migration!=null)throw new Rejected(503);loginNoticeEvidence=true;}
-    private String route(String operation){return operation.equals("notice_outcomes")?NOTICE_PATH:PREFIX+operation;}
+    private String route(String operation){return switch(operation){case "historical_bind"->"/fixture/historical-login-notice/v1/bind";case "historical_observe"->"/fixture/historical-login-notice/v1/observe-token";case "historical_outcomes"->"/fixture/historical-login-notice/v1/outcomes";case "notice_outcomes"->NOTICE_PATH;default->PREFIX+operation;};}
 
-    private List<String> supported(){return migration==null?(loginNoticeEvidence?java.util.stream.Stream.concat(OPERATIONS.stream(),java.util.stream.Stream.of("notice_outcomes")).toList():OPERATIONS):List.of("capabilities","bind_migration_context","migration_read_delivery","migration_journal","close_migration_delivery");}
+    private List<String> supported(){if(historical!=null)return List.of("historical_bind","historical_observe","historical_outcomes");return migration==null?(loginNoticeEvidence?java.util.stream.Stream.concat(OPERATIONS.stream(),java.util.stream.Stream.of("notice_outcomes")).toList():OPERATIONS):List.of("capabilities","bind_migration_context","migration_read_delivery","migration_journal","close_migration_delivery");}
+    void enableHistoricalEvidence(HistoricalOperations operations){enableHistoricalEvidence(operations,()->true);}
+    void enableHistoricalEvidence(HistoricalOperations operations,java.util.function.BooleanSupplier phaseOpen){if(listener!=null||migration!=null||loginNoticeEvidence||historical!=null)throw new Rejected(503);historical=Objects.requireNonNull(operations);historicalPhaseOpen=Objects.requireNonNull(phaseOpen);}
     ProductionProviderAcceptanceController(String key,String username,MigrationOperations migration){
         this(key,username,new Operations(){
             public Map<String,?> delivery(String p,Deadline d){throw new Rejected(503);}
@@ -79,6 +88,7 @@ public final class ProductionProviderAcceptanceController implements AutoCloseab
                 boolean acquired=false;Future<Map<String,?>> pending=null;byte[] bytes=null;
                 try{
                     CodeIntentHttp.authenticate(ctx,HEADER,key); // Must precede body reads and work admission.
+                    if(historical!=null&&!historicalPhaseOpen.getAsBoolean())throw new Rejected(503);
                     Deadline deadline=new Deadline();
                     if(closed.get()||!controls.tryAcquire())throw new Rejected(429);acquired=true;admit();
                     if(!ctx.queryParamMap().isEmpty())throw new Rejected(400);
@@ -88,13 +98,13 @@ public final class ProductionProviderAcceptanceController implements AutoCloseab
                     if(bytes.length>2048)throw new Rejected(400);
                     JsonNode body;
                     try{body=JSON.readTree(ProductionProviderAcceptanceTransport.strictUtf8(bytes));}catch(Exception invalid){throw new Rejected(400);}
-                    Set<String> fields=switch(operation){case "read_delivery"->Set.of("username","purpose");case "migration_read_delivery"->Set.of("username","purpose","issue_command_id");case "bind_migration_context"->Set.of("owner_id","profile_id","email","phone");case "outcomes","notice_outcomes"->Set.of("username");default->Set.of();};
+                    Set<String> fields=switch(operation){case "historical_bind"->Set.of("issuer","client_id","subject");case "historical_observe"->Set.of("issuer","client_id","subject","sid","jti");case "read_delivery"->Set.of("username","purpose");case "migration_read_delivery"->Set.of("username","purpose","issue_command_id");case "bind_migration_context"->Set.of("owner_id","profile_id","email","phone");case "outcomes","notice_outcomes"->Set.of("username");default->Set.of();};
                     CodeIntentHttp.exact(body,fields);
                     if(fields.contains("username")&&(!body.path("username").isTextual()||!username.equals(body.path("username").textValue())))throw new Rejected(400);
                     String purpose=fields.contains("purpose")?body.path("purpose").asText(""):"";
                     if(fields.contains("purpose")&&(!body.path("purpose").isTextual()||!(operation.equals("migration_read_delivery")?Set.of("LEGACY_MIGRATION_EMAIL","LEGACY_MIGRATION_PHONE"):Set.of("REGISTRATION_EMAIL","REGISTRATION_PHONE")).contains(purpose)))throw new Rejected(400);
                     Map<String,String> context=new LinkedHashMap<>();
-                    if(operation.equals("bind_migration_context"))for(String field:fields){if(!body.path(field).isTextual())throw new Rejected(400);context.put(field,body.path(field).textValue());}
+                    if(operation.equals("bind_migration_context")||operation.equals("historical_bind")||operation.equals("historical_observe"))for(String field:fields){if(!body.path(field).isTextual())throw new Rejected(400);context.put(field,body.path(field).textValue());}
                     UUID issue=operation.equals("migration_read_delivery")?ProductionProviderAcceptanceTransport.uuid(body.path("issue_command_id").asText("")):null;
                     pending=executor.submit(()->{deadline.remaining();return switch(operation){
                         case "capabilities"->Map.of("version",migration==null?2:3,"production_provider_only",true,"operations",migration==null?OPERATIONS:supported());
@@ -105,11 +115,15 @@ public final class ProductionProviderAcceptanceController implements AutoCloseab
                         case "close_migration_delivery"->{migration.closeDelivery();yield Map.of("state","closed");}
                         case "outcomes"->outcomes(operations.outcomes(deadline));
                         case "notice_outcomes"->noticeOutcomes(operations.notices(deadline));
+                        case "historical_bind"->historical.bind(Collections.unmodifiableMap(context),deadline);
+                        case "historical_observe"->historical.observe(Collections.unmodifiableMap(context),deadline);
+                        case "historical_outcomes"->historicalOutcomes(historical.snapshot(deadline));
                         case "remove_policy"->{operations.removePolicy(deadline);yield Map.of("state","disabled");}
                         case "restore_policy"->{operations.restorePolicy(deadline);yield Map.of("state","restored");}
                         default->throw new Rejected(404);
                     };});
                     Map<String,?> result=pending.get(deadline.remaining(),TimeUnit.NANOSECONDS);deadline.remaining();
+                    if(historical!=null&&!historicalPhaseOpen.getAsBoolean())throw new Rejected(503);
                     CodeIntentHttp.reply(ctx,200,result);
                 }catch(Rejected rejected){ctx.status(rejected.status).result("");}
                 catch(com.arman.bank.authservice.domain.LoginProof.Failure rejected){ctx.status(CodeIntentHttp.status(rejected.error())).result("");}
@@ -124,6 +138,13 @@ public final class ProductionProviderAcceptanceController implements AutoCloseab
     private static Map<String,?> noticeOutcomes(Map<String,?> result){
         if(result==null||!result.keySet().equals(Set.of("intent_count","sent_count","pending_count","trusted_event_count")))throw new Rejected(503);
         for(Object value:result.values())if(!(value instanceof Integer count)||count<0||count>64)throw new Rejected(503);
+        return Collections.unmodifiableMap(new LinkedHashMap<>(result));
+    }
+    private static Map<String,?> historicalOutcomes(Map<String,?> result){
+        if(result==null||!result.keySet().equals(Set.of("candidate_count","intent_count","pending_count","sent_count","excluded_count","session_count")))throw new Rejected(503);
+        for(Object value:result.values())if(!(value instanceof Integer count)||count<0||count>64)throw new Rejected(503);
+        int intents=(Integer)result.get("intent_count"),pending=(Integer)result.get("pending_count"),sent=(Integer)result.get("sent_count"),excluded=(Integer)result.get("excluded_count");
+        if(pending+sent+excluded>intents)throw new Rejected(503);
         return Collections.unmodifiableMap(new LinkedHashMap<>(result));
     }
     private static Map<String,?> outcomes(Map<String,?> result){

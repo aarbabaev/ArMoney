@@ -18,6 +18,18 @@ spec=importlib.util.spec_from_file_location('replica_builder',ROOT/'scripts/prep
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 
 class ReplicaBuilder(unittest.TestCase):
+    def test_exact_eight_controller_class_families_require_historical_and_reject_ninth(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            families=('Main','Controller','Delivery','Evidence','Policy','Transport','Migration','Historical')
+            for family in families:(root/('ProductionProviderAcceptance'+family+'.class')).write_bytes(b'public-class-shape-fixture')
+            (root/'ProductionProviderAcceptanceHistorical$Event.class').write_bytes(b'public-inner-shape')
+            self.assertEqual(len(m.controller_fixture_classes(root)),9)
+            extra=root/'ProductionProviderAcceptanceUnknown.class';extra.write_bytes(b'unknown')
+            with self.assertRaises(Exception):m.controller_fixture_classes(root)
+            extra.unlink();(root/'ProductionProviderAcceptanceHistorical.class').unlink()
+            with self.assertRaises(Exception):m.controller_fixture_classes(root)
+
     def test_full_receipt_requires_managed_all_eight_and_keeps_delivery_unverified(self):
         value=dict(schema_version=1,mode='full',source_revision='a'*40,source_archive_sha256='b'*64,
             cancelled=False,whole_issue_34_verified=False,managed_sso_verified=True,

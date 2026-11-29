@@ -25,6 +25,10 @@ public interface AuthStore {
     Optional<Credentials> findByEmail(String email);
     boolean allowAttempt(String subjectHash, Instant now);
     void saveSession(String tokenHash, UUID identityId, Instant now, Instant expiresAt);
+    /** Historical session and eligible durable notice intent share one owning transaction. */
+    default void saveHistoricalSession(String tokenHash,UUID owner,Instant now,Instant expiresAt,SsoTokens.Principal principal){saveSession(tokenHash,owner,now,expiresAt);}
+    default void saveHistoricalSession(String tokenHash,UUID owner,Instant now,Instant expiresAt,SsoTokens.Principal principal,Credentials credentials){saveHistoricalSession(tokenHash,owner,now,expiresAt,principal);}
+    default boolean historicalNoticesEnabled(){return false;}
     Optional<Identity> findSession(String tokenHash, Instant now);
     void revoke(String tokenHash);
     /** Independent security revocation, never migration failure or capability renewal. */

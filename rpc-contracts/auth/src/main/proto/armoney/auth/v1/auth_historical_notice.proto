@@ -1,0 +1,57 @@
+syntax = "proto3";
+package armoney.auth.v1;
+option java_package = "com.arman.bank.rpc.auth.v1";
+option java_multiple_files = true;
+option java_outer_classname = "AuthHistoricalNoticeContract";
+
+// Notice-only provider ingress. Contains sensitive sealed identity bindings: never log.
+// An ACK proves durable ownerless candidate storage, never a banking session or grant.
+service AuthHistoricalNoticeRpc {
+  rpc RegisterCandidate(RegisterHistoricalNoticeCandidateRequest) returns (RegisterHistoricalNoticeCandidateResponse);
+}
+message RegisterHistoricalNoticeCandidateRequest {
+  optional uint32 version = 1;
+  optional string issuer = 2;
+  optional string subject = 3;
+  optional string client_id = 4;
+  optional string provider_session_id = 5;
+  optional string original_token_jti = 6;
+  optional int64 token_issued_at = 7;
+  optional int64 token_expires_at = 8;
+  optional string event_id = 9;
+  optional string authenticated_at = 10;
+  optional string original_redirect_uri = 11;
+  optional string contact_key_id = 12;
+  optional bool contact_eligible = 13;
+  bytes recipient_commitment = 14;
+  bytes binding_digest = 15;
+  bytes recovery_locator = 16;
+}
+message RegisterHistoricalNoticeCandidateResponse {
+  oneof outcome {
+    HistoricalNoticeCandidateAck ack = 1;
+    HistoricalNoticeCandidateRejection rejected = 2;
+  }
+}
+message HistoricalNoticeCandidateAck {
+  optional uint32 version = 1;
+  optional string event_id = 2;
+  bytes token_id_hash = 3;
+  bytes candidate_payload_hash = 4;
+  bytes binding_digest = 5;
+  optional string contact_key_id = 6;
+  bytes recipient_commitment = 7;
+  optional string event_capture_deadline = 8;
+}
+message HistoricalNoticeCandidateRejection {
+  optional HistoricalNoticeCandidateRejectionCode code = 1;
+}
+enum HistoricalNoticeCandidateRejectionCode {
+  HISTORICAL_NOTICE_CANDIDATE_REJECTION_UNSPECIFIED = 0;
+  SOURCE_NOT_ALLOWED = 1;
+  EVENT_EXPIRED = 2;
+  EVENT_IN_FUTURE = 3;
+  TOKEN_WINDOW_INVALID = 4;
+  CANDIDATE_CONFLICT = 5;
+  EVENT_BINDING_CONFLICT = 6;
+}

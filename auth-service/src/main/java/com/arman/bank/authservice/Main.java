@@ -31,6 +31,7 @@ public final class Main {
         var loginProofConfig = new com.arman.bank.authservice.infrastructure.LoginProofConfiguration(System.getenv());
         var managedBankingConfig = new com.arman.bank.authservice.infrastructure.ManagedBankingConfiguration(System.getenv());
         new com.arman.bank.authservice.infrastructure.LoginNotificationConfiguration(System.getenv());
+        var historicalNoticeConfig=new com.arman.bank.authservice.infrastructure.HistoricalNoticeConfiguration(System.getenv());
         var historicalAuthMode = historicalAuthMode(managedBankingConfig, System.getenv());
         var confirmationConfig = new com.arman.bank.authservice.infrastructure.CodeConfirmationConfiguration(System.getenv());
         var migrationConfig = com.arman.bank.authservice.infrastructure.LegacyMigrationConfiguration.from(System.getenv(), java.util.Map.of());
@@ -43,6 +44,7 @@ public final class Main {
         com.arman.bank.authservice.infrastructure.VerificationAuthorityConfiguration.Resources authorityResources = null;
         com.arman.bank.authservice.infrastructure.CodeConfirmationResources confirmationResources = null;
         ManagedResources managedResources = null;
+        com.arman.bank.authservice.infrastructure.LoginNotificationResources historicalNoticeResources=null;
         com.arman.bank.authservice.infrastructure.LegacyMigrationResources migrationResources = null;
         com.arman.bank.authservice.infrastructure.MigrationUserRevisionResources revisionResources = null;
         ServiceRuntime startedRuntime = null;
@@ -59,6 +61,8 @@ public final class Main {
             var confirmation = confirmationResources;
             managedResources = openManaged(database, managedBankingConfig, confirmationConfig, System.getenv(), migrationCrypto, userCurrent);
             var managed = managedResources;
+            historicalNoticeResources=com.arman.bank.authservice.infrastructure.LoginNotificationResources.openHistorical(database,historicalNoticeConfig).orElse(null);
+            var historicalNotices=historicalNoticeResources;
             var serviceKey = ServiceRuntime.required("INTERNAL_AUTH_KEY");
             profiles = new com.arman.bank.authservice.infrastructure.HttpRegistrationProfiles(
                     java.net.URI.create(ServiceRuntime.required("USER_BASE_URL")), serviceKey, System.getenv());
@@ -77,7 +81,9 @@ public final class Main {
             var standaloneProjection = verificationProjection;
             var projectionWorker = authorityConfig.completionEnabled ? authorityResources.projectionWorker() : standaloneProjection;
             var loginProofRoutes = loginProofConfig.routes(database);
-            var auth = authService(bankingEligibilityConfig.store(database), new Argon2Passwords(), Clock.systemUTC(), registrationProfiles,
+            var authStore=bankingEligibilityConfig.store(database);
+            if(historicalNotices!=null)authStore.historicalNotices(historicalNotices.historicalIntents());
+            var auth = authService(authStore, new Argon2Passwords(), Clock.systemUTC(), registrationProfiles,
                     managed, managedBankingConfig, historicalAuthMode);
             migrationResources = com.arman.bank.authservice.infrastructure.LegacyMigrationResources.open(database, auth, migrationConfig).orElse(null);
             var migration = migrationResources;
@@ -110,6 +116,10 @@ public final class Main {
                 var ssoRpc = com.arman.bank.authservice.infrastructure.AuthSsoRpcAdapter.configured(
                     verificationAuthority == null ? null : verificationAuthority.routes(), loginProofRoutes, confirmation);
                 if (ssoRpc.isPresent()) { services.add(ssoRpc.get()); policies.putAll(ssoRpc.get().policies()); }
+                if(historicalNotices!=null){
+                    var noticeRpc=new com.arman.bank.authservice.infrastructure.AuthHistoricalNoticeRpcAdapter(historicalNotices.historicalIntents(),historicalNoticeConfig);
+                    services.add(noticeRpc);policies.putAll(noticeRpc.policies());
+                }
                 rpc = com.arman.bank.runtime.rpc.RpcServerHost.start(rpcConfiguration, ownerReadiness, services, policies);
             } else rpc = com.arman.bank.runtime.rpc.RpcServerHost.start(rpcConfiguration, ownerReadiness, java.util.List.of());
             startedRpc = rpc;
@@ -128,7 +138,7 @@ public final class Main {
             startedRuntime = runtime;
             replicaRole.startBackgroundWorkers(
                     () -> { if (migration != null) migration.startAfterHttpStartup(); },
-                    managed::start,
+                    () -> {managed.start();if(historicalNotices!=null)historicalNotices.start();},
                     () -> { if (confirmation != null) confirmation.start(); },
                     () -> { if (verificationWorker != null) verificationWorker.start(); },
                     () -> { if (projectionWorker != null) projectionWorker.start(); });
@@ -136,6 +146,7 @@ public final class Main {
                     rpc::close,
                     () -> { if (migration != null) migration.close(); },
                     managed::close,
+                    () -> {if(historicalNotices!=null)historicalNotices.close();},
                     () -> { if (confirmation != null) confirmation.close(); },
                     () -> { if (revision != null) revision.close(); },
                     () -> { if (verificationWorker != null) verificationWorker.close(); },
@@ -148,6 +159,7 @@ public final class Main {
             var migration = migrationResources;
             var revision = revisionResources;
             var managed = managedResources;
+            var historicalNotices=historicalNoticeResources;
             var authority = authorityResources;
             var projection = verificationProjection;
             var delivery = verificationDelivery;
@@ -159,6 +171,7 @@ public final class Main {
                     () -> { if (rpc != null) rpc.close(); },
                     () -> { if (migration != null) migration.close(); },
                     () -> { if (managed != null) managed.close(); },
+                    () -> { if (historicalNotices != null) historicalNotices.close(); },
                     () -> { if (confirmation != null) confirmation.close(); },
                     () -> { if (revision != null) revision.close(); },
                     () -> { if (authority != null) authority.close(); },

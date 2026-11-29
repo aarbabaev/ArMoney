@@ -10,9 +10,14 @@ Its standalone settings avoid changing the root service dependency graph.
 
 ## Implemented adapters
 
-The current production source registers eight SPI descriptor types, including
+The current production candidate registers nine SPI descriptor types, including
 the code-intent OIDC protocol, token-response policy, introspection adapter and
-genuine registration-creation action. These replace neither the durable Auth
+genuine registration-creation action. The ninth is a historical-notice guard
+around Keycloak's stock authorization-code grant. OFF returns the stock grant;
+enabled selected flows cannot return a successful token response without this
+request's required notice completion. Strict packaging checks require the exact
+nine descriptor names and contents, rejecting duplicates and additional entries.
+These replace neither the durable Auth
 authority nor its separate managed-session admission checks. Historical proof
 factories and acceptance/control resources are excluded from the production
 package inventory. An earlier dedicated-account checkpoint passed an isolated

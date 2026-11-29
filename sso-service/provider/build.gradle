@@ -29,6 +29,8 @@ tasks.withType(Test).configureEach { useJUnitPlatform() }
 // Added transport libraries stay in a provider-private namespace.
 tasks.named('shadowJar') {
     archiveClassifier = 'isolated'
+    // CopySpec duplicate actions are not a reliable warm-output cache boundary.
+    inputs.property 'armoneyGrpcDiscoveryMergePolicy', 'four-descriptor-union-v1'
     relocate 'io.grpc', 'com.arman.bank.sso.privategrpc.io.grpc'
     relocate 'com.google', 'com.arman.bank.sso.privategrpc.com.google'
     relocate 'io.netty', 'com.arman.bank.sso.privategrpc.io.netty'
@@ -58,7 +60,20 @@ tasks.register('verifyIsolatedProvider') {
     dependsOn tasks.named('shadowJar')
     doLast {
         def archive = tasks.named('shadowJar').get().archiveFile
-        def expected = file('src/main/resources/META-INF/services').listFiles().collectEntries { [(it.name): it.text] }
+        def expected = [
+            'org.keycloak.authentication.AuthenticatorFactory': ['com.arman.bank.sso.PasswordProofFactory'],
+            'org.keycloak.authentication.FormActionFactory': ['com.arman.bank.sso.CodeIntentRegistrationFactory'],
+            'org.keycloak.authentication.RequiredActionFactory': ['com.arman.bank.sso.EmailVerificationFactory', 'com.arman.bank.sso.PhoneVerificationFactory', 'com.arman.bank.sso.MigrationEmailVerificationFactory'],
+            'org.keycloak.email.EmailSenderProviderFactory': ['com.arman.bank.sso.StrictMailtrapEmailSenderFactory'],
+            'org.keycloak.protocol.LoginProtocolFactory': ['com.arman.bank.sso.CodeIntentLoginProtocolFactory'],
+            'org.keycloak.protocol.oidc.TokenIntrospectionProviderFactory': ['com.arman.bank.sso.CodeIntentIntrospectionFactory'],
+            'org.keycloak.services.clientpolicy.executor.ClientPolicyExecutorProviderFactory': ['com.arman.bank.sso.CodeIntentTokenPolicyFactory'],
+            'org.keycloak.services.resource.RealmResourceProviderFactory': ['com.arman.bank.sso.StatusResourceFactory'],
+            'org.keycloak.protocol.oidc.grants.OAuth2GrantTypeFactory': ['com.arman.bank.sso.HistoricalNoticeGrantFactory']
+        ]
+        def inventory = { String value -> value.readLines().collect { it.trim() }.findAll { !it.isEmpty() } }
+        def source = file('src/main/resources/META-INF/services').listFiles().collectEntries { [(it.name): inventory(it.text)] }
+        if (source != expected) throw new GradleException('Keycloak source SPI allowlist changed')
         def found = [:]
         zipTree(archive).visit { entry ->
             if (entry.directory) return
@@ -66,14 +81,21 @@ tasks.register('verifyIsolatedProvider') {
             if (name.endsWith('.class') && !name.startsWith('com/arman/bank/sso/') && !name.startsWith('com/arman/bank/rpc/sso/') && !name.startsWith('com/arman/bank/rpc/auth/')) {
                 throw new GradleException('Class outside isolated provider namespace rejected')
             }
-            if (name.startsWith('META-INF/services/')) {
-                def service = name.substring('META-INF/services/'.length())
-                if (expected.containsKey(service)) found[service] = entry.file.text
-                else if (!service.startsWith('com.arman.bank.sso.privategrpc.io.grpc.'))
-                    throw new GradleException('Unexpected provider service descriptor')
+        }
+        // Enumerate physical ZIP entries: ZipTree may coalesce duplicate paths.
+        new java.util.zip.ZipFile(archive.get().asFile).withCloseable { zip ->
+            zip.entries().each { entry ->
+                if (!entry.directory && entry.name.startsWith('META-INF/services/')) {
+                    def service = entry.name.substring('META-INF/services/'.length())
+                    if (expected.containsKey(service)) {
+                        if (found.containsKey(service)) throw new GradleException('Duplicate Keycloak SPI descriptor')
+                        found[service] = inventory(zip.getInputStream(entry).withCloseable { it.getText('UTF-8') })
+                    } else if (!service.startsWith('com.arman.bank.sso.privategrpc.io.grpc.'))
+                        throw new GradleException('Unexpected provider service descriptor')
+                }
             }
         }
-        if (expected.size() != 8 || found != expected) throw new GradleException('Keycloak SPI allowlist changed')
+        if (expected.size() != 9 || found != expected) throw new GradleException('Keycloak SPI allowlist changed')
         def forbidden = ['javalin','HikariCP','jooq','flyway-core','postgresql','jackson-databind','keycloak-services']
         if (configurations.runtimeClasspath.resolvedConfiguration.resolvedArtifacts.any { forbidden.contains(it.name) })
             throw new GradleException('Host or database runtime dependency rejected')

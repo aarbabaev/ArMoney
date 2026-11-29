@@ -22,6 +22,15 @@ public final class ProductionProviderAcceptanceMain {
         for(var expected:Map.of("DB_URL","jdbc:postgresql://auth-db:5432/bank","DB_USER","bank","SSO_ENROLLMENT_STATUS_ORIGIN","http://sso-service:8080","VERIFICATION_SMS_BASE_URL","http://sms-sandbox:8080").entrySet())
             if(!expected.getValue().equals(env.get(expected.getKey())))throw new Rejected(503);
         validateCredentials(env);
+        String historical=env.getOrDefault("AUTH_PRODUCTION_ACCEPTANCE_HISTORICAL_NOTICE_ENABLED","false");
+        if(!Set.of("true","false").contains(historical))throw new Rejected(503);
+        if(historical.equals("true")){
+            historicalRemainingMillis(env,java.time.Clock.systemUTC());
+            if(!"true".equals(env.get("AUTH_HISTORICAL_LOGIN_NOTIFICATIONS_ENABLED"))||"true".equals(env.get("AUTH_MANAGED_BANKING_ENABLED"))
+                ||"true".equals(env.get("AUTH_SSO_CODE_INTENT_STAGE_ENABLED"))||"true".equals(env.get("AUTH_SSO_CODE_INTENT_CONFIRMATION_ENABLED"))||"true".equals(env.get("AUTH_PRODUCTION_ACCEPTANCE_MIGRATION_ENABLED")))throw new Rejected(503);
+            if(!new HistoricalNoticeConfiguration(env).enabled)throw new Rejected(503);
+            return;
+        }
         var config=new CodeConfirmationConfiguration(env);if(!config.enabled)throw new Rejected(503);
         String issuer=ProductionProviderAcceptanceTransport.required(env,"SSO_ISSUER");
         if(!config.scopes().managedIssuers().contains(issuer))throw new Rejected(503);
@@ -91,6 +100,7 @@ public final class ProductionProviderAcceptanceMain {
     }
     public static void main(String[] args) throws Exception {
         Map<String,String> env=Map.copyOf(System.getenv());validate(env);
+        if("true".equals(env.get("AUTH_PRODUCTION_ACCEPTANCE_HISTORICAL_NOTICE_ENABLED"))){runHistorical(env);return;}
         if("true".equals(env.get("AUTH_PRODUCTION_ACCEPTANCE_MIGRATION_ENABLED"))){runMigration(env);return;}
         if(env.containsKey("AUTH_PRODUCTION_ACCEPTANCE_MIGRATION_ENABLED")&&!"false".equals(env.get("AUTH_PRODUCTION_ACCEPTANCE_MIGRATION_ENABLED")))throw new Rejected(503);
         Database database=null;ProductionProviderAcceptancePolicy policy=null;ProductionProviderAcceptanceDelivery delivery=null;ProductionProviderAcceptanceController controller=null;
@@ -139,5 +149,36 @@ public final class ProductionProviderAcceptanceMain {
             Runtime.getRuntime().addShutdownHook(new Thread(cleanup,"migration-acceptance-shutdown"));
             controller.start("0.0.0.0",8092);lifetime.schedule(cleanup,10,TimeUnit.MINUTES);stop.await();
         }catch(Exception failure){throw new Rejected(503);}finally{lifetime.shutdownNow();}
+    }
+    private static void runHistorical(Map<String,String> env)throws Exception{
+        long monotonicEnd=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(historicalRemainingMillis(env,java.time.Clock.systemUTC()));
+        var stop=new CountDownLatch(1);var closed=new AtomicBoolean();
+        var lifetime=Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().daemon(true).name("historical-acceptance-lifetime").factory());
+        try(var database=new Database(env.get("DB_URL"),env.get("DB_USER"),ProductionProviderAcceptanceTransport.required(env,"DB_PASSWORD"))){
+            var evidence=new ProductionProviderAcceptanceHistorical(database,ProductionProviderAcceptanceTransport.required(env,"SSO_ISSUER"));
+            var disabled=new Operations(){public Map<String,?> delivery(String p,Deadline d){throw new Rejected(503);}public Map<String,?> outcomes(Deadline d){throw new Rejected(503);}public void removePolicy(Deadline d){throw new Rejected(503);}public void restorePolicy(Deadline d){throw new Rejected(503);}};
+            try(var controller=new ProductionProviderAcceptanceController(env.get("AUTH_PRODUCTION_ACCEPTANCE_KEY"),env.get("AUTH_PRODUCTION_ACCEPTANCE_USERNAME"),disabled)){
+                java.util.function.BooleanSupplier phaseOpen=()->{
+                    try{return System.nanoTime()<monotonicEnd&&historicalRemainingMillis(env,java.time.Clock.systemUTC())>0;}catch(Rejected expired){return false;}
+                };
+                controller.enableHistoricalEvidence(evidence,phaseOpen);
+                Runnable cleanup=()->{if(!closed.compareAndSet(false,true))return;try{controller.close();}finally{stop.countDown();}};
+                Runtime.getRuntime().addShutdownHook(new Thread(cleanup,"historical-acceptance-shutdown"));
+                if(!phaseOpen.getAsBoolean())throw new Rejected(503);
+                controller.start("0.0.0.0",8092);
+                long left=Math.min(monotonicEnd-System.nanoTime(),TimeUnit.MILLISECONDS.toNanos(historicalRemainingMillis(env,java.time.Clock.systemUTC())));
+                if(left<=0)throw new Rejected(503);
+                lifetime.schedule(cleanup,left,TimeUnit.NANOSECONDS);stop.await();
+            }
+        }catch(Exception failed){throw new Rejected(503);}finally{lifetime.shutdownNow();}
+    }
+    static long historicalRemainingMillis(Map<String,String> env,java.time.Clock clock){
+        String raw=env.get("AUTH_PRODUCTION_ACCEPTANCE_HISTORICAL_PHASE_STARTED_EPOCH_MS");
+        if(raw==null||!raw.matches("[1-9][0-9]{12}"))throw new Rejected(503);
+        try{
+            long start=Long.parseLong(raw),now=clock.millis(),remaining=Math.addExact(start,1_200_000L)-now;
+            if(start>now||remaining<=0||remaining>1_200_000L)throw new Rejected(503);
+            return remaining;
+        }catch(RuntimeException invalid){throw new Rejected(503);}
     }
 }

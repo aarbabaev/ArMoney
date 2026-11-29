@@ -67,8 +67,9 @@ def properties(values):
     return ''.join(key + '=' + value + '\n' for key, value in sorted(values.items())).encode('ascii')
 
 
-def material(receipt, *, packaged_tls=False):
-    require(type(packaged_tls) is bool)
+def material(receipt, *, packaged_tls=False, historical=False):
+    require(type(packaged_tls) is bool and type(historical) is bool and not (packaged_tls and historical))
+    historical_mode=historical
     image_receipts(receipt)
     receipts = receipt['roles']
     plan = strict((HERE / 'image-plan.json').read_bytes())
@@ -226,17 +227,83 @@ def material(receipt, *, packaged_tls=False):
                 'key.p12':'packaged-untrusted-key.p12' if untrusted else 'rpc-probe-key.p12'}
         manifest['packaged_tls_modes']=modes
         output['manifest.json']=json.dumps(manifest,separators=(',',':')).encode('ascii')
+    if historical_mode:
+        historical_material(output,fresh)
     return output
 
 
-def create(directory, receipts, distribution, java, *, packaged_tls=False):
+def historical_material(output,fresh):
+    """Independent notice-only graph. No managed admission or fixture grants."""
+    manifest=strict(output['manifest.json'])
+    auth=environment(output['auth-historical.env'])
+    provider=environment(output['sso.env'])
+    selected={'issuer':B.ISSUER,'client_id':'armoney-android','redirect_uri':'com.armoney.android:/oauth/callback'}
+    candidate,contact=fresh(),fresh()
+    auth.update(AUTH_HISTORICAL_LOGIN_NOTIFICATIONS_ENABLED='true',
+        AUTH_HISTORICAL_NOTICE_SOURCES=json.dumps([selected],separators=(',',':')),
+        AUTH_HISTORICAL_NOTICE_CURRENT_KEY_ID='historical-v1',
+        AUTH_HISTORICAL_NOTICE_CURRENT_KEY=base64.b64encode(bytes.fromhex(fresh())).decode('ascii'),
+        SSO_TO_AUTH_NOTICE_CANDIDATE_KEY=candidate,AUTH_TO_SSO_NOTICE_CONTACT_KEY=contact,
+        INTERNAL_GRPC_ENABLED='true',INTERNAL_RPC_TRANSPORT='grpc',SSO_GRPC_TARGET='sso-service:9090',
+        USER_GRPC_TARGET='user-service:9090',USER_PRIMARY_GRPC_TARGET='user-service:9090',
+        JAVA_OPTS='@/run/armoney-rpc/http-trust.args')
+    original_controller=environment(output['controller.env'])
+    for name in ('MAILTRAP_SMTP_USERNAME','MAILTRAP_SMTP_PASSWORD','MAILTRAP_FROM_EMAIL','MAILTRAP_FROM_NAME'):
+        auth[name]=original_controller[name]
+    provider.update(ARMONEY_HISTORICAL_LOGIN_NOTICE_ENABLED='true',
+        ARMONEY_HISTORICAL_NOTICE_SOURCES=json.dumps([dict(selected,purpose='LEGACY_STOCK')],separators=(',',':')),
+        ARMONEY_NOTICE_CONTACT_CURRENT_KEY_ID='provider-v1',
+        ARMONEY_NOTICE_CONTACT_CURRENT_KEY=base64.b64encode(bytes.fromhex(fresh())).decode('ascii'),
+        SSO_TO_AUTH_NOTICE_CANDIDATE_KEY=candidate,AUTH_TO_SSO_NOTICE_CONTACT_KEY=contact,
+        AUTH_PRIMARY_GRPC_TARGET='auth-backend:9090',SSO_ISSUER=B.ISSUER,
+        ARMONEY_LOGIN_PROOF_ENABLED='false',ARMONEY_VERIFICATION_ENABLED='false',
+        ARMONEY_CODE_SESSION_OBSERVATION_ENABLED='false',ARMONEY_SSO_LEGACY_PAIRS='[]')
+    provider.pop('ARMONEY_CODE_INTENT_PURPOSE_MANIFEST',None)
+    provider.pop('ARMONEY_CODE_INTENT_CODE_HMAC_KEYS',None)
+    controller=dict(original_controller)
+    for name in ('ARMONEY_SSO_MANAGED_PAIRS','ARMONEY_SSO_LEGACY_PAIRS','AUTH_MANAGED_BANKING_KEY_ID','AUTH_MANAGED_BANKING_KEY','AUTH_MANAGED_BANKING_PREVIOUS_KEYS'):
+        controller.pop(name,None)
+    controller.update(auth)
+    controller.update(PORT='8092',AUTH_PRODUCTION_ACCEPTANCE_HISTORICAL_NOTICE_ENABLED='true',
+        AUTH_PRODUCTION_ACCEPTANCE_LOGIN_NOTICE_EVIDENCE_ENABLED='false')
+    # Controller outbound contact TLS uses its own leaf and password pair.
+    pki=dict(line.split('=',1) for line in output['.pki.properties'].decode('ascii').splitlines())
+    controller['RPC_TLS_TRUSTSTORE_PASSWORD']=pki['production-controller.trust_password']
+    controller['RPC_TLS_KEYSTORE_PASSWORD']=pki['production-controller.store_password']
+    secondary=dict(auth,AUTH_REPLICA_ROLE='secondary')
+    previous_secondary=environment(output['auth-secondary.env'])
+    for name in ('RPC_TLS_TRUSTSTORE_PASSWORD','RPC_TLS_KEYSTORE_PASSWORD'):
+        secondary[name]=previous_secondary[name]
+    gateway=environment(output['gateway.env']);gateway['GATEWAY_MIGRATION_BROWSER_ENABLED']='false'
+    user=environment(output['user.env']);user['USER_MIGRATION_BASELINE_ENABLED']='false'
+    target=strict(output['acceptance.json'])
+    target.update(email='historical-a@fixture.test',password=fresh())
+    controller.update(AUTH_PRODUCTION_ACCEPTANCE_USERNAME=target['username'],AUTH_PRODUCTION_ACCEPTANCE_EMAIL=target['email'])
+    for filename,values in (('auth.env',auth),('auth-secondary.env',secondary),('sso.env',provider),
+                            ('controller.env',controller),('gateway.env',gateway),('user.env',user)):
+        output[filename]=B.env_bytes(values)
+    output['acceptance.json']=json.dumps(target,separators=(',',':')).encode('ascii')
+    settings={'recipient':target['email'],'changed_recipient':'historical-b@fixture.test',
+        'smtp_username':auth['MAILTRAP_SMTP_USERNAME'],'smtp_password':auth['MAILTRAP_SMTP_PASSWORD']}
+    output['historical.json']=json.dumps(settings,separators=(',',':')).encode('ascii')
+    manifest['historical']={'configuration':'historical.json'}
+    for unused in ('auth-service','rpc-probe'):manifest['inject'].pop(unused)
+    manifest['inject']['tools']['historical.json']='historical.json'
+    routes='\n'.join('  handle /fixture/historical-login-notice/v1/'+operation+' {\n    reverse_proxy production-controller:8092\n  }' for operation in ('bind','observe-token','outcomes'))
+    edge=output['Caddyfile'].decode('ascii')
+    require(edge.count('  @migrationGet {')==1)
+    output['Caddyfile']=edge.replace('  @migrationGet {',routes+'\n  @migrationGet {').encode('ascii')
+    output['manifest.json']=json.dumps(manifest,separators=(',',':')).encode('ascii')
+
+
+def create(directory, receipts, distribution, java, *, packaged_tls=False, historical=False):
     global checkpoint
     checkpoint='bundle_directory'
     require(directory.is_absolute() and distribution.is_absolute() and java.is_absolute())
     root = B.private_directory(str(directory))
     try:
         checkpoint='material'
-        generated=material(receipts,packaged_tls=packaged_tls)
+        generated=material(receipts,packaged_tls=packaged_tls,historical=historical)
         checkpoint='bundle_write'
         for name, raw in generated.items():
             require(re.fullmatch(r'[A-Za-z0-9_.-]{1,100}', name) is not None and len(raw) <= 131072)
@@ -272,6 +339,7 @@ def main():
     parser.add_argument('--directory', required=True)
     parser.add_argument('--distribution', required=True)
     parser.add_argument('--packaged-tls',action='store_true')
+    parser.add_argument('--historical',action='store_true')
     args = parser.parse_args()
     try:
         require(os.name == 'posix' and os.environ.get('CI') == 'true' and os.environ.get('ARMONEY_DISPOSABLE_CI') == 'true')
@@ -284,7 +352,7 @@ def main():
         checkpoint='source_custody'
         revision, archive = guard.current_source()
         require(roles['source_revision'] == revision and roles['source_archive_sha256'] == archive)
-        create(Path(args.directory), roles, Path(args.distribution), Path(os.environ['JAVA_HOME']) / 'bin/java',packaged_tls=args.packaged_tls)
+        create(Path(args.directory), roles, Path(args.distribution), Path(os.environ['JAVA_HOME']) / 'bin/java',packaged_tls=args.packaged_tls,historical=args.historical)
         print(json.dumps({'phase': 'synthetic_rpc_bundle', 'status': 'generated',
             'source_revision': revision, 'source_archive_sha256': archive}, separators=(',', ':')))
         return 0

@@ -28,7 +28,7 @@ public final class PostgresLoginNotificationOutbox {
         // Terminal payload is erased immediately; expired pending payload is also retired without sending.
         sql.execute("update login_notification_outbox set state='EXPIRED',ciphertext=null,lease_id=null,leased_until=null where id in (select id from login_notification_outbox where state in ('PENDING','LEASED') and expires_at<=clock_timestamp() order by expires_at limit 100)");
         sql.execute("delete from login_notification_outbox where id in (select id from login_notification_outbox where tombstone_until<=clock_timestamp() and state in ('SENT','DEAD','EXPIRED','SKIPPED') order by tombstone_until limit 100)");
-        Record row=sql.fetchOne("select * from login_notification_outbox where ((state='PENDING' and next_attempt_at<=clock_timestamp()) or (state='LEASED' and leased_until<=clock_timestamp())) and expires_at>clock_timestamp() order by next_attempt_at,id for update skip locked limit 1");
+        Record row=sql.fetchOne("select * from login_notification_outbox where source_kind='MANAGED' and ((state='PENDING' and next_attempt_at<=clock_timestamp()) or (state='LEASED' and leased_until<=clock_timestamp())) and expires_at>clock_timestamp() order by next_attempt_at,id for update skip locked limit 1");
         if(row==null)return Optional.empty();
         var payload=eligible(sql,row);if(payload==null||row.get("attempts",Integer.class)>=5){retire(sql,row,"SKIPPED");return Optional.empty();}
         UUID lease=UUID.randomUUID();sql.execute("update login_notification_outbox set state='LEASED',lease_id=?,leased_until=clock_timestamp()+interval '60 seconds',attempts=attempts+1 where id=?",lease,row.get("id"));
@@ -57,8 +57,7 @@ public final class PostgresLoginNotificationOutbox {
         try{
             var payload=crypto.decrypt(context(row),row.get("nonce",byte[].class),row.get("ciphertext",byte[].class));
             var current=new PostgresBankingEligibilityStore(sql,migration).requireManagedLocal(row.get("issuer",String.class),payload.subject());
-            if(!row.get("identity_id",UUID.class).equals(current.identity())||!payload.recipient().equals(current.email())||!MessageDigest.isEqual(row.get("authority_stamp",byte[].class),current.stamp())
-                ||sql.fetchOne("select token_hash from managed_banking_sessions where issuer=? and event_id=? and identity_id=? and expires_at>clock_timestamp()",row.get("issuer"),row.get("event_id"),row.get("identity_id"))==null)return null;
+            if(!row.get("identity_id",UUID.class).equals(current.identity())||!payload.recipient().equals(current.email())||!MessageDigest.isEqual(row.get("authority_stamp",byte[].class),current.stamp()))return null;
             return payload;
         }catch(org.jooq.exception.DataAccessException failure){throw failure;}
         catch(RuntimeException rejected){return null;}

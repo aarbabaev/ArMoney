@@ -6,6 +6,21 @@ import spock.lang.Specification
 
 /** Pure startup checks only: never constructs Database, HTTP clients, listeners or workers. */
 class ProductionProviderAcceptanceMainSpec extends Specification {
+    def 'historical original wallclock phase is finite reused on restart and never a fresh 1200 second lease'(){
+        given:long started=1795910400000L
+        def env=[AUTH_PRODUCTION_ACCEPTANCE_HISTORICAL_PHASE_STARTED_EPOCH_MS:started.toString()]
+        expect:
+        ProductionProviderAcceptanceMain.historicalRemainingMillis(env,java.time.Clock.fixed(java.time.Instant.ofEpochMilli(started),java.time.ZoneOffset.UTC))==1200000L
+        ProductionProviderAcceptanceMain.historicalRemainingMillis(env,java.time.Clock.fixed(java.time.Instant.ofEpochMilli(started+300000L),java.time.ZoneOffset.UTC))==900000L
+        ProductionProviderAcceptanceMain.historicalRemainingMillis(env,java.time.Clock.fixed(java.time.Instant.ofEpochMilli(started+1199999L),java.time.ZoneOffset.UTC))==1L
+    }
+    def 'historical lifecycle rejects missing malformed future and expired original phase'(){
+        given:long now=1795910400000L
+        def env = value == null ? [:] : [AUTH_PRODUCTION_ACCEPTANCE_HISTORICAL_PHASE_STARTED_EPOCH_MS:value]
+        when:ProductionProviderAcceptanceMain.historicalRemainingMillis(env,java.time.Clock.fixed(java.time.Instant.ofEpochMilli(now),java.time.ZoneOffset.UTC))
+        then:thrown(ProductionProviderAcceptanceController.Rejected)
+        where:value<<[null,'','0'*13,'not-a-timestamp','1795910400001','1795909200000','1795909199999','99999999999999']
+    }
     static final List<String> OWN=['AUTH_PRODUCTION_ACCEPTANCE_KEY','AUTH_PRODUCTION_ACCEPTANCE_ADMIN_SECRET']
     static final List<String> CSV=['SSO_LOGIN_PROOF_RETENTION_HMAC_PREVIOUS_KEYS','SSO_CODE_INTENT_DETAIL_ENCRYPTION_PREVIOUS_KEYS','AUTH_MANAGED_BANKING_PREVIOUS_KEYS']
     static final List<String> RINGS=['AUTH_MIGRATION_CUSTODY_ENCRYPTION_KEYS','AUTH_MIGRATION_DIGEST_KEYS','AUTH_MIGRATION_PROOF_KEYS',

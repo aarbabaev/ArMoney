@@ -18,7 +18,7 @@ failure() {
   exit "$result"
 }
 trap failure ERR
-[[ ( "$#" == 2 || ( "$#" == 3 && "$3" == --packaged ) ) && "${CI:-}" == true ]] || { echo 'Isolated execution, root image receipts and driver distribution required' >&2; exit 1; }
+[[ ( "$#" == 2 || ( "$#" == 3 && ( "$3" == --packaged || "$3" == --historical ) ) ) && "${CI:-}" == true ]] || { echo 'Isolated execution, root image receipts and driver distribution required' >&2; exit 1; }
 [[ -z "${DOCKER_CONTEXT:-}" && -z "${COMPOSE_FILE:-}" ]] || { echo 'Docker/Compose overrides forbidden' >&2; exit 1; }
 if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
   [[ -z "${SSO_PROOF_CUSTODY_FILE:-}" ]] || { echo 'Ambiguous execution custody' >&2; exit 1; }
@@ -28,10 +28,11 @@ else
   python3 -B sso-service/provider/rpc-acceptance/manual-custody.py
 fi
 mode="${SSO_PROOF_MODE:-Baseline}"
-[[ "$mode" == Baseline || "$mode" == Packaged ]] || exit 1
-[[ ( "$mode" == Baseline && "$#" == 2 ) || ( "$mode" == Packaged && "$#" == 3 ) ]] || exit 1
+[[ "$mode" == Baseline || "$mode" == Packaged || "$mode" == Historical ]] || exit 1
+[[ ( "$mode" == Baseline && "$#" == 2 ) || ( "$mode" == Packaged && "$#" == 3 && "$3" == --packaged ) || ( "$mode" == Historical && "$#" == 3 && "$3" == --historical ) ]] || exit 1
 generation_flags=(); acceptance_flags=()
 if [[ "$mode" == Packaged ]]; then generation_flags=(--packaged-tls); acceptance_flags=(--packaged); fi
+if [[ "$mode" == Historical ]]; then generation_flags=(--historical); acceptance_flags=(--historical); fi
 checkpoint=bundle_directory
 bundle="$(mktemp -d /tmp/armoney-rpc-ci.XXXXXXXX)"
 cleanup() {

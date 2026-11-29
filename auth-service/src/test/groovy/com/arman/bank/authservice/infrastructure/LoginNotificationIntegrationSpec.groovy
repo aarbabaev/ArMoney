@@ -92,12 +92,20 @@ class LoginNotificationIntegrationSpec extends Specification {
         count('managed_banking_sessions')==1
         cleanup:worker?.close()
     }
-    def 'revoked session or suspended authority retires without send or retarget'(){
+    def 'ordinary logout does not erase a committed login notice but suspended authority prevents send'(){
         given:def original=login();def claimed=outbox.claim().orElseThrow()
         if(damage=='logout')service.logout('Bearer '+original.session.accessToken())
         else fixture.execute("update verification_authorities set state='SUSPENDED',verification_epoch=verification_epoch+1,revision=revision+1")
         when:def prepared=outbox.prepareSend(claimed,'Unsent Name')
-        then:prepared.empty;notice().state=='SKIPPED';notice().ciphertext==null
+        then:
+        if(damage=='logout'){
+            assert prepared.present
+            assert outbox.finish(prepared.get(),Result.ACCEPTED)
+            assert notice().state=='SENT' && notice().ciphertext==null
+            assert count('managed_banking_sessions')==0
+        }else{
+            assert prepared.empty && notice().state=='SKIPPED' && notice().ciphertext==null
+        }
         where:damage<<['logout','authority']
     }
     def 'REC-LOGIN-NOTICE-COVERAGE-01 supported contact replacement retires before claim or between claim and SMTP'(){

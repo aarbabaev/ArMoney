@@ -17,6 +17,14 @@ gRPC Java/BOM/protoc-gen-grpc-java 1.85.0, protobuf-java/protoc 3.25.9,
 and [protobuf Gradle plugin 0.9.5](https://plugins.gradle.org/plugin/com.google.protobuf/0.9.5).
 No transport implementation is included in these API artifacts.
 
+The historical-login notification extension adds two notice-only services:
+`AuthHistoricalNoticeRpc.RegisterCandidate` and
+`SsoHistoricalNoticeRpc.ObserveHistoricalNoticeContact`. Their per-method bounds
+are 8192-byte requests, 4096-byte responses and four seconds, with independent
+purpose credentials. A candidate is not an identity link, banking proof, session
+or delivery acknowledgement. Existing SSO observation methods and JWT/introspection
+formats are unchanged. See [ADR 0067](../docs/adr/0067-historical-login-notice-capture.md).
+
 ## Adapter requirements
 
 The generated protobuf parser is not an authorization or input validator. Before

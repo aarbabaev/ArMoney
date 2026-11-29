@@ -19,7 +19,7 @@ import time
 HOST = 'unix:///run/inner-docker/docker.sock'
 FILE = Path('/work/sso-proof-custody.json')
 RUNNER = 'sha256:7cf4aea277ca4c4710b769b39aa91dac34d51c313cfddc0065d76acc718b7460'
-MODES={'Baseline':'baseline-sso-rpc','Packaged':'packaged-sso-rpc'}
+MODES={'Baseline':'baseline-sso-rpc','Packaged':'packaged-sso-rpc','Historical':'historical-login-notice-sso'}
 FIELDS = {'mode','purpose','version', 'execution_kind', 'project', 'acceptance_project', 'source_revision', 'source_archive_sha256',
     'compose_sha256', 'controller_sha256', 'source_bundle_sha256', 'daemon_container', 'runner_container',
     'daemon_image', 'runner_image', 'inner_daemon_id', 'docker_host', 'initial_empty', 'expires_at', 'github_ci_green'}

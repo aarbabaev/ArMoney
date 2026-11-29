@@ -45,7 +45,8 @@ final class SsoRpcResources implements AutoCloseable {
         return new StartupException(stage,type);
     }
     record Settings(RpcConfiguration transport,String issuer,String statusKey,String bindingKey,boolean enrollment,boolean codeSession,
-                    Map<String,String> outbound){
+                    Map<String,String> outbound,HistoricalNoticeConfiguration notice){
+        Settings(RpcConfiguration transport,String issuer,String statusKey,String bindingKey,boolean enrollment,boolean codeSession,Map<String,String> outbound){this(transport,issuer,statusKey,bindingKey,enrollment,codeSession,outbound,HistoricalNoticeConfiguration.off());}
         Settings(RpcConfiguration transport,String issuer,String statusKey,String bindingKey,boolean enrollment,boolean codeSession){
             this(transport,issuer,statusKey,bindingKey,enrollment,codeSession,Map.of());
         }
@@ -53,6 +54,7 @@ final class SsoRpcResources implements AutoCloseable {
         @Override public String toString(){return "SsoRpcSettings[REDACTED]";}
         boolean hasClient(){return transport.outboundEnabled()&&!outbound.isEmpty();}
         static Settings from(Map<String,String> environment){
+            var notice=HistoricalNoticeConfiguration.from(environment);
             boolean listener="true".equals(environment.get("INTERNAL_GRPC_ENABLED"));
             boolean selected="grpc".equals(environment.get("INTERNAL_RPC_TRANSPORT"));
             boolean enrollment="true".equals(environment.get("ARMONEY_VERIFICATION_ENABLED"));
@@ -62,23 +64,23 @@ final class SsoRpcResources implements AutoCloseable {
                 "RPC_TLS_TRUSTSTORE_LOCATION","RPC_TLS_TRUSTSTORE_PASSWORD","RPC_TLS_KEYSTORE_LOCATION","RPC_TLS_KEYSTORE_PASSWORD","RPC_TLS_KEY_PASSWORD")){
                 String value=environment.get(name);if(value!=null)transportEnvironment.put(name,value);
             }
-            if(selected&&!enrollment&&!code)transportEnvironment.put("INTERNAL_RPC_TRANSPORT","http");
+            if(selected&&!enrollment&&!code&&!notice.enabled)transportEnvironment.put("INTERNAL_RPC_TRANSPORT","http");
             var transport=RpcConfiguration.fromPurpose(transportEnvironment);
             if(!transport.enabled()&&!transport.outboundEnabled())return new Settings(transport,null,null,null,false,false);
             String issuer=null,key=null,binding=null;
             boolean codeSession=false;
             if(listener){
-                issuer=environment.get("ARMONEY_SSO_RPC_ISSUER");
+                issuer=environment.getOrDefault("ARMONEY_SSO_RPC_ISSUER",notice.issuer);
                 try{var uri=URI.create(issuer);if(!"https".equals(uri.getScheme())||uri.getHost()==null||uri.getUserInfo()!=null
                     ||uri.getQuery()!=null||uri.getFragment()!=null||!"/sso/realms/armoney".equals(uri.getPath())||issuer.length()>512)throw new IllegalArgumentException();}
                 catch(RuntimeException invalid){throw new IllegalArgumentException("Invalid SSO RPC issuer");}
-                key=environment.get("AUTH_TO_SSO_STATUS_KEY");credential(key,512);
+                key=environment.get("AUTH_TO_SSO_STATUS_KEY");if(!notice.enabled||key!=null||enrollment||"true".equals(environment.get("ARMONEY_CODE_SESSION_OBSERVATION_ENABLED")))credential(key,512);
                 enrollment=flag(environment,"ARMONEY_VERIFICATION_ENABLED");codeSession=flag(environment,"ARMONEY_CODE_SESSION_OBSERVATION_ENABLED");
                 binding=enrollment?environment.get("ARMONEY_PROVIDER_BINDING_KEY"):null;if(enrollment)credential(binding,512);
                 if(binding!=null&&binding.equals(key))throw new IllegalArgumentException("Distinct observation credentials required");
             }
             Map<String,String> outbound=new HashMap<>();
-            if(transport.outboundEnabled()){
+            if(transport.outboundEnabled()&&(enrollment||code)){
                 String origin=environment.get("ARMONEY_AUTH_BRIDGE_URL");
                 try{
                     URI base=URI.create(origin);Bridge.validate(base,enrollment?environment.get("SSO_VERIFICATION_BRIDGE_KEY"):environment.get("SSO_LOGIN_PROOF_WRITE_KEY"));
@@ -92,7 +94,8 @@ final class SsoRpcResources implements AutoCloseable {
                     if(environment.containsKey("SSO_LOGIN_PROOF_RESOLVE_KEY")){String value=environment.get("SSO_LOGIN_PROOF_RESOLVE_KEY");credential(value,256);outbound.put("SSO_LOGIN_PROOF_RESOLVE_KEY",value);}
                 }
             }
-            return new Settings(transport,issuer,key,binding,enrollment,codeSession,outbound);
+            if(notice.enabled)outbound.put("AUTH_PRIMARY_GRPC_TARGET",notice.target);
+            return new Settings(transport,issuer,key,binding,enrollment,codeSession,outbound,notice);
         }
         private static boolean flag(Map<String,String> environment,String name){String value=environment.getOrDefault(name,"false");
             if(!value.equals("true")&&!value.equals("false"))throw new IllegalArgumentException("Invalid observation mode");return value.equals("true");}
@@ -105,7 +108,11 @@ final class SsoRpcResources implements AutoCloseable {
             "RPC_TLS_KEY_PASSWORD","ARMONEY_SSO_RPC_ISSUER","AUTH_TO_SSO_STATUS_KEY","ARMONEY_PROVIDER_BINDING_KEY",
             "ARMONEY_VERIFICATION_ENABLED","ARMONEY_CODE_SESSION_OBSERVATION_ENABLED","ARMONEY_LOGIN_PROOF_ENABLED",
             "AUTH_PRIMARY_GRPC_TARGET","ARMONEY_AUTH_BRIDGE_URL","SSO_VERIFICATION_BRIDGE_KEY","SSO_LOGIN_PROOF_WRITE_KEY",
-            "SSO_LOGIN_PROOF_RESOLVE_KEY","SSO_CODE_INTENT_LOOKUP_KEY","SSO_LOGIN_PROOF_CONFIRM_KEY")){
+            "SSO_LOGIN_PROOF_RESOLVE_KEY","SSO_CODE_INTENT_LOOKUP_KEY","SSO_LOGIN_PROOF_CONFIRM_KEY",
+            "SSO_ISSUER","ARMONEY_HISTORICAL_LOGIN_NOTICE_ENABLED","ARMONEY_HISTORICAL_NOTICE_SOURCES",
+            "SSO_TO_AUTH_NOTICE_CANDIDATE_KEY","AUTH_TO_SSO_NOTICE_CONTACT_KEY",
+            "ARMONEY_NOTICE_CONTACT_CURRENT_KEY_ID","ARMONEY_NOTICE_CONTACT_CURRENT_KEY","ARMONEY_NOTICE_CONTACT_PREVIOUS_KEY_ID","ARMONEY_NOTICE_CONTACT_PREVIOUS_KEY",
+            "ARMONEY_CODE_INTENT_CODE_HMAC_KEYS")){
             String value=System.getenv(name);if(value!=null)result.put(name,value);
         }return result;
     }
@@ -114,9 +121,10 @@ final class SsoRpcResources implements AutoCloseable {
     private final RpcChannels channel;
     private final AuthSsoRpcClient client;
     private final Settings settings;
+    private final HistoricalNoticeClient noticeClient;
     private volatile boolean closed;
     private SsoRpcResources(Settings settings,ExecutorService workers,RpcServerHost server,RpcChannels channel,AuthSsoRpcClient client){
-        this.settings=settings;this.workers=workers;this.server=server;this.channel=channel;this.client=client;
+        this.settings=settings;this.workers=workers;this.server=server;this.channel=channel;this.client=client;this.noticeClient=settings.notice().enabled?new HistoricalNoticeClient(channel.channel()):null;
     }
     static SsoRpcResources start(Settings settings,KeycloakSessionFactory factory)throws java.io.IOException{
         if(!settings.transport().enabled()&&!settings.hasClient())throw new IllegalStateException("SSO RPC disabled");
@@ -132,16 +140,18 @@ final class SsoRpcResources implements AutoCloseable {
             final RpcChannels ownedChannel=channel;
             if(settings.transport().enabled()){
                 stage=StartupStage.MODEL_PREPARE;
-                KeycloakModelUtils.runJobInTransaction(factory,session->SsoObservationRpc.prepare(session,settings.issuer()));
+                KeycloakModelUtils.runJobInTransaction(factory,session->{SsoObservationRpc.prepare(session,settings.issuer());if(settings.notice().enabled)HistoricalNoticeFlow.profile(session);});
                 stage=StartupStage.WORKER_POOL;
                 var pool=new ThreadPoolExecutor(4,4,0,TimeUnit.SECONDS,new ArrayBlockingQueue<>(16),r->{
                     var thread=new Thread(r,"sso-private-observation");thread.setDaemon(true);return thread;},new ThreadPoolExecutor.AbortPolicy());workers=pool;
-                var policy=RpcMethodPolicy.purpose("x-armoney-auth-status-key",Map.of("auth",List.of(settings.statusKey())),12288,12288,Duration.ofSeconds(4));
+                var policy=settings.statusKey()!=null?RpcMethodPolicy.purpose("x-armoney-auth-status-key",Map.of("auth",List.of(settings.statusKey())),12288,12288,Duration.ofSeconds(4)):RpcMethodPolicy.purpose("x-armoney-notice-contact-key",Map.of("auth-notice",List.of(settings.notice().contactKey)),8192,4096,Duration.ofSeconds(4));
                 Map<String,RpcMethodPolicy> policies=new HashMap<>();
-                for(String method:List.of("ObserveEnrollment","ObserveCodeSession","ObserveMigrationReadiness"))policies.put(SsoObservationsRpcGrpc.SERVICE_NAME+"/"+method,policy);
+                if(settings.statusKey()!=null)for(String method:List.of("ObserveEnrollment","ObserveCodeSession","ObserveMigrationReadiness"))policies.put(SsoObservationsRpcGrpc.SERVICE_NAME+"/"+method,policy);
                 policies.put(HealthGrpc.getCheckMethod().getFullMethodName(),policy);
+                var services=new ArrayList<io.grpc.BindableService>();if(settings.statusKey()!=null)services.add(new SsoObservationRpc(factory,pool,settings));
+                if(settings.notice().enabled){services.add(new HistoricalNoticeContactRpc(factory,pool,settings.notice(),java.time.Clock.systemUTC()));policies.put(com.arman.bank.rpc.sso.v1.SsoHistoricalNoticeRpcGrpc.getObserveHistoricalNoticeContactMethod().getFullMethodName(),RpcMethodPolicy.purpose("x-armoney-notice-contact-key",Map.of("auth-notice",List.of(settings.notice().contactKey)),8192,4096,Duration.ofSeconds(4)));}
                 stage=StartupStage.SERVER_OPEN;
-                server=RpcServerHost.start(settings.transport(),()->!pool.isShutdown()&&channelReady(ownedChannel)&&modelReady(factory,settings.issuer()),List.of(new SsoObservationRpc(factory,pool,settings)),policies);
+                server=RpcServerHost.start(settings.transport(),()->!pool.isShutdown()&&channelReady(ownedChannel)&&modelReady(factory,settings.issuer()),services,policies);
             }
             return new SsoRpcResources(settings,workers,server,channel,client);
         }catch(RuntimeException|java.io.IOException failure){
@@ -170,15 +180,16 @@ final class SsoRpcResources implements AutoCloseable {
                 policy(result,"WriteLoginProof","x-armoney-login-proof-write-key",values.get("SSO_LOGIN_PROOF_WRITE_KEY"));
                 policy(result,"ResolveLoginProof","x-armoney-login-proof-resolve-key",values.get("SSO_LOGIN_PROOF_RESOLVE_KEY"));
             }
-        }return Map.copyOf(result);
+        }if(settings.notice().enabled)result.put(com.arman.bank.rpc.auth.v1.AuthHistoricalNoticeRpcGrpc.getRegisterCandidateMethod().getFullMethodName(),RpcClientMethodPolicy.purpose("x-armoney-historical-notice-candidate-key",settings.notice().candidateKey,8192,4096,Duration.ofSeconds(4)));return Map.copyOf(result);
     }
     private static void policy(Map<String,RpcClientMethodPolicy> out,String method,String header,String key){out.put(AuthSsoRpcGrpc.SERVICE_NAME+"/"+method,RpcClientMethodPolicy.purpose(header,key,12288,12288,Duration.ofSeconds(4)));}
+    HistoricalNoticeClient noticeClient(){if(closed||noticeClient==null)throw new IllegalStateException("Notice unavailable");return noticeClient;}
     AuthSsoRpcClient client(){if(closed||client==null)throw new IllegalStateException("Auth SSO RPC unavailable");return client;}
     Bridge bridge(){return new Bridge(URI.create(settings.outbound().get("ARMONEY_AUTH_BRIDGE_URL")),settings.outbound().get("SSO_VERIFICATION_BRIDGE_KEY"),client()::enrollment);}
     private static boolean modelReady(KeycloakSessionFactory factory,String issuer){try{KeycloakModelUtils.runJobInTransaction(factory,session->SsoObservationRpc.prepare(session,issuer));return true;}catch(RuntimeException unavailable){return false;}}
     private static boolean channelReady(RpcChannels channel){return channel==null||!channel.channel().isShutdown()&&!channel.channel().isTerminated();}
     boolean ready(){return !closed&&channelReady(channel)&&(server==null||!workers.isShutdown()&&server.isReady());}
-    @Override public void close(){closed=true;try{if(client!=null)client.close();if(server!=null)server.close();}finally{
+    @Override public void close(){closed=true;try{if(noticeClient!=null)noticeClient.close();if(client!=null)client.close();if(server!=null)server.close();}finally{
         if(workers!=null){workers.shutdownNow();try{workers.awaitTermination(5,TimeUnit.SECONDS);}catch(InterruptedException interrupted){Thread.currentThread().interrupt();}}
         if(channel!=null)channel.close();
     }}

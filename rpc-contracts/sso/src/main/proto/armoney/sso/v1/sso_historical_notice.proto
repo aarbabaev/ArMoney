@@ -1,0 +1,55 @@
+syntax = "proto3";
+package armoney.sso.v1;
+option java_package = "com.arman.bank.rpc.sso.v1";
+option java_multiple_files = true;
+option java_outer_classname = "SsoHistoricalNoticeContract";
+
+// Notice contact only. Never a banking/session grant. Never log sealed bindings.
+service SsoHistoricalNoticeRpc {
+  rpc ObserveHistoricalNoticeContact(HistoricalNoticeContactRequest) returns (HistoricalNoticeContactResponse);
+}
+message HistoricalNoticeContactRequest {
+  optional uint32 version = 1;
+  optional string request_nonce = 2;
+  optional string issuer = 3;
+  optional string event_id = 4;
+  optional string authenticated_at = 5;
+  optional string contact_key_id = 6;
+  bytes binding_digest = 7;
+  bytes recipient_commitment = 8;
+  bytes recovery_locator = 9;
+}
+message HistoricalNoticeContactResponse {
+  optional string request_nonce = 1;
+  optional string issuer = 2;
+  optional string event_id = 3;
+  optional string authenticated_at = 4;
+  optional string contact_key_id = 5;
+  bytes binding_digest = 6;
+  bytes recipient_commitment = 7;
+  oneof outcome {
+    VerifiedHistoricalNoticeContact verified = 8;
+    HistoricalNoticeContactRejection rejected = 9;
+  }
+}
+message VerifiedHistoricalNoticeContact {
+  optional string canonical_email = 1;
+  optional bool verified = 2;
+  optional string observed_at = 3;
+  optional string valid_until = 4;
+}
+message HistoricalNoticeContactRejection {
+  optional HistoricalNoticeContactRejectionCode code = 1;
+}
+enum HistoricalNoticeContactRejectionCode {
+  HISTORICAL_NOTICE_CONTACT_REJECTION_UNSPECIFIED = 0;
+  INELIGIBLE_AT_EVENT = 1;
+  CONTACT_CHANGED_OR_BINDING_MISMATCH = 2;
+  CONTACT_UNVERIFIED = 3;
+  CONTACT_MISSING = 4;
+  CONTACT_INVALID = 5;
+  SUBJECT_DISABLED = 6;
+  SUBJECT_MISSING = 7;
+  SOURCE_DISABLED = 8;
+  EVENT_EXPIRED = 9;
+}

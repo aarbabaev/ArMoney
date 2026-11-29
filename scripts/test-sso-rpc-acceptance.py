@@ -23,6 +23,28 @@ SPEC.loader.exec_module(R)
 
 @unittest.skipUnless(os.name == 'posix', 'private POSIX fixture custody is required')
 class ManifestTests(unittest.TestCase):
+    def test_generated_historical_manifest_refuses_fake_peer_or_managed_authority(self):
+        spec=importlib.util.spec_from_file_location('historical_fixture_generator',ROOT/'sso-service/provider/rpc-acceptance/generate-fixture.py')
+        generator=importlib.util.module_from_spec(spec);spec.loader.exec_module(generator)
+        receipt={'version':1,'source_revision':'c'*40,'source_archive_sha256':'b'*64,
+            'roles':{role:{'id':'sha256:'+'a'*64,'source_sha256':'b'*64} for role in generator.BUILT}}
+        output=generator.material(receipt,historical=True)
+        manifest=generator.strict(output['manifest.json'])
+        with tempfile.TemporaryDirectory() as directory,patch.object(R.subprocess,'Popen') as process:
+            root=Path(directory);root.chmod(0o700)
+            for entries in manifest['inject'].values():
+                for source in entries.values():output.setdefault(source,b'public synthetic file fixture only')
+            for name,body in output.items():
+                path=root/name;path.write_bytes(body);path.chmod(0o600)
+            self.assertEqual(R.parse_manifest(root/'manifest.json')['historical'],{'configuration':'historical.json'})
+            provider=generator.environment(output['sso.env']);provider['AUTH_PRIMARY_GRPC_TARGET']='auth-service:9090'
+            (root/'sso.env').write_bytes(generator.B.env_bytes(provider))
+            with self.assertRaises(R.Refused):R.parse_manifest(root/'manifest.json')
+            (root/'sso.env').write_bytes(output['sso.env'])
+            auth=generator.environment(output['auth.env']);auth['ARMONEY_SSO_MANAGED_PAIRS']='[]'
+            (root/'auth.env').write_bytes(generator.B.env_bytes(auth))
+            with self.assertRaises(R.Refused):R.parse_manifest(root/'manifest.json')
+            process.assert_not_called()
     def fixture(self, root):
         os.chmod(root, 0o700)
         passwords = ('RPC_TLS_TRUSTSTORE_PASSWORD=synthetic-trust\n'
@@ -315,6 +337,39 @@ class KeycloakImporterTests(unittest.TestCase):
 
 
 class InjectionDiagnosticsTests(unittest.TestCase):
+    def test_execute_releases_injected_secondary_only_in_historical_before_readiness(self):
+        class StopBeforeBusinessWitness(Exception):pass
+        for historical in (False,True):
+            with self.subTest(historical=historical):
+                runner=R.Runner.__new__(R.Runner)
+                runner.data={'images':{'SSO':'sha256:'+'a'*64},'built_sources':{},
+                    'inject':{service:{} for service in (R.HISTORICAL_SERVICES if historical else R.SERVICES)}}
+                if historical:runner.data['historical']={'configuration':'historical.json'}
+                runner.compose=['docker','compose'];runner.project='synthetic-sequencing-only';runner.cases=[]
+                runner.historical_started=R.time.monotonic();runner.historical_epoch=1234567890123
+                events=[];injected=set();released=set()
+                def io(arguments,**kwargs):
+                    events.append(('io',tuple(arguments)))
+                    return b'sha256:'+b'a'*64 if arguments[:3]==['docker','image','inspect'] else b''
+                def inject(service,entries):injected.add(service);events.append(('inject',service))
+                def release(service):
+                    self.assertIn(service,injected)
+                    released.add(service);events.append(('release',service))
+                    if service=='rpc-probe':raise StopBeforeBusinessWitness()
+                def ready(url,*unused):
+                    events.append(('ready',url))
+                    if url=='http://auth-secondary:8080/health/ready':
+                        self.assertIn('auth-secondary',released)
+                        raise StopBeforeBusinessWitness()
+                runner.call=io;runner.inject=inject;runner.release=release;runner.ready=ready
+                runner.wait_for_injection=Mock();runner.source=Mock();runner.tools=Mock()
+                with patch.object(R,'verify_source'),self.assertRaises(StopBeforeBusinessWitness):runner.execute()
+                if historical:
+                    self.assertLess(events.index(('inject','auth-secondary')),events.index(('release','auth-secondary')))
+                    self.assertLess(events.index(('release','auth-secondary')),events.index(('ready','http://auth-secondary:8080/health/ready')))
+                else:
+                    self.assertNotIn('auth-secondary',released)
+                    self.assertFalse(any(event==('ready','http://auth-secondary:8080/health/ready') for event in events))
     def test_actual_failed_process_retains_only_closed_service_operation_and_category(self):
         import sys
         runner=R.Runner.__new__(R.Runner);runner.manual=None;runner.environment=dict(os.environ)
@@ -486,6 +541,21 @@ class FailedChildEvidenceGuards(unittest.TestCase):
         result=self.baseline();result.pop('pending');result.update(phase=phase,cases=list(R.PACKAGED_CASES[phase]),
             image_ids=self.context()['image_ids'],phase_cleanup_complete=True);return result
     def buffers(self,*rows):return ((b'\n'.join(json.dumps(row).encode() for row in rows)+b'\n'),b'')
+    def test_historical_receipt_requires_all_ten_cases_and_own_mode(self):
+        spec=importlib.util.spec_from_file_location('frozen_historical_witness',ROOT/'sso-service/provider/rpc-acceptance/historical-login-notice-witness.py')
+        witness=importlib.util.module_from_spec(spec);spec.loader.exec_module(witness)
+        context=dict(self.context(False),historical=True)
+        row=self.baseline();row.pop('pending')
+        row.update(phase='historical_login_notice',cases={case:'PASS_SCOPED' for case in witness.REQUIRED+witness.OPTIONAL},
+            image_ids=context['image_ids'],phase_cleanup_complete=True)
+        self.assertEqual(R.validated_success_receipts(self.buffers(row),context),[row])
+        self.assertEqual(R.validated_success_receipts(self.buffers(row),self.context(False)),[])
+        self.assertEqual(R.validated_success_receipts(self.buffers(self.baseline()),context),[])
+        for bad in (dict(row,cases={}),dict(row,phase_cleanup_complete=False),dict(row,github_ci_green=True)):
+            self.assertEqual(R.validated_success_receipts(self.buffers(bad),context),[])
+        partial=dict(row,cases=dict(row['cases']));partial['cases'][witness.OPTIONAL[-1]]='NOT_RUN'
+        self.assertEqual(R.validated_success_receipts(self.buffers(partial),context),[])
+        with self.assertRaises(Exception):R.validated_success_receipts((b'',b''),dict(context,packaged=True))
     def test_only_completed_source_bound_ordered_prefix_survives_later_failure(self):
         baseline=self.baseline();first=self.packaged('sso_packaged_setup')
         result=R.validated_success_receipts(self.buffers(baseline,first,{'phase':'sso_packaged_lifecycle','status':'not_verified','private':'PRIVATE_SENTINEL'}),self.context())

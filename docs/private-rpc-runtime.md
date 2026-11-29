@@ -184,6 +184,22 @@ It cannot turn a nonzero child exit, incomplete phase or unverified cleanup into
 success. Source tests and driver compilation do not establish that these runtime
 cases passed; packaged execution and deployment remain separate gates.
 
+`-Mode Historical` is a separate disposable proof for historical login notices.
+It requires ten explicit outcomes, including real stock provider verification,
+Auth session/intent activation and verified SMTP, recovery after an observed
+SMTP refusal and restart, contact revocation, policy removal after code issuance,
+and an unselected stock form-post redirect. Its 1200-second phase includes setup
+and retains the original clock across restarts; the 1500-second parent budget
+also covers private generation and cleanup. It does not claim Baseline or
+Packaged coverage. All ten cases, exact source/images and cleanup must pass;
+unexecuted cases and preserved failure evidence cannot make the proof green.
+
+Historical evidence uses an additional test-only controller class family. Both
+builders require exactly eight named fixture families, including Historical,
+and reject missing or unexpected families. None belongs in the normal Auth
+artifact. The protected controller's immutable scope and observed token bindings
+only read evidence; they cannot insert candidates, grant sessions or verify email.
+
 ## Scoped generator verification
 
 The external generator passed a network-isolated ephemeral proof for all eight

@@ -12,6 +12,35 @@ SPEC.loader.exec_module(G)
 
 
 class BundleTests(unittest.TestCase):
+    def test_historical_mode_uses_actual_auth_and_independent_notice_authorities(self):
+        output=G.material(self.receipts(),historical=True)
+        manifest=G.strict(output['manifest.json'])
+        self.assertEqual(manifest['historical'],{'configuration':'historical.json'})
+        self.assertNotIn('packaged_victim',manifest)
+        auth=G.environment(output['auth.env']);provider=G.environment(output['sso.env'])
+        controller=G.environment(output['controller.env'])
+        self.assertEqual(provider['AUTH_PRIMARY_GRPC_TARGET'],'auth-backend:9090')
+        self.assertEqual(provider['ARMONEY_HISTORICAL_LOGIN_NOTICE_ENABLED'],'true')
+        self.assertEqual(auth['AUTH_HISTORICAL_LOGIN_NOTIFICATIONS_ENABLED'],'true')
+        for flag in ('AUTH_MANAGED_BANKING_ENABLED','AUTH_SSO_CODE_INTENT_STAGE_ENABLED','AUTH_SSO_CODE_INTENT_CONFIRMATION_ENABLED'):
+            self.assertEqual(auth[flag],'false')
+        for flag in ('ARMONEY_LOGIN_PROOF_ENABLED','ARMONEY_VERIFICATION_ENABLED','ARMONEY_CODE_SESSION_OBSERVATION_ENABLED'):
+            self.assertEqual(provider[flag],'false')
+        self.assertEqual(controller['AUTH_PRODUCTION_ACCEPTANCE_HISTORICAL_NOTICE_ENABLED'],'true')
+        secrets=[auth['AUTH_HISTORICAL_NOTICE_CURRENT_KEY'],provider['ARMONEY_NOTICE_CONTACT_CURRENT_KEY'],
+            provider['SSO_TO_AUTH_NOTICE_CANDIDATE_KEY'],provider['AUTH_TO_SSO_NOTICE_CONTACT_KEY']]
+        self.assertEqual(len(set(secrets)),4)
+        self.assertEqual(G.strict(provider['ARMONEY_HISTORICAL_NOTICE_SOURCES'])[0]['purpose'],'LEGACY_STOCK')
+        self.assertEqual(controller['INTERNAL_GRPC_ENABLED'],'true')
+        for role in (auth,controller):
+            self.assertFalse(set(role).intersection(('ARMONEY_SSO_MANAGED_PAIRS','ARMONEY_SSO_LEGACY_PAIRS','AUTH_MANAGED_BANKING_KEY_ID','AUTH_MANAGED_BANKING_KEY','AUTH_MANAGED_BANKING_PREVIOUS_KEYS')))
+        edge=output['Caddyfile'].decode('ascii')
+        for operation in ('bind','observe-token','outcomes'):
+            self.assertIn('handle /fixture/historical-login-notice/v1/'+operation+' {',edge)
+        self.assertNotIn('handle /fixture/historical-login-notice/*',edge)
+        self.assertNotIn('/fixture/historical-login-notice/',G.material(self.receipts())['Caddyfile'].decode('ascii'))
+        self.assertNotIn('historical',G.strict(G.material(self.receipts())['manifest.json']))
+        with self.assertRaises(ValueError):G.material(self.receipts(),historical=True,packaged_tls=True)
     def test_packaged_tls_is_explicit_and_never_injects_private_ca(self):
         ordinary=G.material(self.receipts())
         self.assertNotIn('packaged_tls_modes',G.strict(ordinary['manifest.json']))

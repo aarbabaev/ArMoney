@@ -39,6 +39,12 @@ class ManualAdmissionTests(unittest.TestCase):
         for badmode in ('','baseline','Packaged --extra'):
             bad=copy.deepcopy(args);bad[1]['SSO_PROOF_MODE']=badmode
             with self.assertRaises(M.Refused):M.validate(*bad,True,now=1000)
+    def test_historical_is_bound_to_distinct_custody_purpose(self):
+        args=list(self.fixture());args[0].update(mode='Historical',purpose='historical-login-notice-sso');args[1]['SSO_PROOF_MODE']='Historical'
+        M.validate(*args,True,now=1000)
+        for envmode,purpose in [('Baseline','historical-login-notice-sso'),('Packaged','historical-login-notice-sso'),('Historical','baseline-sso-rpc'),('Historical','packaged-sso-rpc')]:
+            bad=copy.deepcopy(args);bad[1]['SSO_PROOF_MODE']=envmode;bad[0]['purpose']=purpose
+            with self.assertRaises(M.Refused):M.validate(*bad,True,now=1000)
     def test_complete_manual_custody_accepts_without_actions_identity(self):
         data, env, root, source, info = self.fixture()
         self.assertEqual(M.validate(data, env, root, source, info, True, now=1000), data)
@@ -86,10 +92,10 @@ class ManualAdmissionTests(unittest.TestCase):
         self.assertNotRegex(compose, r'(?m)^\s*(ports|external):')
         self.assertIn('network_mode: service:daemon', compose)
 
-    def test_builder_controller_allowlist_has_exact_six_families(self):
+    def test_builder_controller_allowlist_has_exact_eight_families(self):
         builder = (ROOT / 'sso-service/provider/rpc-acceptance/build-manual.py').read_text()
-        self.assertIn("FAMILIES = ('Main', 'Controller', 'Delivery', 'Evidence', 'Policy', 'Transport', 'Migration')", builder)
-        self.assertIn('ProductionProviderAcceptance(Main|Controller|Delivery|Evidence|Policy|Transport|Migration)', builder)
+        self.assertIn("FAMILIES = ('Main', 'Controller', 'Delivery', 'Evidence', 'Policy', 'Transport', 'Migration', 'Historical')", builder)
+        self.assertIn('ProductionProviderAcceptance(Main|Controller|Delivery|Evidence|Policy|Transport|Migration|Historical)', builder)
         self.assertIn("'io.armoney.source.revision='", builder)
         self.assertIn("'io.armoney.source.sha256='", builder)
         self.assertNotIn('GITHUB_ACTIONS', builder)

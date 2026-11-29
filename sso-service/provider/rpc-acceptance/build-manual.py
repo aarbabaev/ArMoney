@@ -25,7 +25,7 @@ def module(name, filename):
 R = module('sso_runtime_guard', 'run-acceptance.py')
 M = module('sso_manual_guard', 'manual-custody.py')
 MAINS = {'AUTH': 'auth-service', 'USER': 'user-service', 'GATEWAY': 'app-gateway', 'SMS': 'sms-sandbox'}
-FAMILIES = ('Main', 'Controller', 'Delivery', 'Evidence', 'Policy', 'Transport', 'Migration')
+FAMILIES = ('Main', 'Controller', 'Delivery', 'Evidence', 'Policy', 'Transport', 'Migration', 'Historical')
 phase = 'admission'
 role = 'NONE'
 operation = 'admission'
@@ -47,7 +47,7 @@ def failed(error):
     metadata = error.metadata if isinstance(error, R.CommandFailure) else {}
     safe = {key: metadata[key] for key in ('exit_code', 'timeout', 'output_overflow', 'incomplete_stream', 'build_failure_category', 'build_failure_stage', 'child_receipts','validated_success_receipts') if key in metadata}
     safe['exception_class'] = type(error).__name__ if type(error).__module__ in ('builtins', R.__name__) else 'OtherException'
-    result.update(status='not_verified',cleanup_verified=False,baseline_verified=False,packaged_verified=False,whole_issue_complete=False,phase=phase, role=role, operation=operation, failure=safe)
+    result.update(status='not_verified',cleanup_verified=False,baseline_verified=False,packaged_verified=False,historical_verified=False,whole_issue_complete=False,phase=phase, role=role, operation=operation, failure=safe)
     if report is not None:
         report.write_text(json.dumps(result, separators=(',', ':')))
         report.chmod(0o600)
@@ -56,6 +56,16 @@ def failed(error):
 
 def need(value):
     R.require(value)
+
+
+def controller_fixture_classes(source):
+    families=('Main','Controller','Delivery','Evidence','Policy','Transport','Migration','Historical')
+    pattern=r'ProductionProviderAcceptance(Main|Controller|Delivery|Evidence|Policy|Transport|Migration|Historical)(\$[^/]+)?\.class'
+    paths=sorted(source.glob('ProductionProviderAcceptance*.class'))
+    for family in families:need((source/('ProductionProviderAcceptance'+family+'.class')).is_file())
+    for path in paths:
+        need(re.fullmatch(pattern,path.name) is not None and path.is_file() and not path.is_symlink() and path.stat().st_nlink==1)
+    return paths
 
 
 def copy_tree(source, destination):
@@ -88,12 +98,24 @@ def check_source(expected):
 
 PACKAGED_PHASES=('sso_packaged_setup','sso_packaged_lifecycle','sso_packaged_natural_expiry','sso_packaged_removal')
 
+HISTORICAL_CASES=('historical_verified_starttls','historical_repeated_concurrent_exchange_dedup',
+    'historical_new_password_event','historical_refresh_cookie_exclusion','historical_smtp_restart_logout_recovery',
+    'historical_contact_changed_fail_closed','historical_contact_unverified_fail_closed','historical_initially_unverified_exclusion',
+    'historical_policy_removal_after_code_fail_closed','historical_unselected_redirect_stock_compatibility')
+
+def validate_historical_receipt(row,context):
+    need(context.get('historical') is True and context.get('packaged') is False)
+    need(type(row) is dict and set(row)=={'phase','status','cases','whole_issue_complete','execution_kind','github_ci_green','source_revision','source_archive_sha256','image_ids','phase_cleanup_complete'})
+    need(row['phase']=='historical_login_notice' and row['status']=='scoped_passed' and row['whole_issue_complete'] is False and row['github_ci_green'] is False and row['phase_cleanup_complete'] is True)
+    need(all(row[key]==context[key] for key in ('execution_kind','source_revision','source_archive_sha256','image_ids')))
+    need(type(row['cases']) is dict and set(row['cases'])==set(HISTORICAL_CASES) and all(status=='PASS_SCOPED' for status in row['cases'].values()))
+
 def acceptance_arguments(mode,receipt_path,distribution):
     need(mode in M.MODES)
-    return ['bash','scripts/run-sso-rpc-acceptance.sh',str(receipt_path),str(distribution)]+(['--packaged'] if mode=='Packaged' else [])
+    return ['bash','scripts/run-sso-rpc-acceptance.sh',str(receipt_path),str(distribution)]+(['--packaged'] if mode=='Packaged' else ['--historical'] if mode=='Historical' else [])
 
 def validate_acceptance(raw,context):
-    expected=['sso_rpc_acceptance']+(list(PACKAGED_PHASES) if context['packaged'] else [])
+    expected=['historical_login_notice'] if context.get('historical',False) else ['sso_rpc_acceptance']+(list(PACKAGED_PHASES) if context['packaged'] else [])
     observed=[]
     for line in raw.splitlines():
         need(len(line)<=8192)
@@ -101,12 +123,13 @@ def validate_acceptance(raw,context):
         except (ValueError,TypeError):continue
         if type(row) is not dict:continue
         phase=row.get('phase')
-        if type(phase) is str and (phase.startswith('sso_') or phase=='rpc_acceptance_wrapper'):
+        if type(phase) is str and (phase.startswith(('sso_','historical_')) or phase in ('rpc_acceptance_wrapper','historical_login_notice')):
             observed.append(phase)
             need(row.get('status')=='scoped_passed')
     need(observed==expected)
     records=R.validated_success_receipts([raw,b''],context)
     need([row['phase'] for row in records]==expected)
+    if context.get('historical',False):validate_historical_receipt(records[0],context)
     return records
 
 def run():
@@ -121,7 +144,7 @@ def run():
     custody = M.admit(M.FILE, os.environ, ROOT, source, initial=True)
     revision, archive = source
     mode=custody['mode']
-    result.update(mode=mode,purpose=custody['purpose'],whole_issue_complete=False,baseline_verified=False,packaged_verified=False,source_revision=revision, source_archive_sha256=archive)
+    result.update(mode=mode,purpose=custody['purpose'],whole_issue_complete=False,baseline_verified=False,packaged_verified=False,historical_verified=False,source_revision=revision, source_archive_sha256=archive)
     scaffold = {'source_revision': revision, 'source_archive_sha256': archive, 'images': {}, 'environments': {}}
     executor = R.Runner(scaffold, Path('/work'), custody)
     command = executor.call
@@ -183,14 +206,7 @@ def run():
         classes = context / 'classes/com/arman/bank/authservice/infrastructure'
         classes.mkdir(mode=0o700, parents=True)
         source_classes = ROOT / 'auth-service/build/classes/java/test/com/arman/bank/authservice/infrastructure'
-        for family in FAMILIES:
-            need((source_classes / ('ProductionProviderAcceptance' + family + '.class')).is_file())
-        for path in source_classes.glob('ProductionProviderAcceptance*.class'):
-            if re.fullmatch(r'ProductionProviderAcceptance(Main|Controller|Delivery|Evidence|Policy|Transport|Migration)(\$[^/]+)?\.class', path.name):
-                need(path.is_file() and not path.is_symlink() and path.stat().st_nlink == 1)
-                shutil.copyfile(path, classes / path.name)
-        need(all(re.fullmatch(r'ProductionProviderAcceptance(Main|Controller|Delivery|Evidence|Policy|Transport|Migration)(\$[^/]+)?\.class', path.name)
-            for path in classes.iterdir()))
+        for path in controller_fixture_classes(source_classes):shutil.copyfile(path,classes/path.name)
         copy_tree(ROOT / 'auth-service/build/install/auth-service/lib', context / 'lib')
         shutil.copyfile(ROOT / 'infra/runtime/java-security.properties', context / 'java-security.properties')
         (context / '.dockerignore').write_text('**\n!Dockerfile\n!classes/\n!classes/**\n!lib/\n!lib/**\n!java-security.properties\n')
@@ -216,14 +232,15 @@ def run():
         checkpoint('acceptance', 'NONE', 'run_acceptance')
         distribution = HERE / 'build/install/armoney-sso-rpc-acceptance'
         context={'source_revision':revision,'source_archive_sha256':archive,'execution_kind':'manual-owned-dind','image_ids':dict(images),'packaged':mode=='Packaged'}
+        if mode=='Historical':context['historical']=True
         # The existing bounded child collector retains only validated closed public
         # receipts on failure, never transient stdout or private configuration.
-        raw = command(acceptance_arguments(mode,receipt_path,distribution), timeout=6000 if mode=='Packaged' else 1800, child_diagnostics=True, success_context=context)
+        raw = command(acceptance_arguments(mode,receipt_path,distribution), timeout=6000 if mode=='Packaged' else 1500 if mode=='Historical' else 1800, child_diagnostics=True, success_context=context)
         accepted=validate_acceptance(raw,context)
-        result.update(phase='complete',status='packaged_scoped_passed' if mode=='Packaged' else 'scoped_passed',cleanup_verified=True,
-            baseline_verified=True,packaged_verified=mode=='Packaged',acceptance=accepted[0],packaged_acceptance=accepted[1:])
+        result.update(phase='complete',status='packaged_scoped_passed' if mode=='Packaged' else 'historical_scoped_passed' if mode=='Historical' else 'scoped_passed',cleanup_verified=True,
+            baseline_verified=mode!='Historical',packaged_verified=mode=='Packaged',historical_verified=mode=='Historical',acceptance=None if mode=='Historical' else accepted[0],packaged_acceptance=accepted[1:] if mode=='Packaged' else [],historical_acceptance=accepted[0] if mode=='Historical' else None)
         report.write_text(json.dumps(result, separators=(',', ':')))
-    print(json.dumps({'mode':mode,'execution_kind': 'manual-owned-dind', 'status': 'packaged_scoped_passed' if mode=='Packaged' else 'scoped_passed', 'source_revision': revision,
+    print(json.dumps({'mode':mode,'execution_kind': 'manual-owned-dind', 'status': 'packaged_scoped_passed' if mode=='Packaged' else 'historical_scoped_passed' if mode=='Historical' else 'scoped_passed', 'source_revision': revision,
         'source_archive_sha256': archive, 'github_ci_green': False}, separators=(',', ':')))
 
 
