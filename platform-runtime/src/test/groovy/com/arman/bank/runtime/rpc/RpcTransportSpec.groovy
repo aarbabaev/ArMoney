@@ -15,6 +15,7 @@ import java.nio.file.Path
 import java.time.Duration
 import java.util.concurrent.*
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 /** Real ephemeral Netty mTLS, never the persistent banking stack. */
@@ -491,6 +492,187 @@ class RpcTransportSpec extends Specification {
         expired.status.code == Status.Code.DEADLINE_EXCEEDED
         cleanup:
         pending?.each { it.cancel(true) }
+    }
+
+    def 'blocked synchronous handlers retain capacity after #termination until their callbacks return'() {
+        given:
+        def entered = new CountDownLatch(16)
+        def release = new CountDownLatch(1)
+        def returned = new CountDownLatch(16)
+        def extraEntered = new AtomicBoolean()
+        start({ value, observer ->
+            if (value[0] == 1) {
+                entered.countDown()
+                try { assert release.await(15, TimeUnit.SECONDS) }
+                finally { returned.countDown() }
+            } else {
+                if (value[0] == 2) extraEntered.set(true)
+                observer.onNext(value); observer.onCompleted()
+            }
+        })
+        assert call() == ([7] as byte[]) // Complete TLS setup before the bounded batch.
+        def pending = (1..16).collect {
+            ClientCalls.futureUnaryCall(client.channel().newCall(ECHO,
+                CallOptions.DEFAULT.withDeadlineAfter(termination == 'cancellation' ? 10 : 3, TimeUnit.SECONDS)), [1] as byte[])
+        }
+        assert entered.await(2, TimeUnit.SECONDS)
+
+        when:
+        if (termination == 'cancellation') pending.each { assert it.cancel(true) }
+        else pending.each {
+            try { it.get(5, TimeUnit.SECONDS); assert false }
+            catch (ExecutionException expired) {
+                assert Status.fromThrowable(expired.cause).code == Status.Code.DEADLINE_EXCEEDED
+            }
+        }
+        // Give the transport cancellation/deadline callbacks time to run; the
+        // application callbacks deliberately remain blocked throughout.
+        Thread.sleep(100)
+        call(client.channel(), [2] as byte[])
+        then:
+        def saturated = thrown(StatusRuntimeException)
+        saturated.status.code == Status.Code.RESOURCE_EXHAUSTED
+        !extraEntered.get()
+        returned.count == 16
+
+        when:
+        release.countDown()
+        assert returned.await(3, TimeUnit.SECONDS)
+        boolean recovered = false
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+        while (!recovered && System.nanoTime() < until) {
+            try { recovered = call(client.channel(), [2] as byte[]) == ([2] as byte[]) }
+            catch (StatusRuntimeException unavailable) {
+                assert unavailable.status.code == Status.Code.RESOURCE_EXHAUSTED
+                Thread.sleep(10)
+            }
+        }
+        then:
+        recovered
+        extraEntered.get()
+
+        cleanup:
+        release.countDown()
+        pending?.each { it.cancel(true) }
+
+        where:
+        termination << ['cancellation', 'deadline']
+    }
+
+    def 'terminal cleanup is forwarded once after response close or deadline close for #termination'() {
+        given:
+        def terminalEntered = new CountDownLatch(16)
+        def releaseCleanup = new CountDownLatch(1)
+        def terminalReturned = new CountDownLatch(16)
+        def completes = new AtomicInteger()
+        def cancels = new AtomicInteger()
+        def handler = ServerCalls.asyncUnaryCall({ byte[] value, StreamObserver<byte[]> observer ->
+            if (value[0] != 1 || termination == 'response') {
+                observer.onNext(value); observer.onCompleted()
+            }
+        } as ServerCalls.UnaryMethod<byte[], byte[]>)
+        ServerCallHandler<byte[], byte[]> instrumented = { ServerCall<byte[], byte[]> serverCall, Metadata headers ->
+            def delegate = handler.startCall(serverCall, headers)
+            new ForwardingServerCallListener.SimpleForwardingServerCallListener<byte[]>(delegate) {
+                private void cleanup(boolean cancelled) {
+                    if (cancelled) cancels.incrementAndGet()
+                    else completes.incrementAndGet()
+                    terminalEntered.countDown()
+                    try { assert releaseCleanup.await(15, TimeUnit.SECONDS) }
+                    finally { terminalReturned.countDown() }
+                }
+                @Override void onCancel() { try { super.onCancel() } finally { cleanup(true) } }
+                @Override void onComplete() { try { super.onComplete() } finally { cleanup(false) } }
+            }
+        } as ServerCallHandler<byte[], byte[]>
+        BindableService service = { -> ServerServiceDefinition.builder('test.Transport').addMethod(ECHO, instrumented).build() } as BindableService
+        host = RpcServerHost.start(config('server.p12', [INTERNAL_GRPC_PORT: RpcTestCertificates.availablePort().toString()]), { true }, [service])
+        client = RpcChannels.open(config('client.p12'), new RpcEndpoint('localhost', host.port()))
+        def pending = (1..16).collect {
+            ClientCalls.futureUnaryCall(client.channel().newCall(ECHO,
+                CallOptions.DEFAULT.withDeadlineAfter(3, TimeUnit.SECONDS)), [1] as byte[])
+        }
+
+        expect:
+        terminalEntered.await(6, TimeUnit.SECONDS)
+        completes.get() == (termination == 'response' ? 16 : 0)
+        cancels.get() == (termination == 'deadline' ? 16 : 0)
+        terminalReturned.count == 16
+
+        when:
+        call()
+        then:
+        def saturated = thrown(StatusRuntimeException)
+        saturated.status.code == Status.Code.RESOURCE_EXHAUSTED
+
+        when:
+        releaseCleanup.countDown()
+        assert terminalReturned.await(3, TimeUnit.SECONDS)
+        boolean recovered = false
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+        while (!recovered && System.nanoTime() < until) {
+            try { recovered = call() == ([7] as byte[]) }
+            catch (StatusRuntimeException unavailable) {
+                assert unavailable.status.code == Status.Code.RESOURCE_EXHAUSTED
+                Thread.sleep(10)
+            }
+        }
+        then:
+        recovered
+
+        cleanup:
+        releaseCleanup.countDown()
+        pending?.each { it.cancel(true) }
+
+        where:
+        termination << ['response', 'deadline']
+    }
+
+    def 'startCall errors propagate without leaking capacity when no listener was returned'() {
+        given:
+        // Exercise the interceptor synchronously: a real network deliberately
+        // dispatches Errors to an uncaught-exception handler on another thread.
+        def timer = Executors.newSingleThreadScheduledExecutor()
+        def constructor = Class.forName('com.arman.bank.runtime.rpc.RpcServerHost$Guard')
+            .getDeclaredConstructor(Map, ScheduledExecutorService)
+        constructor.accessible = true
+        ServerInterceptor guard = constructor.newInstance([(ECHO.fullMethodName): RpcMethodPolicy.core(KEY)], timer) as ServerInterceptor
+        def session = Stub(javax.net.ssl.SSLSession) {
+            getPeerCertificates() >> ([Stub(java.security.cert.Certificate)] as java.security.cert.Certificate[])
+        }
+        def attributes = Attributes.newBuilder().set(Grpc.TRANSPORT_ATTR_SSL_SESSION, session).build()
+        def serverCall = Stub(ServerCall) {
+            getMethodDescriptor() >> ECHO
+            getAttributes() >> attributes
+        }
+        def headers = new Metadata(); headers.put(RpcMetadata.KEY, KEY)
+        def failure = new AssertionError((Object) 'synthetic transport fixture')
+        ServerCallHandler failing = { call, metadata -> throw failure } as ServerCallHandler
+        def admitted = new AtomicBoolean()
+        ServerCallHandler valid = { call, metadata ->
+            admitted.set(true)
+            new ServerCall.Listener<byte[]>() {}
+        } as ServerCallHandler
+
+        when:
+        16.times {
+            try { guard.interceptCall(serverCall, headers, failing); assert false }
+            catch (AssertionError propagated) { assert propagated.is(failure) }
+        }
+        def listener = guard.interceptCall(serverCall, headers, valid)
+        then:
+        admitted.get()
+
+        when:
+        listener.onComplete()
+        admitted.set(false)
+        def recovered = guard.interceptCall(serverCall, headers, valid)
+        then:
+        admitted.get()
+
+        cleanup:
+        recovered?.onComplete()
+        timer.shutdownNow()
     }
 
     def 'outbound and listener flags are independent and disabled config reads no secrets'() {

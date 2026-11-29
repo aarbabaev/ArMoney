@@ -6,9 +6,11 @@ callers are implemented. Named purpose-credential policies, User/Auth migration
 servers, Assistant/Gateway transport and provider observation adapters have
 scoped local checks. Their final integration remains pending; default callers
 remain HTTP. Dedicated enrollment/proof/code-intent servers and provider callers
-have scoped local checks; remaining Auth outbound clients are under implementation.
-Discovery and replicated
-deployment for #34 remain planned; no deployment is asserted here.
+have scoped local checks. Auth outbound adapters and the #34 discovery/replicated
+runtime are implemented opt-in candidates; their integrated runtime acceptance,
+required CI and deployment remain pending. See
+[ADR 0066](0066-replicated-gateway-admission-and-readiness.md) for the replicated
+topology and its limits.
 
 ## Decision and ownership
 
@@ -34,6 +36,9 @@ that credential. Fixed service-specific `*_GRPC_TARGET=host:port` values are
 required for enabled callers, with no HTTP fallback after dispatch. No private
 listener is published to the host. The implementation limits requests to 4 KiB,
 responses to 128 KiB, metadata to 16 KiB and concurrent handlers to sixteen.
+An admitted call retains its capacity until synchronous adapter work and its
+terminal listener cleanup return, including after transport cancellation or a
+deadline. Closing the transport alone does not free a still-executing handler.
 Bearer metadata permits the existing 8,192-character provider token plus its
 seven-character prefix. Synthetic TLS test fixtures are excluded from normal
 runtime artifacts.

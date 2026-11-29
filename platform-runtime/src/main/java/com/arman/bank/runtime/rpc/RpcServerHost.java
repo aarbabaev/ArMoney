@@ -137,24 +137,24 @@ public final class RpcServerHost implements AutoCloseable {
                 call.close(Status.RESOURCE_EXHAUSTED.withDescription("Private RPC capacity exhausted"), new Metadata());
                 return new ServerCall.Listener<>() {};
             }
-            AtomicBoolean released = new AtomicBoolean(), finished = new AtomicBoolean();
-            Runnable release = () -> { if (released.compareAndSet(false, true)) permits.release(); };
+            // startCall itself may execute adapter work before returning a listener.
+            var capacity = new CallCapacity(permits);
             var context = Context.current().withValue(RpcIdentity.CURRENT, identity)
                 .withValue(RpcPrincipal.CURRENT, policy.core() ? null : principal)
                 .withDeadlineAfter(policy.cap().toNanos(), TimeUnit.NANOSECONDS, timer);
             ServerCall<Q, A> guarded = new ForwardingServerCall.SimpleForwardingServerCall<>(call) {
                 @Override public void close(Status status, Metadata trailers) {
-                    if (finished.compareAndSet(false, true)) {
+                    if (capacity.finish()) {
                         try {
                             Status safe = status;
                             if (status.getCode() == Status.Code.UNKNOWN || status.getCode() == Status.Code.INTERNAL)
                                 safe = Status.INTERNAL.withDescription("Private RPC failed");
                             super.close(safe, trailers);
-                        } finally { release.run(); context.cancel(null); }
+                        } finally { context.cancel(null); }
                     }
                 }
                 @Override public void sendMessage(A message) {
-                    if (finished.get()) return;
+                    if (capacity.finished()) return;
                     if (!RpcLimits.fits(call.getMethodDescriptor().getResponseMarshaller(), message, policy.responseBytes())) {
                         close(Status.RESOURCE_EXHAUSTED.withDescription("Private RPC response exceeds limit"), new Metadata()); return;
                     }
@@ -162,40 +162,90 @@ public final class RpcServerHost implements AutoCloseable {
                 }
             };
             context.addListener(cancelled -> {
-                if (!finished.get()) guarded.close(Status.DEADLINE_EXCEEDED.withDescription("Private RPC deadline expired"), new Metadata());
+                if (!capacity.finished()) guarded.close(Status.DEADLINE_EXCEEDED.withDescription("Private RPC deadline expired"), new Metadata());
             }, Runnable::run);
+            boolean listenerCreated = false;
             try {
                 var listener = Contexts.interceptCall(context, guarded, headers, next);
+                listenerCreated = true;
                 return new ForwardingServerCallListener.SimpleForwardingServerCallListener<>(listener) {
-                    private void invoke(Runnable action) {
-                        try { action.run(); }
+                    private void invoke(Runnable action) { invoke(action, false); }
+                    private void invoke(Runnable action, boolean terminal) {
+                        if (!(terminal ? capacity.enterTerminal() : capacity.enter())) return;
+                        try {
+                            action.run();
+                        }
                         catch (RuntimeException unexpected) {
                             Status status = Status.fromThrowable(unexpected);
                             guarded.close(status.getCode() == Status.Code.UNKNOWN ? Status.INTERNAL
                                 : Status.fromCode(status.getCode()).withDescription("Private RPC rejected"), new Metadata());
+                        } finally {
+                            if (terminal) context.cancel(null);
+                            capacity.exit();
                         }
                     }
                     @Override public void onMessage(Q message) {
-                        if (finished.get()) return;
+                        if (capacity.finished()) return;
                         if (!RpcLimits.fits(call.getMethodDescriptor().getRequestMarshaller(), message, policy.requestBytes())) {
                             guarded.close(Status.RESOURCE_EXHAUSTED.withDescription("Private RPC request exceeds limit"), new Metadata()); return;
                         }
                         invoke(() -> super.onMessage(message));
                     }
-                    @Override public void onHalfClose() { if (!finished.get()) invoke(super::onHalfClose); }
-                    @Override public void onReady() { if (!finished.get()) invoke(super::onReady); }
+                    @Override public void onHalfClose() { invoke(super::onHalfClose); }
+                    @Override public void onReady() { invoke(super::onReady); }
                     @Override public void onCancel() {
-                        try { invoke(super::onCancel); }
-                        finally { finished.set(true); release.run(); context.cancel(null); }
+                        invoke(super::onCancel, true);
                     }
                     @Override public void onComplete() {
-                        try { invoke(super::onComplete); }
-                        finally { finished.set(true); release.run(); context.cancel(null); }
+                        invoke(super::onComplete, true);
                     }
                 };
             } catch (RuntimeException unexpected) {
                 guarded.close(Status.INTERNAL.withDescription("Private RPC failed"), new Metadata());
                 return new ServerCall.Listener<>() {};
+            } finally {
+                if (!listenerCreated) capacity.abandonListener();
+                capacity.exit();
+            }
+        }
+    }
+
+    /** Closure and callback admission share a lock; executing work retains its permit. */
+    private static final class CallCapacity {
+        private final Semaphore permits;
+        private int executing = 1;
+        private boolean finished;
+        private boolean terminalSeen;
+        private boolean released;
+        CallCapacity(Semaphore permits) { this.permits = permits; }
+        synchronized boolean enter() {
+            if (finished) return false;
+            executing++;
+            return true;
+        }
+        synchronized boolean finished() { return finished; }
+        // gRPC delivers exactly one terminal event to a returned listener. It
+        // must still reach application cleanup after the response/deadline close.
+        synchronized boolean enterTerminal() {
+            if (terminalSeen) return false;
+            terminalSeen = true;
+            finished = true;
+            executing++;
+            return true;
+        }
+        // A failed startCall returned no listener to receive a terminal event.
+        synchronized void abandonListener() { finished = true; terminalSeen = true; }
+        synchronized boolean finish() {
+            if (finished) return false;
+            finished = true;
+            releaseIfIdle();
+            return true;
+        }
+        synchronized void exit() { executing--; releaseIfIdle(); }
+        private void releaseIfIdle() {
+            if (finished && terminalSeen && executing == 0 && !released) {
+                released = true;
+                permits.release();
             }
         }
     }
