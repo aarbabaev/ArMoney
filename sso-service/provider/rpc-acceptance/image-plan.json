@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "external_images": {
+    "POSTGRES": "postgres@sha256:ef257d85f76e48da1c64832459b59fcaba1a4dac97bf5d7450c77753542eee94",
+    "PYTHON": "python@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e",
+    "CADDY": "caddy@sha256:6aeddd44c3078b0f9a35206472a11420648a79c184603ef95957d0a20044cb2b"
+  },
+  "root_main_runtime_base": "eclipse-temurin@sha256:ccbad9e7cb84c27092b12c40a4143e5733e050db9c3784d84f632dcf423fb2ef",
+  "source_label": "io.armoney.source.sha256",
+  "root_built_roles": {
+    "SSO": "sso-service/Dockerfile",
+    "AUTH": "prechecked auth-service installDist; root minimal packaging",
+    "USER": "prechecked user-service installDist; root minimal packaging",
+    "GATEWAY": "prechecked app-gateway installDist; root minimal packaging",
+    "SMS": "prechecked sms-sandbox installDist; root minimal packaging",
+    "CONTROLLER": "auth-service/Dockerfile.production-provider-acceptance",
+    "DRIVER": "sso-service/provider/rpc-acceptance/Dockerfile"
+  }
+}

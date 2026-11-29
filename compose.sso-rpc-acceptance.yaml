@@ -1,0 +1,110 @@
+# Disposable RPC acceptance only. No host ports, host sockets, external networks or durable volumes.
+x-process: &process
+  init: true
+  restart: "no"
+  pull_policy: never
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs: ["/tmp:rw,nosuid,nodev,mode=1777,size=256m", "/run/armoney-rpc:rw,nosuid,nodev,uid=1000,gid=1000,mode=0700,size=16m"]
+  pids_limit: 256
+  networks: [rpc-acceptance]
+x-postgres: &postgres
+  <<: *process
+  image: ${RPC_ACCEPTANCE_POSTGRES_IMAGE:?Supply pinned disposable PostgreSQL image}
+  cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+  tmpfs: ["/tmp:rw,nosuid,nodev,mode=1777,size=64m", "/var/run/postgresql:rw,nosuid,nodev,mode=1777,size=16m", "/var/lib/postgresql/data:rw,nosuid,nodev,size=512m"]
+  healthcheck:
+    test: [CMD-SHELL, 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+    interval: 2s
+    timeout: 3s
+    retries: 40
+services:
+  auth-db:
+    <<: *postgres
+    env_file: ["${RPC_ACCEPTANCE_AUTH_DB_ENV:?Supply private Auth database configuration}"]
+  user-db:
+    <<: *postgres
+    env_file: ["${RPC_ACCEPTANCE_USER_DB_ENV:?Supply private User database configuration}"]
+  sso-db:
+    <<: *postgres
+    env_file: ["${RPC_ACCEPTANCE_SSO_DB_ENV:?Supply private Keycloak database configuration}"]
+  sso-prepare:
+    <<: *process
+    profiles: [prepare]
+    image: ${RPC_ACCEPTANCE_SSO_IMAGE:?Supply actual production provider image}
+    command: [start, --optimized]
+    env_file: ["${RPC_ACCEPTANCE_SSO_ENV:?Supply private provider configuration}"]
+    environment: {INTERNAL_GRPC_ENABLED: "false", INTERNAL_RPC_TRANSPORT: http, ARMONEY_LOGIN_PROOF_ENABLED: "false", ARMONEY_VERIFICATION_ENABLED: "false"}
+    tmpfs: ["/tmp:rw,nosuid,nodev,mode=1777,size=256m", "/opt/keycloak/data:rw,nosuid,nodev,uid=1000,gid=0,mode=0700,size=256m", "/run/armoney-rpc:rw,nosuid,nodev,uid=1000,gid=1000,mode=0700,size=16m"]
+    networks:
+      rpc-acceptance: {aliases: [sso-service]}
+    depends_on: {sso-db: {condition: service_healthy}}
+  sso-service:
+    <<: *process
+    profiles: [runtime]
+    image: ${RPC_ACCEPTANCE_SSO_IMAGE:?Supply actual production provider image}
+    command: [start, --optimized]
+    env_file: ["${RPC_ACCEPTANCE_SSO_ENV:?Supply private provider configuration}"]
+    tmpfs: ["/tmp:rw,nosuid,nodev,mode=1777,size=256m", "/opt/keycloak/data:rw,nosuid,nodev,uid=1000,gid=0,mode=0700,size=256m", "/run/armoney-rpc:rw,nosuid,nodev,uid=1000,gid=1000,mode=0700,size=16m"]
+    depends_on: {sso-db: {condition: service_healthy}}
+  user-service:
+    <<: *process
+    image: ${RPC_ACCEPTANCE_USER_IMAGE:?Supply actual User Main image}
+    env_file: ["${RPC_ACCEPTANCE_USER_ENV:?Supply private User configuration}"]
+    depends_on: {user-db: {condition: service_healthy}}
+  sms-sandbox:
+    <<: *process
+    image: ${RPC_ACCEPTANCE_SMS_IMAGE:?Supply actual SMS Main image}
+    env_file: ["${RPC_ACCEPTANCE_SMS_ENV:?Supply private SMS configuration}"]
+    environment: {SMS_SANDBOX_DATA_DIR: /tmp/sms-inbox}
+  auth-backend:
+    <<: *process
+    image: ${RPC_ACCEPTANCE_AUTH_IMAGE:?Supply actual Auth Main image}
+    env_file: ["${RPC_ACCEPTANCE_AUTH_ENV:?Supply private Auth configuration}"]
+    depends_on: {auth-db: {condition: service_healthy}, user-service: {condition: service_started}}
+  auth-service:
+    <<: *process
+    image: ${RPC_ACCEPTANCE_DRIVER_IMAGE:?Supply disposable typed RPC peer image}
+    env_file: ["${RPC_ACCEPTANCE_DRIVER_ENV:?Supply custody markers only}"]
+    entrypoint: [/bin/sh, -ec]
+    command: ['i=0; while [ ! -f /run/armoney-rpc/peer.properties ]; do i=$$((i+1)); [ "$$i" -lt 120 ]; sleep 1; done; exec /opt/rpc-driver/bin/armoney-sso-rpc-acceptance /run/armoney-rpc/peer.properties']
+    depends_on: {auth-backend: {condition: service_started}}
+  rpc-probe:
+    <<: *process
+    profiles: [probe]
+    image: ${RPC_ACCEPTANCE_DRIVER_IMAGE:?Supply disposable typed RPC driver image}
+    env_file: ["${RPC_ACCEPTANCE_DRIVER_ENV:?Supply custody markers only}"]
+    entrypoint: [/bin/sh, -ec]
+    command: ['i=0; while [ ! -f /run/armoney-rpc/probe.properties ]; do i=$$((i+1)); [ "$$i" -lt 120 ]; sleep 1; done; exec /opt/rpc-driver/bin/armoney-sso-rpc-acceptance /run/armoney-rpc/probe.properties']
+  app-gateway:
+    <<: *process
+    image: ${RPC_ACCEPTANCE_GATEWAY_IMAGE:?Supply actual Gateway Main image}
+    env_file: ["${RPC_ACCEPTANCE_GATEWAY_ENV:?Supply private Gateway configuration}"]
+    environment: {AUTH_BASE_URL: "http://auth-backend:8080"}
+    depends_on: {auth-backend: {condition: service_started}}
+  production-controller:
+    <<: *process
+    profiles: [controller]
+    image: ${RPC_ACCEPTANCE_CONTROLLER_IMAGE:?Supply reviewed actual-authority controller image}
+    env_file: ["${RPC_ACCEPTANCE_CONTROLLER_ENV:?Supply private isolated controller configuration}"]
+    environment: {AUTH_BASE_URL: "http://auth-backend:8080"}
+  acceptance-edge:
+    <<: *process
+    image: ${RPC_ACCEPTANCE_CADDY_IMAGE:?Supply pinned disposable edge image}
+    user: "1000:1000"
+    cap_add: [NET_BIND_SERVICE]
+    tmpfs: ["/tmp:rw,nosuid,nodev,mode=1777,size=64m", "/run/armoney-rpc:rw,nosuid,nodev,uid=1000,gid=1000,mode=0700,size=16m", "/data:rw,nosuid,nodev,uid=1000,gid=1000,mode=0700,size=16m", "/config:rw,nosuid,nodev,uid=1000,gid=1000,mode=0700,size=16m"]
+    entrypoint: [/bin/sh, -ec]
+    command: ['i=0; while [ ! -f /run/armoney-rpc/Caddyfile ]; do i=$$((i+1)); [ "$$i" -lt 120 ]; sleep 1; done; exec caddy run --config /run/armoney-rpc/Caddyfile --adapter caddyfile']
+    networks:
+      rpc-acceptance: {aliases: [fixture.local]}
+  tools:
+    <<: *process
+    image: ${RPC_ACCEPTANCE_PYTHON_IMAGE:?Supply pinned disposable Python image}
+    environment: {CI: "true", ARMONEY_DISPOSABLE_CI: "true"}
+    user: "1000:1000"
+    entrypoint: [python, -B, -c]
+    command: ['import time; time.sleep(600)']
+networks:
+  rpc-acceptance: {internal: true}

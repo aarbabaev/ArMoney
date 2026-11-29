@@ -584,3 +584,13 @@ closed. Existing feature flags, managed/legacy pairs, purpose manifest, immutabl
 commands, PKCE and proof claim policies retain their existing authority. No new
 historical proof SPI is registered. The package includes generated Auth wire
 classes only, never Auth service business classes.
+
+The separate `rpc-acceptance/` tooling now includes automatic synthetic bundle
+and PKI generation, source/archive custody checks, a typed forwarding peer and
+a finite CI runner. Its final standalone build passed four unit tests; eleven
+runner guards and six generator tests passed offline. An authorized RAM-only,
+network-none technical helper passed generated PKI and loopback mutual TLS
+checks, with verified cleanup. The old observer fixture separately passed 65
+tests with the shaded artifact. These are scoped source/technical results;
+packaged Keycloak, actual Main processes and the full generated business-flow
+topology remain unverified. See its README for exact boundaries and pending cases.

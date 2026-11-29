@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Root-owned fresh disposable CI only. Inputs are non-secret root build receipts and a checked driver distribution.
+set -euo pipefail
+[[ "$#" == 2 && "${CI:-}" == true && "${GITHUB_ACTIONS:-}" == true ]] || { echo 'Disposable CI, root image receipts and driver distribution required' >&2; exit 1; }
+[[ -z "${DOCKER_CONTEXT:-}" && -z "${COMPOSE_FILE:-}" ]] || { echo 'Docker/Compose overrides forbidden' >&2; exit 1; }
+bash scripts/check-local-ci.sh
+bundle="$(mktemp -d /tmp/armoney-rpc-ci.XXXXXXXX)"
+cleanup() {
+  result=$?
+  trap - EXIT
+  if ! python3 - "$bundle" <<'PY'
+import os, pathlib, shutil, stat, sys
+path = pathlib.Path(sys.argv[1])
+info = path.lstat()
+assert path.parent == pathlib.Path('/tmp') and path.name.startswith('armoney-rpc-ci.')
+assert path.resolve() == path and stat.S_ISDIR(info.st_mode) and not path.is_symlink()
+assert info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700
+shutil.rmtree(path)
+PY
+  then
+    echo 'Private disposable bundle cleanup failed' >&2
+    result=1
+  fi
+  exit "$result"
+}
+trap cleanup EXIT
+python3 -B sso-service/provider/rpc-acceptance/generate-fixture.py --images "$1" --directory "$bundle" --distribution "$2"
+python3 -B sso-service/provider/rpc-acceptance/run-acceptance.py --manifest "$bundle/manifest.json"

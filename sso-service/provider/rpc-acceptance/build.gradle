@@ -1,0 +1,34 @@
+plugins { id 'application' }
+group = 'com.arman.bank.acceptance'
+version = '0.1.0'
+repositories { mavenCentral() }
+java { toolchain { languageVersion = JavaLanguageVersion.of(21) } }
+application { mainClass = 'com.arman.bank.sso.acceptance.RpcAcceptanceMain' }
+dependencies {
+    implementation('com.arman.bank:platform-runtime:0.1.0') {
+        capabilities { requireCapability('com.arman.bank:armoney-private-rpc-transport') }
+    }
+    implementation 'com.arman.bank.rpc:auth:0.1.0'
+    implementation 'com.arman.bank.rpc:sso:0.1.0'
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.12.2'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+tasks.withType(Test).configureEach { useJUnitPlatform() }
+tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
+tasks.withType(AbstractArchiveTask).configureEach { preserveFileTimestamps = false; reproducibleFileOrder = true }
+
+tasks.register('verifyDriverIsolation') {
+    dependsOn tasks.named('jar')
+    doLast {
+        def forbidden = ['auth-service', 'user-service', 'app-gateway', 'javalin', 'HikariCP', 'jooq', 'flyway-core', 'postgresql', 'jackson-databind', 'keycloak-services']
+        if (configurations.runtimeClasspath.resolvedConfiguration.resolvedArtifacts.any { forbidden.contains(it.name) })
+            throw new GradleException('Service business or host runtime dependency rejected')
+        zipTree(tasks.named('jar').get().archiveFile).visit { entry ->
+            if (!entry.directory && entry.path.endsWith('.class') && !entry.path.startsWith('com/arman/bank/sso/acceptance/'))
+                throw new GradleException('Unexpected driver class inventory')
+            if (!entry.directory && entry.path.startsWith('META-INF/services/'))
+                throw new GradleException('Keycloak/provider registrations are forbidden in the driver')
+        }
+    }
+}
+tasks.named('check') { dependsOn tasks.named('verifyDriverIsolation') }

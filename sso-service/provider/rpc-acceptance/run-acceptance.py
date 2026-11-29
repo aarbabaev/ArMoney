@@ -1,0 +1,416 @@
+"""Finite root custody runner. Read private files, operate only its fresh Compose project.
+
+This source does not authorize execution. Call through scripts/run-sso-rpc-acceptance.sh
+in the dedicated disposable CI daemon with the serialized runtime/build lease.
+"""
+import argparse
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import signal
+import stat
+import subprocess
+import tarfile
+import threading
+import time
+
+ROOT = Path(__file__).resolve().parents[3]
+IMAGES = ('POSTGRES', 'SSO', 'USER', 'SMS', 'AUTH', 'DRIVER', 'GATEWAY', 'CONTROLLER', 'CADDY', 'PYTHON')
+ENVS = ('AUTH_DB', 'USER_DB', 'SSO_DB', 'SSO', 'USER', 'SMS', 'AUTH', 'GATEWAY', 'CONTROLLER', 'DRIVER')
+SERVICES = ('sso-service', 'user-service', 'auth-backend', 'auth-service', 'rpc-probe', 'app-gateway',
+            'production-controller', 'acceptance-edge', 'tools')
+ALLOWED_NAMES = frozenset(('peer.properties', 'probe.properties', 'trust.p12', 'key.p12', 'ca.crt',
+                          'Caddyfile', 'server.crt', 'server.key', 'provision.json', 'acceptance.json', 'control.key'))
+RUNTIME_CASES = ('actual_authority_and_standard_oidc', 'real_enrollment_observation', 'real_code_session_observation',
+                 'edge_http_private_path_denial', 'separate_authorization_and_token_budgets',
+                 'shared_lookup_confirmation_budget_no_false_token')
+PENDING = ('migration_v2_positive', 'untrusted_client_certificate', 'missing_client_certificate',
+           'server_hostname_mismatch', 'session_expiry_removal', 'runtime_shutdown_recovery',
+           'client_only_startup', 'listener_only_startup', 'enabled_augmentation_without_network',
+           'historical_proof_direct_auth_rpc')
+
+
+class Refused(Exception):
+    pass
+
+
+def require(value):
+    if not value:
+        raise Refused() from None
+
+
+def private_file(path, directory, limit=65536):
+    require(type(path) is str and re.fullmatch(r'[A-Za-z0-9_.-]{1,100}', path) is not None)
+    target = directory / path
+    info = target.lstat()
+    require(stat.S_ISREG(info.st_mode) and not target.is_symlink() and info.st_uid == os.getuid()
+            and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size <= limit)
+    return target
+
+
+def parse_manifest(path):
+    require(os.name == 'posix' and path.is_absolute() and not path.is_symlink())
+    directory = path.parent
+    info = directory.lstat()
+    require(directory.resolve() == directory and stat.S_ISDIR(info.st_mode) and not directory.is_symlink() and info.st_uid == os.getuid()
+            and stat.S_IMODE(info.st_mode) == 0o700)
+    private_file(path.name, directory)
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            require(key not in result)
+            result[key] = value
+        return result
+    data = json.loads(path.read_bytes(), object_pairs_hook=pairs)
+    require(type(data) is dict and set(data) == {'version', 'isolated', 'source_revision', 'source_archive_sha256', 'images', 'built_sources', 'environments', 'inject'})
+    require(type(data['version']) is int and data['version'] == 1 and data['isolated'] is True)
+    require(type(data['source_revision']) is str and re.fullmatch(r'[0-9a-f]{40}', data['source_revision']) is not None)
+    require(type(data['source_archive_sha256']) is str and re.fullmatch(r'[0-9a-f]{64}', data['source_archive_sha256']) is not None)
+    require(type(data['images']) is dict and set(data['images']) == set(IMAGES))
+    plan = json.loads((ROOT / 'sso-service/provider/rpc-acceptance/image-plan.json').read_bytes())
+    require(type(data['built_sources']) is dict and set(data['built_sources']) == set(plan['root_built_roles']))
+    require(all(type(value) is str and value == data['source_archive_sha256'] for value in data['built_sources'].values()))
+    require(all(data['images'].get(role) == value for role, value in plan['external_images'].items()))
+    for image in data['images'].values():
+        require(type(image) is str and re.fullmatch(r'(?:[A-Za-z0-9./:_-]+@)?sha256:[0-9a-f]{64}', image) is not None)
+    require(type(data['environments']) is dict and set(data['environments']) == set(ENVS))
+    for value in data['environments'].values():
+        private_file(value, directory)
+    # Preserve Auth's strict inventory; absence alone selects the verified key/store fallback.
+    for role in ('AUTH', 'SSO'):
+        raw = (directory / data['environments'][role]).read_text(encoding='utf-8')
+        values = {}
+        for line in raw.splitlines():
+            if not line or line.startswith('#'):
+                continue
+            key, separator, value = line.partition('=')
+            require(separator and key not in values)
+            if value.startswith("'") and value.endswith("'"):
+                value = value[1:-1]
+            values[key] = value
+        passwords = [values.get(name) for name in ('RPC_TLS_TRUSTSTORE_PASSWORD', 'RPC_TLS_KEYSTORE_PASSWORD')]
+        require(all(type(value) is str and 1 <= len(value) <= 4096 for value in passwords) and len(set(passwords)) == 2)
+        if 'RPC_TLS_KEY_PASSWORD' in values:
+            key_password = values['RPC_TLS_KEY_PASSWORD']
+            require(1 <= len(key_password) <= 4096 and key_password not in passwords)
+    require(type(data['inject']) is dict and set(data['inject']) == set(SERVICES))
+    for entries in data['inject'].values():
+        require(type(entries) is dict and len(entries) <= 16 and set(entries) <= ALLOWED_NAMES)
+        for name, source in entries.items():
+            private_file(source, directory, 1024 * 1024 if name.endswith('.p12') else 65536)
+    require({'peer.properties', 'trust.p12', 'key.p12'} <= set(data['inject']['auth-service']))
+    require({'probe.properties', 'trust.p12', 'key.p12'} <= set(data['inject']['rpc-probe']))
+    require({'trust.p12', 'key.p12'} <= set(data['inject']['sso-service']))
+    require({'Caddyfile', 'server.crt', 'server.key'} <= set(data['inject']['acceptance-edge']))
+    require({'provision.json', 'acceptance.json', 'control.key', 'ca.crt'} <= set(data['inject']['tools']))
+    supplied = data['inject']['tools']
+    acceptance = json.loads((directory / supplied['acceptance.json']).read_bytes(), object_pairs_hook=pairs)
+    require(type(acceptance) is dict and all(acceptance.get(key) == 'https://fixture.local:8443'
+        for key in ('origin', 'controller_origin', 'gateway_origin'))
+        and acceptance.get('ca_file') == '/run/armoney-rpc/ca.crt')
+    provision = json.loads((directory / supplied['provision.json']).read_bytes(), object_pairs_hook=pairs)
+    require(type(provision) is dict and provision.get('expected_issuer') == 'https://fixture.local:8443/sso/realms/armoney')
+    return data
+
+
+def current_source():
+    """Exact custody definition: clean worktree, HEAD40, SHA256(git archive --format=tar HEAD)."""
+    def capture(arguments, limit):
+        process = subprocess.Popen(['git', *arguments], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        watchdog = threading.Timer(60, process.kill)
+        watchdog.start()
+        try:
+            output = process.stdout.read(limit + 1)
+            if len(output) > limit:
+                process.kill()
+            require(process.wait(timeout=5) == 0 and len(output) <= limit)
+            return output
+        finally:
+            watchdog.cancel()
+            process.stdout.close()
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+    require(not capture(['status', '--porcelain', '--untracked-files=all'], 65536))
+    revision = capture(['rev-parse', '--verify', 'HEAD'], 128).decode('ascii').strip()
+    require(re.fullmatch(r'[0-9a-f]{40}', revision) is not None)
+    process = subprocess.Popen(['git', 'archive', '--format=tar', 'HEAD'], cwd=ROOT,
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    watchdog = threading.Timer(90, process.kill)
+    watchdog.start()
+    digest = hashlib.sha256()
+    try:
+        while True:
+            block = process.stdout.read(1024 * 1024)
+            if not block:
+                break
+            digest.update(block)
+        require(process.wait(timeout=5) == 0)
+    finally:
+        watchdog.cancel()
+        process.stdout.close()
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+    require(capture(['rev-parse', '--verify', 'HEAD'], 128).decode('ascii').strip() == revision)
+    require(not capture(['status', '--porcelain', '--untracked-files=all'], 65536))
+    return revision, digest.hexdigest()
+
+
+def verify_source(data):
+    revision, archive = current_source()
+    require(data['source_revision'] == revision and data['source_archive_sha256'] == archive
+            and all(value == archive for value in data['built_sources'].values()))
+
+class Runner:
+    def __init__(self, manifest, directory):
+        self.data, self.directory = manifest, directory
+        self.project = 'armoney-rpc-ci-' + secrets.token_hex(16)
+        self.environment = {key: value for key, value in os.environ.items()
+            if not key.startswith(('COMPOSE_', 'RPC_ACCEPTANCE_'))}
+        self.environment['COMPOSE_PROJECT_NAME'] = self.project
+        for key, value in manifest['images'].items():
+            self.environment['RPC_ACCEPTANCE_' + key + '_IMAGE'] = value
+        for key, value in manifest['environments'].items():
+            self.environment['RPC_ACCEPTANCE_' + key + '_ENV'] = str(directory / value)
+        self.compose = ['docker', 'compose', '--project-name', self.project, '--file', str(ROOT / 'compose.sso-rpc-acceptance.yaml')]
+        self.created = False
+        self.cases = []
+        self.phase = 'images'
+
+    def call(self, arguments, timeout=60, payload=None):
+        # Neither successful output nor private failure text is printed automatically.
+        process = subprocess.Popen(arguments, cwd=ROOT, env=self.environment,
+            stdin=subprocess.PIPE if payload is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        buffers = [bytearray(), bytearray()]
+        overflow = threading.Event()
+        def read(stream, index):
+            try:
+                while True:
+                    block = stream.read(8192)
+                    if not block:
+                        return
+                    available = 131073 - len(buffers[index])
+                    buffers[index].extend(block[:max(0, available)])
+                    if len(buffers[index]) > 131072:
+                        overflow.set()
+                        process.kill()
+                        return
+            finally:
+                stream.close()
+        threads = [threading.Thread(target=read, args=(process.stdout, 0), daemon=True),
+                   threading.Thread(target=read, args=(process.stderr, 1), daemon=True)]
+        if payload is not None:
+            def write():
+                try:
+                    process.stdin.write(payload)
+                except (OSError, ValueError):
+                    pass
+                finally:
+                    process.stdin.close()
+            threads.append(threading.Thread(target=write, daemon=True))
+        for thread in threads:
+            thread.start()
+        try:
+            code = process.wait(timeout=timeout)
+        except BaseException:
+            process.kill()
+            process.wait(timeout=10)
+            raise
+        finally:
+            for thread in threads:
+                thread.join(timeout=2)
+        require(code == 0 and not overflow.is_set() and not any(thread.is_alive() for thread in threads))
+        return bytes(buffers[0])
+
+    def cid(self, service):
+        value = self.call(self.compose + ['ps', '-aq', service]).decode('ascii').strip()
+        require(re.fullmatch(r'[0-9a-f]{12,64}', value) is not None)
+        # Check ownership again before exec/copy rather than accepting an arbitrary container ID.
+        owner = self.call(['docker', 'inspect', '--format', '{{index .Config.Labels "com.docker.compose.project"}}', value]).decode('ascii').strip()
+        require(owner == self.project)
+        return value
+
+    def inject_bytes(self, service, entries):
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode='w') as tar:
+            for name, body in entries.items():
+                require(re.fullmatch(r'[A-Za-z0-9_.-]{1,100}', name) is not None and len(body) <= 1024 * 1024)
+                info = tarfile.TarInfo(name)
+                info.uid = info.gid = 1000
+                info.mode, info.size = 0o600, len(body)
+                tar.addfile(info, io.BytesIO(body))
+        self.call(['docker', 'cp', '-', self.cid(service) + ':/run/armoney-rpc'], payload=archive.getvalue())
+
+    def inject(self, service, entries):
+        self.inject_bytes(service, {name: (self.directory / source).read_bytes() for name, source in entries.items()})
+
+    def release(self, service):
+        self.inject_bytes(service, {'ready': b'disposable-ready\n'})
+
+    def source(self, source, destination):
+        self.inject_bytes('tools', {destination: source.read_bytes()})
+
+    def wait_for_injection(self):
+        # Image-original Main processes wait until their tmpfs is mounted and fully populated.
+        mapping = {'sso-service': 'SSO', 'auth-backend': 'AUTH', 'user-service': 'USER',
+                   'app-gateway': 'GATEWAY', 'sms-sandbox': 'SMS', 'production-controller': 'CONTROLLER',
+                   'auth-service': 'DRIVER', 'rpc-probe': 'DRIVER', 'acceptance-edge': 'CADDY'}
+        overrides = {}
+        wait = 'i=0; while [ ! -f /run/armoney-rpc/ready ]; do i=$((i+1)); [ "$i" -lt 300 ]; sleep 1; done; exec "$@"'
+        wait = wait.replace('$', '$$')  # Compose must preserve the shell's own variables.
+        for service, role in mapping.items():
+            if service == 'acceptance-edge':
+                original = ['caddy', 'run', '--config', '/run/armoney-rpc/Caddyfile', '--adapter', 'caddyfile']
+            else:
+                image = self.data['images'][role]
+                entry = json.loads(self.call(['docker', 'image', 'inspect', '--format', '{{json .Config.Entrypoint}}', image])) or []
+                command = json.loads(self.call(['docker', 'image', 'inspect', '--format', '{{json .Config.Cmd}}', image])) or []
+                require(type(entry) is list and type(command) is list)
+                original = entry + command
+                if service == 'sso-service':
+                    original = entry + ['start', '--optimized']
+                elif service in ('auth-service', 'rpc-probe'):
+                    original = entry + ['/run/armoney-rpc/' + ('peer.properties' if service == 'auth-service' else 'probe.properties')]
+            require(0 < len(original) <= 64 and all(type(arg) is str and 0 < len(arg) <= 4096
+                    and all(32 <= ord(char) < 127 for char in arg) for arg in original))
+            overrides[service] = {'entrypoint': ['/bin/sh', '-ec', wait, 'rpc-private-injection', *[arg.replace('$', '$$') for arg in original]], 'command': []}
+        path = self.directory / 'runtime-entrypoints.json'
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(descriptor, 'w') as stream:
+            json.dump({'services': overrides}, stream, separators=(',', ':'))
+        self.compose.extend(['--file', str(path)])
+
+    def tools(self, *arguments, timeout=60):
+        return self.call(['docker', 'exec', self.cid('tools'), 'python', '-B', *arguments], timeout)
+
+    def ready(self, url):
+        # Only fixed local read-only readiness requests can retry. No mutation is retried.
+        require(url in ('http://sso-service:8080/sso/realms/master', 'http://auth-backend:8080/ready',
+                        'http://user-service:8080/ready', 'http://sso-service:8080/sso/realms/armoney/armoney-status/rpc-ready'))
+        code = 'import urllib.request,time\nu=urllib.request.build_opener(urllib.request.ProxyHandler({}))\nfor i in range(90):\n try:\n  r=u.open(' + repr(url) + ',timeout=2); ok=r.status==200; r.close()\n  if ok: raise SystemExit(0)\n except Exception: pass\n time.sleep(1)\nraise SystemExit(1)'
+        self.tools('-c', code, timeout=280)
+
+    def execute(self):
+        verify_source(self.data)
+        require(not self.call(['docker', 'ps', '-aq', '--filter', 'label=com.docker.compose.project=' + self.project]).strip())
+        for image in self.data['images'].values():
+            observed = self.call(['docker', 'image', 'inspect', '--format', '{{.Id}}', image]).decode('ascii').strip()
+            require(re.fullmatch(r'sha256:[0-9a-f]{64}', observed) is not None)
+        self.phase = 'augmentation'
+        plan = json.loads((ROOT / 'sso-service/provider/rpc-acceptance/image-plan.json').read_bytes())
+        label = plan['source_label']
+        require(re.fullmatch(r'[a-z0-9.-]{1,64}', label) is not None)
+        for role, expected in self.data['built_sources'].items():
+            observed = self.call(['docker', 'image', 'inspect', '--format', '{{index .Config.Labels "' + label + '"}}', self.data['images'][role]]).decode('ascii').strip()
+            require(observed == expected)
+            observed_revision = self.call(['docker', 'image', 'inspect', '--format', '{{index .Config.Labels "io.armoney.source.revision"}}', self.data['images'][role]]).decode('ascii').strip()
+            require(observed_revision == self.data['source_revision'])
+        verify_source(self.data)
+        # Actual packaged provider augmentation; no network, realm or persisted data.
+        self.call(['docker', 'run', '--rm', '--network', 'none', '--cap-drop', 'ALL',
+            '--security-opt', 'no-new-privileges:true', '--label', 'com.docker.compose.project=' + self.project, '--label', 'com.docker.compose.service=augmentation', self.data['images']['SSO'], 'build', '--db=postgres'], timeout=240)
+        self.cases.append('packaged_augmentation_default_off')
+        self.wait_for_injection()
+        profiles = ['--profile', 'prepare', '--profile', 'runtime', '--profile', 'probe', '--profile', 'controller']
+        verify_source(self.data)
+        self.phase = 'create'
+        self.created = True
+        self.call(self.compose + profiles + ['create', '--no-build'], timeout=120)
+        self.phase = 'inject'
+        # Start waiting shells first so every private tmpfs mount exists before injection.
+        self.call(self.compose + profiles + ['up', '--no-build', '-d', 'sso-prepare', 'tools', 'user-service', 'auth-backend', 'sms-sandbox', 'auth-service', 'app-gateway', 'production-controller', 'acceptance-edge', 'rpc-probe'], timeout=180)
+        for service, entries in self.data['inject'].items():
+            if service != 'sso-service':
+                self.inject(service, entries)
+        fixture = ROOT / 'sso-service/provider/acceptance-fixture'
+        self.source(ROOT / 'scripts/provision-production-provider-fixture.py', 'provision.py')
+        self.source(fixture / 'test_production_provider_acceptance.py', 'test_production_provider_acceptance.py')
+        self.source(fixture / 'test_production_provider_concurrency.py', 'test_production_provider_concurrency.py')
+        self.source(ROOT / 'sso-service/provider/rpc-acceptance/runtime-cases.py', 'runtime-cases.py')
+        for service in ('user-service', 'auth-backend', 'sms-sandbox'):
+            self.release(service)
+        self.phase = 'provision'
+        self.ready('http://sso-service:8080/sso/realms/master')
+        self.tools('-c', "import socket; s=socket.socket(); s.settimeout(2); result=s.connect_ex(('sso-service',9090)); s.close(); raise SystemExit(0 if result != 0 else 1)")
+        self.cases.append('disabled_runtime_has_no_rpc_listener')
+        self.tools('/run/armoney-rpc/provision.py', '--input', '/run/armoney-rpc/provision.json', '--result', '/tmp/provision-result.json', timeout=120)
+        self.call(self.compose + ['stop', '--timeout', '20', 'sso-prepare'])
+        self.call(self.compose + ['rm', '-f', 'sso-prepare'])
+        verify_source(self.data)
+        self.phase = 'runtime'
+        self.call(self.compose + profiles + ['up', '--no-build', '-d', 'sso-service'], timeout=90)
+        self.inject('sso-service', self.data['inject']['sso-service'])
+        for service in ('auth-service', 'sso-service', 'app-gateway', 'acceptance-edge'):
+            self.release(service)
+        self.ready('http://auth-backend:8080/ready')
+        self.ready('http://user-service:8080/ready')
+        self.ready('http://sso-service:8080/sso/realms/armoney/armoney-status/rpc-ready')
+        self.cases.append('fresh_realm_runtime_listener_ready')
+        self.release('production-controller')
+        self.release('rpc-probe')
+        self.phase = 'probe'
+        probe = self.cid('rpc-probe')
+        exit_code = self.call(['docker', 'wait', probe], timeout=60).decode('ascii').strip()
+        require(exit_code == '0')
+        probe_output = self.call(['docker', 'logs', '--tail', '20', probe])
+        require(b'{"phase":"sso_rpc_transport_probe","status":"scoped_passed","cases":5}' in probe_output)
+        self.cases.append('mtls_health_schema_and_wrong_purpose_key')
+        self.phase = 'authority_budgets'
+        raw = self.tools('/run/armoney-rpc/runtime-cases.py', '--input', '/run/armoney-rpc/acceptance.json', '--control-key', '/run/armoney-rpc/control.key', timeout=420)
+        receipt = json.loads(raw)
+        require(type(receipt) is dict and set(receipt) == {'phase', 'status', 'cases', 'pending', 'whole_issue_complete'}
+                and receipt.get('phase') == 'packaged_rpc_runtime' and receipt.get('status') == 'scoped_passed'
+                and receipt.get('whole_issue_complete') is False and receipt.get('cases') == list(RUNTIME_CASES))
+        self.cases.extend(receipt['cases'])
+        return {'phase': 'sso_rpc_acceptance', 'status': 'scoped_passed', 'source_revision': self.data['source_revision'],
+                'source_archive_sha256': self.data['source_archive_sha256'], 'cases': self.cases, 'pending': list(PENDING), 'whole_issue_complete': False}
+
+    def cleanup(self):
+        if self.created:
+            self.call(self.compose + ['--profile', 'prepare', '--profile', 'runtime', '--profile', 'probe', '--profile', 'controller', 'down', '--volumes', '--remove-orphans', '--timeout', '20'], timeout=90)
+        remaining = self.call(['docker', 'ps', '-aq', '--filter', 'label=com.docker.compose.project=' + self.project]).decode('ascii').split()
+        for container in remaining:
+            require(re.fullmatch(r'[0-9a-f]{12,64}', container) is not None)
+            owner = self.call(['docker', 'inspect', '--format', '{{index .Config.Labels "com.docker.compose.project"}}', container]).decode('ascii').strip()
+            require(owner == self.project)
+            self.call(['docker', 'rm', '-f', container])
+        require(not self.call(['docker', 'ps', '-aq', '--filter', 'label=com.docker.compose.project=' + self.project]).strip())
+
+
+def main():
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument('--manifest', required=True)
+    args = parser.parse_args()
+    def interrupted(signum, frame):
+        raise Refused() from None
+    signal.signal(signal.SIGTERM, interrupted)
+    runner, receipt = None, {'phase': 'sso_rpc_acceptance', 'status': 'not_verified', 'whole_issue_complete': False}
+    try:
+        require(os.environ.get('CI') == 'true' and os.environ.get('GITHUB_ACTIONS') == 'true'
+                and os.environ.get('ARMONEY_DISPOSABLE_CI') == 'true'
+                and os.environ.get('DOCKER_HOST') == 'unix:///run/inner-docker/docker.sock'
+                and not os.environ.get('DOCKER_CONTEXT') and not os.environ.get('COMPOSE_FILE'))
+        path = Path(args.manifest)
+        data = parse_manifest(path)
+        runner = Runner(data, path.parent)
+        receipt = runner.execute()
+    except Exception:
+        receipt['checkpoint'] = runner.phase if runner is not None else 'custody'
+    finally:
+        if runner is not None:
+            try:
+                runner.cleanup()
+            except Exception:
+                receipt = {'phase': 'sso_rpc_acceptance', 'status': 'cleanup_failed', 'whole_issue_complete': False}
+    print(json.dumps(receipt, separators=(',', ':')))
+    return 0 if receipt['status'] == 'scoped_passed' else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

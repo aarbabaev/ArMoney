@@ -1,0 +1,21 @@
+{
+  admin off
+  auto_https off
+}
+https://fixture.local:8443 {
+  tls /run/armoney-rpc/server.crt /run/armoney-rpc/server.key
+  @private path /internal /internal/* /armoney.auth.v1.* /armoney.sso.v1.* /sso/admin /sso/admin/* /sso/realms/armoney/armoney-status /sso/realms/armoney/armoney-status/* /sso/realms/armoney/armoney-observer-fixture/* /sso/realms/armoney/armoney-code-intent-fixture/*
+  respond @private 404
+  # Isolated controller only; this configuration is never a production edge file.
+  handle /fixture/production-provider/* {
+    reverse_proxy production-controller:8092
+  }
+  handle /v1/* {
+    reverse_proxy app-gateway:8080
+  }
+  @oidc path /sso/realms/armoney/.well-known/* /sso/realms/armoney/protocol/openid-connect/* /sso/realms/armoney/login-actions/* /sso/resources/*
+  handle @oidc {
+    reverse_proxy sso-service:8080
+  }
+  respond 404
+}

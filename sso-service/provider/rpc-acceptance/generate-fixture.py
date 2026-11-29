@@ -1,0 +1,188 @@
+"""Generate a NEW synthetic private bundle from reviewed source pins and root image receipts.
+
+No Docker, database, service, real account or user credential is accessed. PKI uses
+only the built JDK helper and short-lived synthetic keytool material.
+"""
+import argparse
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+import subprocess
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+SPEC = importlib.util.spec_from_file_location('production_synthetic_bundle', ROOT / 'scripts/production-provider-fixture-environment.py')
+B = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(B)
+ROLES = ('auth-backend', 'sso-service', 'auth-service', 'rpc-probe', 'edge')
+BUILT = ('SSO', 'AUTH', 'USER', 'GATEWAY', 'SMS', 'CONTROLLER', 'DRIVER')
+
+
+def require(condition):
+    if not condition:
+        raise ValueError('Synthetic RPC fixture refused') from None
+
+
+def strict(raw):
+    def pairs(items):
+        out = {}
+        for key, value in items:
+            require(key not in out)
+            out[key] = value
+        return out
+    return json.loads(raw, object_pairs_hook=pairs)
+
+
+def image_receipts(data):
+    require(type(data) is dict and set(data) == {'version', 'source_revision', 'source_archive_sha256', 'roles'} and type(data['version']) is int and data['version'] == 1)
+    require(type(data['source_revision']) is str and re.fullmatch(r'[0-9a-f]{40}', data['source_revision']) is not None)
+    require(type(data['source_archive_sha256']) is str and re.fullmatch(r'[0-9a-f]{64}', data['source_archive_sha256']) is not None)
+    require(type(data['roles']) is dict and set(data['roles']) == set(BUILT))
+    for value in data['roles'].values():
+        require(type(value) is dict and set(value) == {'id', 'source_sha256'}
+            and type(value['id']) is str and re.fullmatch(r'sha256:[0-9a-f]{64}', value['id']) is not None
+            and type(value['source_sha256']) is str and value['source_sha256'] == data['source_archive_sha256'])
+    return data
+
+
+def environment(raw):
+    out = {}
+    for line in raw.decode('ascii').splitlines():
+        key, separator, value = line.partition('=')
+        require(separator and key not in out and value.startswith("'") and value.endswith("'"))
+        out[key] = value[1:-1]
+    return out
+
+
+def properties(values):
+    require(all(re.fullmatch(r'[A-Za-z0-9_.-]+', key) and type(value) is str
+        and all(33 <= ord(char) < 127 and char not in '\\=\r\n' for char in value) for key, value in values.items()))
+    return ''.join(key + '=' + value + '\n' for key, value in sorted(values.items())).encode('ascii')
+
+
+def material(receipt):
+    image_receipts(receipt)
+    receipts = receipt['roles']
+    plan = strict((HERE / 'image-plan.json').read_bytes())
+    require(set(plan['root_built_roles']) == set(BUILT))
+    base = B.bundle(True, True, '/run/armoney-rpc/ca.crt')
+    env = {name: environment(raw) for name, raw in base.items() if name.endswith('.env')}
+    seen = set()
+    for values in env.values():
+        for name, value in values.items():
+            if name.endswith(('_KEY', '_PASSWORD', '_SECRET', '_TOKEN')):
+                seen.update(B.aliases(value))
+    def fresh():
+        while True:
+            value = secrets.token_hex(32)
+            aliases = B.aliases(value)
+            if not seen.intersection(aliases):
+                seen.update(aliases)
+                return value
+    passwords = {'ca_password': fresh()}
+    for role in ROLES:
+        passwords[role + '.store_password'] = fresh()
+        passwords[role + '.trust_password'] = fresh()
+    def tls(role):
+        return {'RPC_TLS_TRUSTSTORE_LOCATION': '/run/armoney-rpc/trust.p12',
+            'RPC_TLS_KEYSTORE_LOCATION': '/run/armoney-rpc/key.p12',
+            'RPC_TLS_TRUSTSTORE_PASSWORD': passwords[role + '.trust_password'],
+            'RPC_TLS_KEYSTORE_PASSWORD': passwords[role + '.store_password']}
+    auth, provider = env['auth.env'], env['sso.env']
+    auth.update(tls('auth-backend'))
+    auth.update(INTERNAL_GRPC_ENABLED='true', INTERNAL_RPC_TRANSPORT='http')
+    # The historical provider factories remain unregistered; its two direct RPC positives stay pending.
+    resolve = fresh()
+    auth['SSO_LOGIN_PROOF_RESOLVE_KEY'] = resolve
+    provider.update(tls('sso-service'))
+    provider.update(INTERNAL_GRPC_ENABLED='true', INTERNAL_RPC_TRANSPORT='grpc',
+        ARMONEY_SSO_RPC_ISSUER=B.ISSUER, AUTH_PRIMARY_GRPC_TARGET='auth-service:9090')
+    env['gateway.env']['AUTH_BASE_URL'] = 'http://auth-backend:8080'
+    env['controller.env']['AUTH_BASE_URL'] = 'http://auth-backend:8080'
+    env['driver.env'] = {'CI': 'true', 'ARMONEY_DISPOSABLE_CI': 'true'}
+    control = fresh()
+    status = provider['AUTH_TO_SSO_STATUS_KEY']
+    peer = dict(tls('auth-service'), mode='peer', INTERNAL_GRPC_ENABLED='true', INTERNAL_RPC_TRANSPORT='grpc',
+        SSO_TARGET='sso-service:9090', AUTH_BACKEND_TARGET='auth-backend:9090', CONTROL_KEY=control, AUTH_TO_SSO_STATUS_KEY=status)
+    for key in ('SSO_VERIFICATION_BRIDGE_KEY', 'SSO_LOGIN_PROOF_WRITE_KEY', 'SSO_CODE_INTENT_LOOKUP_KEY', 'SSO_LOGIN_PROOF_CONFIRM_KEY'):
+        peer[key] = provider[key]
+    peer['SSO_LOGIN_PROOF_RESOLVE_KEY'] = resolve
+    probe = dict(tls('rpc-probe'), mode='probe', INTERNAL_GRPC_ENABLED='false', INTERNAL_RPC_TRANSPORT='grpc',
+        SSO_TARGET='sso-service:9090', CONTROL_KEY=control, AUTH_TO_SSO_STATUS_KEY=status)
+    output = {name: raw for name, raw in base.items() if not name.endswith('.env')}
+    output.update({name: B.env_bytes(values) for name, values in env.items()})
+    output.update({'peer.properties': properties(peer), 'probe.properties': properties(probe),
+        '.pki.properties': properties(passwords), 'control.key': control.encode('ascii'),
+        'Caddyfile': (HERE / 'Caddyfile.template').read_bytes()})
+    def injected(role, **extra):
+        return dict({'trust.p12': role + '-trust.p12', 'key.p12': role + '-key.p12'}, **extra)
+    images = dict(plan['external_images'])
+    images.update({role: value['id'] for role, value in receipts.items()})
+    manifest = {'version': 1, 'isolated': True, 'source_revision': receipt['source_revision'],
+        'source_archive_sha256': receipt['source_archive_sha256'], 'images': images,
+        'built_sources': {role: value['source_sha256'] for role, value in receipts.items()},
+        'environments': {name: name.lower().replace('_', '-') + '.env' for name in
+            ('AUTH_DB', 'USER_DB', 'SSO_DB', 'SSO', 'USER', 'SMS', 'AUTH', 'GATEWAY', 'CONTROLLER', 'DRIVER')},
+        'inject': {'sso-service': injected('sso-service'), 'user-service': {}, 'auth-backend': injected('auth-backend'),
+            'auth-service': injected('auth-service', **{'peer.properties': 'peer.properties'}),
+            'rpc-probe': injected('rpc-probe', **{'probe.properties': 'probe.properties'}), 'app-gateway': {},
+            'production-controller': {}, 'acceptance-edge': {'Caddyfile': 'Caddyfile', 'server.crt': 'edge.crt', 'server.key': 'edge.key'},
+            'tools': {'provision.json': 'provision.json', 'acceptance.json': 'acceptance.json', 'control.key': 'control.key', 'ca.crt': 'ca.crt'}}}
+    output['manifest.json'] = json.dumps(manifest, separators=(',', ':')).encode('ascii')
+    return output
+
+
+def create(directory, receipts, distribution, java):
+    require(directory.is_absolute() and distribution.is_absolute() and java.is_absolute())
+    root = B.private_directory(str(directory))
+    try:
+        for name, raw in material(receipts).items():
+            require(re.fullmatch(r'[A-Za-z0-9_.-]{1,100}', name) is not None and len(raw) <= 131072)
+            descriptor = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=root)
+            with os.fdopen(descriptor, 'wb') as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+        os.fsync(root)
+    finally:
+        os.close(root)
+    require((distribution / 'lib/armoney-sso-rpc-acceptance-0.1.0.jar').is_file())
+    result = subprocess.run([str(java), '-cp', str(distribution / 'lib/*'),
+        'com.arman.bank.sso.acceptance.FixtureKeyStores', str(directory / '.pki.properties')],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=240, check=False)
+    require(result.returncode == 0)
+    return directory / 'manifest.json'
+
+
+def main():
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument('--images', required=True)
+    parser.add_argument('--directory', required=True)
+    parser.add_argument('--distribution', required=True)
+    args = parser.parse_args()
+    try:
+        require(os.name == 'posix' and os.environ.get('CI') == 'true' and os.environ.get('ARMONEY_DISPOSABLE_CI') == 'true')
+        receipt = Path(args.images)
+        require(receipt.is_file() and not receipt.is_symlink() and receipt.stat().st_size <= 16384)
+        roles = image_receipts(strict(receipt.read_bytes()))
+        guard_spec = importlib.util.spec_from_file_location('rpc_source_custody', HERE / 'run-acceptance.py')
+        guard = importlib.util.module_from_spec(guard_spec)
+        guard_spec.loader.exec_module(guard)
+        revision, archive = guard.current_source()
+        require(roles['source_revision'] == revision and roles['source_archive_sha256'] == archive)
+        create(Path(args.directory), roles, Path(args.distribution), Path(os.environ['JAVA_HOME']) / 'bin/java')
+        print(json.dumps({'phase': 'synthetic_rpc_bundle', 'status': 'generated',
+            'source_revision': revision, 'source_archive_sha256': archive}, separators=(',', ':')))
+        return 0
+    except Exception:
+        print('{"phase":"synthetic_rpc_bundle","status":"not_verified"}')
+        return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

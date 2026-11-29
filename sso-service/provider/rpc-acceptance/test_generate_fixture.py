@@ -1,0 +1,82 @@
+"""Synthetic bundle tests only. No Java keytool, Docker, database or service operation."""
+import importlib.util
+import json
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+HERE = Path(__file__).resolve().parent
+SPEC = importlib.util.spec_from_file_location('rpc_fixture_generator', HERE / 'generate-fixture.py')
+G = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(G)
+
+
+class BundleTests(unittest.TestCase):
+    def receipts(self):
+        return {'version': 1, 'source_revision': 'c' * 40, 'source_archive_sha256': 'b' * 64,
+                'roles': {role: {'id': 'sha256:' + 'a' * 64, 'source_sha256': 'b' * 64} for role in G.BUILT}}
+
+    def test_only_complete_root_built_immutable_receipts_are_accepted(self):
+        value = self.receipts()
+        self.assertEqual(G.image_receipts(value), value)
+        value['roles']['SSO']['id'] = 'local-provider:latest'
+        with self.assertRaises(ValueError):
+            G.image_receipts(value)
+
+    def test_every_role_must_match_one_head_archive_digest(self):
+        value = self.receipts()
+        value['roles']['USER']['source_sha256'] = 'd' * 64
+        with self.assertRaises(ValueError):
+            G.image_receipts(value)
+        value = self.receipts()
+        value['source_revision'] = 'main'
+        with self.assertRaises(ValueError):
+            G.image_receipts(value)
+
+    def test_fresh_synthetic_bundle_preserves_authority_and_runtime_matrix(self):
+        with patch.object(G.subprocess, 'run') as process:
+            output = G.material(self.receipts())
+            auth = G.environment(output['auth.env'])
+            provider = G.environment(output['sso.env'])
+            self.assertEqual(auth['INTERNAL_GRPC_ENABLED'], 'true')
+            self.assertEqual(auth['INTERNAL_RPC_TRANSPORT'], 'http')
+            self.assertEqual(provider['INTERNAL_RPC_TRANSPORT'], 'grpc')
+            self.assertEqual(provider['AUTH_PRIMARY_GRPC_TARGET'], 'auth-service:9090')
+            self.assertEqual(provider['ARMONEY_AUTH_BRIDGE_URL'], 'http://auth-service:8080')
+            self.assertEqual(auth['AUTH_SSO_LOGIN_PROOF_ENABLED'], 'false')
+            self.assertEqual(provider['ARMONEY_LOGIN_PROOF_ENABLED'], 'true')
+            self.assertNotIn('INTERNAL_AUTH_KEY', provider)
+            self.assertNotIn('GITHUB_ACTIONS', G.environment(output['driver.env']))
+            self.assertNotIn('RPC_TLS_KEY_PASSWORD', auth)
+            self.assertNotEqual(auth['RPC_TLS_KEYSTORE_PASSWORD'], auth['RPC_TLS_TRUSTSTORE_PASSWORD'])
+            self.assertEqual(G.environment(output['controller.env'])['PORT'], '8092')
+            process.assert_not_called()
+
+    def test_tls_material_is_independent_between_roles_and_bundles(self):
+        first, second = G.material(self.receipts()), G.material(self.receipts())
+        for filename in ('auth.env', 'sso.env', 'peer.properties', 'probe.properties', '.pki.properties'):
+            self.assertNotEqual(first[filename], second[filename])
+        values = dict(line.split('=', 1) for line in first['.pki.properties'].decode().splitlines())
+        self.assertEqual(len(values), 11)
+        self.assertEqual(len(set(values.values())), 11)
+
+    def test_manifest_uses_only_reviewed_external_pins_and_private_leaf_files(self):
+        output = G.material(self.receipts())
+        manifest = G.strict(output['manifest.json'])
+        plan = G.strict((HERE / 'image-plan.json').read_bytes())
+        for role, reference in plan['external_images'].items():
+            self.assertEqual(manifest['images'][role], reference)
+        self.assertEqual(manifest['inject']['auth-backend']['key.p12'], 'auth-backend-key.p12')
+        self.assertEqual(manifest['inject']['auth-service']['key.p12'], 'auth-service-key.p12')
+        self.assertTrue(all('ca.p12' not in files.values() for files in manifest['inject'].values()))
+        self.assertEqual(G.strict(output['acceptance.json'])['ca_file'], '/run/armoney-rpc/ca.crt')
+
+    def test_duplicate_json_and_unsafe_property_encoding_are_rejected(self):
+        with self.assertRaises(ValueError):
+            G.strict('{"version":1,"version":1}')
+        with self.assertRaises(ValueError):
+            G.properties({'key': 'value\nINJECTED=secret'})
+
+
+if __name__ == '__main__':
+    unittest.main()

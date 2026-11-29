@@ -1,0 +1,141 @@
+package com.arman.bank.sso.acceptance;
+
+import com.arman.bank.rpc.auth.v1.*;
+import com.arman.bank.rpc.sso.v1.*;
+import com.arman.bank.runtime.rpc.*;
+import com.google.common.util.concurrent.*;
+import com.sun.net.httpserver.*;
+import io.grpc.*;
+import io.grpc.stub.*;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.time.*;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+
+/** Private typed forwarding peer. Only actual Auth replies can establish successful authority. */
+final class RpcPeer implements BindableService,AutoCloseable {
+    private final DriverSettings settings;
+    private final RpcChannels auth,sso;
+    private final ScheduledThreadPoolExecutor timer=new ScheduledThreadPoolExecutor(1);
+    private final Set<ListenableFuture<?>> pending=ConcurrentHashMap.newKeySet();
+    private final Map<String,AtomicInteger> delays=new ConcurrentHashMap<>(),attempts=new ConcurrentHashMap<>(),sent=new ConcurrentHashMap<>(),discarded=new ConcurrentHashMap<>();
+    private final Map<String,AtomicLong> budgets=new ConcurrentHashMap<>();
+    private final Set<String> armed=ConcurrentHashMap.newKeySet();
+    private final AtomicInteger total=new AtomicInteger(),enrollmentProbes=new AtomicInteger(),sessionProbes=new AtomicInteger();
+    private volatile EnrollmentCapture enrollment;
+    private volatile com.arman.bank.rpc.sso.v1.SessionBinding session;
+    private RpcServerHost host;
+    private HttpServer control;
+    private ExecutorService controls;
+    private volatile boolean closed;
+    private record EnrollmentCapture(EnrollmentBinding binding,String email,String phone){@Override public String toString(){return "EnrollmentCapture[REDACTED]";}}
+    RpcPeer(DriverSettings settings)throws Exception{
+        this.settings=settings;timer.setRemoveOnCancelPolicy(true);
+        RpcChannels upstream=null,provider=null;
+        try{
+            upstream=RpcChannels.openPurpose(settings.transport(),RpcEndpoint.parse(settings.get("AUTH_BACKEND_TARGET")),settings.authClientPolicies());
+            provider=openSso(settings,settings.get("AUTH_TO_SSO_STATUS_KEY"));auth=upstream;sso=provider;
+            host=RpcServerHost.start(settings.transport(),()->!closed,List.of(this),settings.authServerPolicies());
+            control=HttpServer.create(new InetSocketAddress("0.0.0.0",9091),16);
+            controls=new ThreadPoolExecutor(2,2,0,TimeUnit.SECONDS,new ArrayBlockingQueue<>(16),r->{var t=new Thread(r,"rpc-acceptance-control");t.setDaemon(true);return t;},new ThreadPoolExecutor.AbortPolicy());
+            control.setExecutor(controls);control.createContext("/control",this::control);control.start();
+        }catch(Exception failure){if(control!=null)control.stop(0);if(controls!=null)controls.shutdownNow();if(host!=null)host.close();if(provider!=null)provider.close();if(upstream!=null)upstream.close();timer.shutdownNow();throw new IllegalStateException("Acceptance peer unavailable");}
+    }
+    static RpcChannels openSso(DriverSettings settings,String credential)throws Exception{
+        var policy=RpcClientMethodPolicy.purpose("x-armoney-auth-status-key",credential,12288,12288,Duration.ofSeconds(4));
+        var policies=new HashMap<String,RpcClientMethodPolicy>();for(String name:List.of("ObserveEnrollment","ObserveCodeSession","ObserveMigrationReadiness"))policies.put(SsoObservationsRpcGrpc.SERVICE_NAME+"/"+name,policy);
+        policies.put(io.grpc.health.v1.HealthGrpc.getCheckMethod().getFullMethodName(),policy);
+        return RpcChannels.openPurpose(settings.transport(),RpcEndpoint.parse(settings.get("SSO_TARGET")),policies);
+    }
+    @Override public ServerServiceDefinition bindService(){
+        var builder=ServerServiceDefinition.builder(AuthSsoRpcGrpc.SERVICE_NAME);
+        for(var descriptor:AuthSsoRpcGrpc.getServiceDescriptor().getMethods())bind(builder,descriptor);
+        return builder.build();
+    }
+    private <Q,A> void bind(ServerServiceDefinition.Builder builder,MethodDescriptor<Q,A> descriptor){
+        builder.addMethod(descriptor,ServerCalls.asyncUnaryCall((request,response)->forward(descriptor,request,response)));
+    }
+    private <Q,A> void forward(MethodDescriptor<Q,A> method,Q request,StreamObserver<A> response){
+        String name=method.getBareMethodName();Context context=Context.current();
+        if(closed||total.incrementAndGet()>512){response.onError(Status.RESOURCE_EXHAUSTED.asRuntimeException());return;}
+        attempts.computeIfAbsent(name,k->new AtomicInteger()).incrementAndGet();
+        long remaining=context.getDeadline()==null?4_000_000_000L:Math.min(4_000_000_000L,context.getDeadline().timeRemaining(TimeUnit.NANOSECONDS));
+        budgets.computeIfAbsent(name,k->new AtomicLong()).set(Math.max(0,remaining/1_000_000L));
+        if(remaining<=0){response.onError(Status.DEADLINE_EXCEEDED.asRuntimeException());return;}
+        capture(request);
+        if(request instanceof AuthSsoEnrollRequest){try{observeEnrollment();}catch(RuntimeException unavailable){response.onError(Status.UNAVAILABLE.asRuntimeException());return;}}
+        int delay=delays.computeIfAbsent(name,k->new AtomicInteger()).getAndSet(0);
+        var future=ClientCalls.futureUnaryCall(auth.channel().newCall(method,CallOptions.DEFAULT.withDeadlineAfter(remaining,TimeUnit.NANOSECONDS)),request);
+        pending.add(future);context.addListener(ignored->future.cancel(true),Runnable::run);
+        Futures.addCallback(future,new FutureCallback<A>(){
+            @Override public void onSuccess(A actualReply){
+                pending.remove(future);
+                Runnable deliver=context.wrap(()->{
+                    if(closed||context.isCancelled()){discarded.computeIfAbsent(name,k->new AtomicInteger()).incrementAndGet();return;}
+                    sent.computeIfAbsent(name,k->new AtomicInteger()).incrementAndGet();response.onNext(actualReply);response.onCompleted();
+                });
+                try{var scheduled=timer.schedule(deliver,delay,TimeUnit.MILLISECONDS);context.addListener(ignored->{if(scheduled.cancel(false))discarded.computeIfAbsent(name,k->new AtomicInteger()).incrementAndGet();},Runnable::run);}
+                catch(RejectedExecutionException closing){if(!context.isCancelled())response.onError(Status.UNAVAILABLE.asRuntimeException());}
+            }
+            @Override public void onFailure(Throwable failure){pending.remove(future);if(!context.isCancelled())response.onError(Status.fromCode(Status.fromThrowable(failure).getCode()).asRuntimeException());}
+        },MoreExecutors.directExecutor());
+    }
+    private void capture(Object request){
+        if(request instanceof AuthSsoEnrollRequest value&&value.hasBinding()){
+            var b=value.getBinding();enrollment=new EnrollmentCapture(EnrollmentBinding.newBuilder().setIssuer(b.getIssuer()).setSubject(b.getSubject()).setClientId(b.getClientId())
+                .setProviderRootSessionId(b.getProviderRootSessionId()).setProviderTabId(b.getProviderTabId()).setAuthenticationSessionId(b.getAuthenticationSessionId()).build(),value.getEmail(),value.getPhoneNumber());
+        }
+        if(request instanceof AuthSsoProofWrite value)session=com.arman.bank.rpc.sso.v1.SessionBinding.newBuilder().setIssuer(value.getIssuer()).setSubject(value.getSubject())
+            .setClientId(value.getClientId()).setUserSessionId(value.getUserSessionId()).build();
+    }
+    void arm(String operation,int milliseconds){
+        String method=switch(operation){case "stage"->"StageCodeIntent";case "lookup"->"LookupCodeIntentKey";case "confirm"->"ConfirmCodeIntent";default->throw DriverSettings.refused();};
+        if(milliseconds<1||milliseconds>3900||!armed.add(method))throw DriverSettings.refused();delays.computeIfAbsent(method,k->new AtomicInteger()).set(milliseconds);
+    }
+    private SsoObservationsRpcGrpc.SsoObservationsRpcBlockingStub stub(){return RpcCalls.boundedPurpose(SsoObservationsRpcGrpc.newBlockingStub(sso.channel()),Duration.ofSeconds(4));}
+    private void observeEnrollment(){
+        var captured=enrollment;if(captured==null)throw DriverSettings.refused();var facts=stub().observeEnrollment(captured.binding());
+        if(!facts.hasBinding()||!facts.getBinding().equals(captured.binding())||!facts.hasEnabled()||!facts.getEnabled()||!facts.hasAuthenticationSessionActive()||!facts.getAuthenticationSessionActive()
+            ||!facts.hasEmail()||!facts.getEmail().equals(captured.email())||!facts.hasPhoneNumber()||!facts.getPhoneNumber().equals(captured.phone())
+            ||!facts.hasAuthenticationSessionExpiresAt()||!Instant.now().isBefore(Instant.parse(facts.getAuthenticationSessionExpiresAt())))throw DriverSettings.refused();
+        enrollmentProbes.incrementAndGet();
+    }
+    private void observeSession(){
+        var captured=session;if(captured==null)throw DriverSettings.refused();var facts=stub().observeCodeSession(captured);
+        if(!facts.hasBinding()||!facts.getBinding().equals(captured)||!facts.hasEnabled()||!facts.getEnabled()||!facts.hasUserSessionActive()||!facts.getUserSessionActive()
+            ||!facts.hasClientSessionActive()||!facts.getClientSessionActive()||!facts.hasObservedAt()||!facts.hasValidUntil()
+            ||!Instant.parse(facts.getValidUntil()).isAfter(Instant.parse(facts.getObservedAt())))throw DriverSettings.refused();sessionProbes.incrementAndGet();
+    }
+    private void control(HttpExchange exchange){
+        try{
+            var supplied=exchange.getRequestHeaders().get("X-ArMoney-Rpc-Control-Key");
+            if(supplied==null||supplied.size()!=1||supplied.getFirst().length()>512||!MessageDigest.isEqual(supplied.getFirst().getBytes(StandardCharsets.US_ASCII),settings.get("CONTROL_KEY").getBytes(StandardCharsets.US_ASCII))){reply(exchange,401,"{}");return;}
+            if(exchange.getRequestURI().getRawQuery()!=null||exchange.getRequestHeaders().containsKey("Transfer-Encoding")){reply(exchange,400,"{}");return;}
+            var requestLength=exchange.getRequestHeaders().get("Content-Length");
+            if(requestLength!=null&&(requestLength.size()!=1||!requestLength.getFirst().equals("0"))){reply(exchange,400,"{}");return;}
+            String path=exchange.getRequestURI().getPath();
+            if(exchange.getRequestMethod().equals("GET")&&path.equals("/control/state")){reply(exchange,200,state());return;}
+            var length=exchange.getRequestHeaders().get("Content-Length");
+            if(!exchange.getRequestMethod().equals("POST")||length==null||length.size()!=1||!length.getFirst().equals("0")){reply(exchange,400,"{}");return;}
+            if(path.equals("/control/observe-enrollment"))observeEnrollment();
+            else if(path.equals("/control/observe-session"))observeSession();
+            else if(path.matches("/control/arm/(stage|lookup|confirm)/[1-9][0-9]{0,3}")){var parts=path.split("/");arm(parts[3],Integer.parseInt(parts[4]));}
+            else {reply(exchange,404,"{}");return;}
+            reply(exchange,200,state());
+        }catch(Exception unavailable){try{reply(exchange,503,"{}");}catch(Exception ignored){exchange.close();}}
+    }
+    private String state(){
+        var out=new StringBuilder("{\"captured_enrollment\":").append(enrollment!=null).append(",\"captured_session\":").append(session!=null)
+            .append(",\"enrollment_probes\":").append(enrollmentProbes.get()).append(",\"session_probes\":").append(sessionProbes.get()).append(",\"methods\":{");
+        boolean first=true;for(String name:List.of("Enroll","EnrollmentStatus","IssueChallenge","ConsumeChallenge","WriteLoginProof","ResolveLoginProof","StageCodeIntent","LookupCodeIntentKey","ConfirmCodeIntent")){
+            if(!first)out.append(',');first=false;out.append('"').append(name).append("\":{\"attempts\":").append(attempts.getOrDefault(name,new AtomicInteger()).get())
+                .append(",\"sent\":").append(sent.getOrDefault(name,new AtomicInteger()).get()).append(",\"discarded\":").append(discarded.getOrDefault(name,new AtomicInteger()).get())
+                .append(",\"admitted_budget_ms\":").append(budgets.getOrDefault(name,new AtomicLong()).get()).append('}');
+        }return out.append("}}").toString();
+    }
+    private static void reply(HttpExchange exchange,int status,String body)throws Exception{byte[] bytes=body.getBytes(StandardCharsets.US_ASCII);exchange.getResponseHeaders().set("Content-Type","application/json");exchange.getResponseHeaders().set("Cache-Control","no-store");exchange.sendResponseHeaders(status,bytes.length);try(var stream=exchange.getResponseBody()){stream.write(bytes);}finally{exchange.close();}}
+    @Override public synchronized void close(){if(closed)return;closed=true;if(control!=null)control.stop(0);if(controls!=null)controls.shutdownNow();if(host!=null)host.close();pending.forEach(future->future.cancel(true));timer.shutdownNow();sso.close();auth.close();enrollment=null;session=null;}
+}
