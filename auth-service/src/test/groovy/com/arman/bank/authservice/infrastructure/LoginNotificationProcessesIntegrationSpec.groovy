@@ -55,17 +55,33 @@ class LoginNotificationProcessesIntegrationSpec extends Specification {
     int request(int port,String path,String method='POST'){
         try{def response=client.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:${port}/${path}")).timeout(Duration.ofSeconds(3)).method(method,HttpRequest.BodyPublishers.noBody()).build(),HttpResponse.BodyHandlers.discarding());failureCategory=response.headers().firstValue('X-Fixture-Failure').orElse('NONE');response.statusCode()}catch(IOException ignored){0}
     }
-    static void await(int seconds,Closure condition){long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(seconds);while(!condition.call()&&System.nanoTime()<end)Thread.sleep(100);assert condition.call()}
+    static void await(int seconds,Closure condition,Closure diagnostics={[:]}){
+        long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(seconds)
+        while(true){
+            // PENDING is transient: accept the observed state instead of probing it again.
+            if(condition.call())return
+            assert System.nanoTime()<end:[category:'AWAIT_TIMEOUT',outbox:diagnostics.call()]
+            Thread.sleep(100)
+        }
+    }
+    Map safeState(){def current=row();[state:current?.state in ['PENDING','LEASED','SENT','DEAD','EXPIRED','SKIPPED']?current.state:'ABSENT_OR_OTHER',attempts:current?.attempts instanceof Number?current.attempts:-1]}
     def row(){fixture.row('login_notification_outbox')}
     def 'SMTP outage leaves authenticated session usable and actual restarted child recovers one encrypted notice'(){
-        given:int port=start()
+        given:
+        int probes=0
+        await(1){++probes==1}
+        assert probes==1 // The next observation would be false; observed success must stand.
+        boolean rejectedTimeout=false
+        try{await(0){false}}catch(AssertionError expected){rejectedTimeout=true}
+        assert rejectedTimeout // A predicate never observed true must still fail.
+        int port=start()
         when:
         ['refresh','missing-proof','wrong-session','unknown-email'].each{assert request(port,'negative/'+it)==401}
         assert fixture.count('login_notification_outbox')==0
         assert fixture.count('managed_banking_sessions')==0
         assert request(port,'login')==200:failureCategory
         then:
-        await(12){row()?.state=='PENDING'&&row().attempts>=1}
+        await(12,{def observed=row();observed?.state=='PENDING'&&observed.attempts>=1},{safeState()})
         row().ciphertext!=null
         request(port,'validate')==200
         request(port,'replay')==401
