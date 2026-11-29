@@ -46,6 +46,42 @@ class HistoricalLoginNoticeIntegrationSpec extends Specification {
     def contacts(boolean matching=true){[
         observe:{query,remaining->matching?new HistoricalNoticeContacts.Observation('verified@example.test',Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS),Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS).plusSeconds(5),null):new HistoricalNoticeContacts.Observation(null,null,null,HistoricalNoticeContacts.Rejection.CONTACT_CHANGED_OR_BINDING_MISMATCH)},close:{}] as HistoricalNoticeContacts}
     def worker(HistoricalNoticeContacts observed,Closure sender){new LoginNotificationWorker(intents,observed,{owner->'Safe profile'} as LoginNotificationProfiles,sender as LoginNotificationWorker.Sender)}
+    def 'post prepare pause past contact deadline refuses SMTP and fresh authority retry sends once'(){
+        given:def c=candidate();intents.register(c);exchange(c);int sends=0;int observations=0
+        def observed=[observe:{query,remaining->observations++;def now=Instant.now();new HistoricalNoticeContacts.Observation('verified@example.test',now,now.plusMillis(observations==1?2000:5000),null)},close:{}] as HistoricalNoticeContacts
+        def worker=LoginNotificationWorker.historical(intents,observed,{owner->'Safe profile'} as LoginNotificationProfiles,{prepared->
+            if(observations==1){
+                // Pause after prepare (as rendering/scheduling can) until the authoritative DB clock expires the frozen observation.
+                while(database.transaction{sql->sql.fetchOne('select clock_timestamp()>=cast(? as timestamptz)',prepared.observationUntil().toString()).get(0,Boolean)}==false)Thread.sleep(10)
+            }
+            intents.send(prepared,{claim->sends++;Result.ACCEPTED} as LoginNotificationWorker.Sender)
+        } as LoginNotificationWorker.HistoricalSender)
+        when:worker.tick()
+        then:sends==0;event().state=='PENDING';outbox().state=='PENDING'
+        when:database.transaction{sql->sql.execute("update historical_login_notice_events set next_attempt_at=clock_timestamp() where state='PENDING'");sql.execute("update login_notification_outbox set next_attempt_at=clock_timestamp() where state='PENDING'")};worker.tick()
+        then:observations==2;sends==1;event().state=='SENT';outbox().state=='SENT'
+        cleanup:worker?.close()
+    }
+    def 'delayed final admission commit acknowledgement cannot use an expired observation budget'(){
+        given:def c=candidate();intents.register(c);exchange(c)
+        def pending=intents.claim().orElseThrow();def prepared=intents.prepareDelivery(pending,contacts().observe(pending.query(),Duration.ofSeconds(4)),'Safe profile').orElseThrow();int sends=0;int reads=0
+        // The second monotonic read happens only AFTER the real final admission transaction
+        // commits; model a delayed ACK consuming more than the immutable five-second lease.
+        def monotonic={->reads++;reads==1?0L:Duration.ofSeconds(6).toNanos()} as java.util.function.LongSupplier
+        when:def result=intents.send(prepared,{claim->sends++;Result.ACCEPTED} as LoginNotificationWorker.Sender,monotonic)
+        then:reads==2;result==Result.TRANSIENT_FAILURE;sends==0;event().state=='LEASED'
+        when:intents.finish(pending,prepared.claim(),result)
+        then:event().state=='PENDING';outbox().state=='PENDING'
+    }
+    def 'replacement of the original event lease after prepare prevents old SMTP admission'(){
+        given:def c=candidate();intents.register(c);exchange(c)
+        def pending=intents.claim().orElseThrow();def prepared=intents.prepareDelivery(pending,contacts().observe(pending.query(),Duration.ofSeconds(4)),'Safe profile').orElseThrow();int sends=0
+        when:database.transaction{it.execute("update historical_login_notice_events set lease_id=? where id=?",UUID.randomUUID(),pending.id())}
+        def result=intents.send(prepared,{claim->sends++;Result.ACCEPTED} as LoginNotificationWorker.Sender)
+        then:result==Result.TRANSIENT_FAILURE;sends==0;event().state=='LEASED';outbox().state=='LEASED'
+        when:intents.finish(pending,prepared.claim(),Result.ACCEPTED)
+        then:event().state=='LEASED';outbox().state=='LEASED'
+    }
     def 'candidate registration is ownerless durable idempotent and exact alias conflicts do not overwrite'(){
         given:def c=candidate()
         when:def ack=intents.register(c);def replay=intents.register(c)

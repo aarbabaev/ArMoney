@@ -54,7 +54,10 @@ authenticates its separate purpose and reads the current provider user. It binds
 a fresh request nonce, exact event and sealed commitment, requires the same
 currently verified recipient and enabled source, and returns an observation valid
 for at most five seconds. Auth also rechecks its owner/source/security state and
-lease. It never promotes token/cache contact into current recipient authority.
+lease. Prepared work retains the original observation and lease deadlines. A final
+admission check after rendering rejects expired or replaced leases before SMTP
+starts, including time spent waiting for a database commit acknowledgement.
+It never promotes token/cache contact into current recipient authority.
 Ordinary logout or session expiry does not invalidate an already committed login
 event; security or contact revocation remains a separate delivery constraint.
 

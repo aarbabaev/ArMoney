@@ -21,7 +21,7 @@ public final class LoginNotificationResources implements AutoCloseable {
         GrpcHistoricalNoticeContacts contacts=null;
         try{
             contacts=new GrpcHistoricalNoticeContacts(settings);var intents=new PostgresHistoricalLoginNoticeIntents(database,settings);var smtp=new MailtrapSmtp(config.email);
-            var worker=new LoginNotificationWorker(intents,contacts,profiles,claim->{var email=LoginEmail.render(claim.occurredAt(),claim.displayName());return smtp.send(claim.recipient(),email.subject(),email.text(),email.html());});
+            var worker=LoginNotificationWorker.historical(intents,contacts,profiles,prepared->{var claim=prepared.claim();var email=LoginEmail.render(claim.occurredAt(),claim.displayName());return intents.send(prepared,admitted->smtp.send(admitted.recipient(),email.subject(),email.text(),email.html()));});
             return Optional.of(new LoginNotificationResources(profiles,worker,contacts,intents));
         }catch(RuntimeException|Error failure){try{if(contacts!=null)contacts.close();}finally{profiles.close();}throw failure;}
     }

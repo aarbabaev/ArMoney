@@ -155,6 +155,40 @@ public final class PostgresHistoricalLoginNoticeIntents {
         if(observation.until().isBefore(now(sql)))throw unavailable();
         return Optional.of(new PostgresLoginNotificationOutbox.Claim(outboxId,pending.lease(),pending.owner(),observation.email(),time(event,"authenticated_at"),attempts,true,display));
     });}
+    record Prepared(Pending pending,PostgresLoginNotificationOutbox.Claim claim,Instant observationUntil,Instant leaseUntil){
+        @Override public String toString(){return "HistoricalNoticePrepared[REDACTED]";}
+    }
+    Optional<Prepared> prepareDelivery(Pending pending,HistoricalNoticeContacts.Observation observation,String name){
+        var claim=prepare(pending,observation,name);if(claim.isEmpty())return Optional.empty();
+        return database.transaction(sql->{
+            Record event=leased(sql,pending);if(event==null)return Optional.empty();
+            Record outbox=sql.fetchOne("select * from login_notification_outbox where id=? and historical_intent_id=? and state='LEASED' and lease_id=? and leased_until>clock_timestamp() for update",claim.get().id(),pending.id(),claim.get().lease());
+            if(outbox==null)return Optional.empty();
+            Instant deadline=Collections.min(List.of(time(event,"leased_until"),time(event,"delivery_deadline"),time(outbox,"leased_until"),time(outbox,"expires_at")));
+            return Optional.of(new Prepared(pending,claim.get(),observation.until(),deadline));
+        });
+    }
+    // Called after rendering, immediately before the SMTP transport. The DB check cannot
+    // make an external network effect atomic; the remaining TOCTOU is explicitly bounded.
+    Result send(Prepared prepared,LoginNotificationWorker.Sender sender)throws InterruptedException{
+        return send(prepared,sender,System::nanoTime);
+    }
+    Result send(Prepared prepared,LoginNotificationWorker.Sender sender,java.util.function.LongSupplier monotonic)throws InterruptedException{
+        long started=monotonic.getAsLong();
+        long remainingNanos=database.transaction(sql->{
+            PostgresVerificationProjectionStore.lockControls(sql);PostgresLegacyMigrationStore.lockOwner(sql,prepared.pending().owner());
+            Record event=leased(sql,prepared.pending());if(event==null||!localCurrent(sql,event))return 0L;
+            Record outbox=sql.fetchOne("select id from login_notification_outbox where id=? and historical_intent_id=? and state='LEASED' and lease_id=? and leased_until>clock_timestamp() and expires_at>clock_timestamp() for update",prepared.claim().id(),prepared.pending().id(),prepared.claim().lease());
+            Instant checked=now(sql);
+            if(outbox==null)return 0L;
+            Instant until=prepared.observationUntil().isBefore(prepared.leaseUntil())?prepared.observationUntil():prepared.leaseUntil();
+            return checked.isBefore(until)?Duration.between(checked,until).toNanos():0L;
+        });
+        // Anchor BEFORE the transaction and subtract all elapsed time, including commit
+        // acknowledgement delay. This conservatively understates the DB-clock remainder.
+        long elapsed=monotonic.getAsLong()-started;
+        return remainingNanos>0&&elapsed>=0&&elapsed<remainingNanos?sender.send(prepared.claim()):Result.TRANSIENT_FAILURE;
+    }
     void finish(Pending pending,PostgresLoginNotificationOutbox.Claim claim,Result result){database.transaction(sql->{
         Record event=leased(sql,pending);if(event==null)return null;
         Record outbox=sql.fetchOne("select * from login_notification_outbox where id=? and historical_intent_id=? and state='LEASED' and lease_id=? and leased_until>clock_timestamp() for update",claim.id(),pending.id(),claim.lease());if(outbox==null)return null;
