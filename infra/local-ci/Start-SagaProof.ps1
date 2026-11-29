@@ -1,0 +1,255 @@
+#requires -Version 7.2
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$SourceDirectory,
+    [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{40}$')][string]$Revision,
+    [Parameter(Mandatory)][ValidatePattern('^armoney-saga-proof-[a-f0-9]{32}$')][string]$Project,
+    [Parameter(Mandatory)][string]$OutputDirectory,
+    [ValidateRange(1, 260)][int]$MaximumMinutes = 240
+)
+$ErrorActionPreference = 'Stop'
+if ($env:DOCKER_HOST -or $env:DOCKER_CONTEXT) { throw 'Ambient Docker routing is forbidden.' }
+$proofRoot = (Resolve-Path -LiteralPath $SourceDirectory).Path
+$proofTop = (& git -C $proofRoot rev-parse --show-toplevel).Trim()
+if ($LASTEXITCODE -ne 0 -or [IO.Path]::GetFullPath($proofTop) -ne $proofRoot) { throw 'Canonical repository root required.' }
+$proofOutput = [IO.Path]::GetFullPath($OutputDirectory)
+if (Test-Path -LiteralPath $proofOutput) { throw 'Output must be a new directory; overwriting is forbidden.' }
+if ($proofOutput.StartsWith($proofRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase) -or $proofOutput -eq $proofRoot) { throw 'Output must be outside the checkout.' }
+$proofHead = (& git -C $proofRoot rev-parse HEAD).Trim()
+if ($LASTEXITCODE -ne 0 -or $proofHead -ne $Revision) { throw 'Exact committed HEAD required.' }
+& git -C $proofRoot diff --quiet HEAD --
+if ($LASTEXITCODE -ne 0) { throw 'Tracked changes must be committed; untracked files are never bundled.' }
+$proofDeadline = [DateTime]::UtcNow.AddMinutes($MaximumMinutes)
+$proofOwned = $false
+$proofDaemon = $null
+$proofRunner = $null
+$proofFailure = $null
+$proofResources = @{}
+$proofComposePath = Join-Path $PSScriptRoot 'compose.saga-proof.yaml'
+$proofComposeSha = (Get-FileHash -LiteralPath $proofComposePath -Algorithm SHA256).Hash
+$proofDaemonImage = $null
+$proofCleanupErrors = [Collections.Generic.List[string]]::new()
+$proofReportsSaved = $false
+$proofOldProject = $env:SAGA_PROOF_PROJECT
+$proofOldRevision = $env:SAGA_PROOF_REVISION
+$env:SAGA_PROOF_PROJECT = $Project
+$env:SAGA_PROOF_REVISION = $Revision
+$proofCompose = @('compose', '--project-name', $Project, '--env-file', (Join-Path $proofOutput 'empty.env'), '-f', (Join-Path $PSScriptRoot 'compose.saga-proof.yaml'))
+
+function Invoke-ProofDocker {
+    param([string[]]$Arguments, [int]$Seconds = 120, [switch]$Cleanup)
+    if ($Arguments[0] -eq 'compose') { Assert-ProofComposeFrozen }
+    if ($Arguments[0] -in @('start', 'exec', 'cp')) {
+        foreach ($argument in $Arguments) {
+            if ($argument -match '^([a-f0-9]{64})(?::/|$)') {
+                $targetId = $Matches[1]
+                $role = if ($targetId -eq $proofDaemon) { 'daemon' } elseif ($targetId -eq $proofRunner) { 'runner' } else { throw 'Unrecorded proof operation target.' }
+                $target = @(Invoke-ProofDocker -Arguments @('container', 'inspect', $targetId) -Cleanup | ConvertFrom-Json)[0]
+                Assert-ProofShape -Row $target -Role $role
+            }
+        }
+    }
+    $remaining = [int]($proofDeadline - [DateTime]::UtcNow).TotalSeconds
+    if (-not $Cleanup -and $remaining -le 0) { throw 'Proof lifetime expired.' }
+    if (-not $Cleanup) { $Seconds = [Math]::Min($Seconds, $remaining) }
+    $info = [Diagnostics.ProcessStartInfo]::new('docker')
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    foreach ($arg in (@('--context', 'desktop-linux') + $Arguments)) { $info.ArgumentList.Add($arg) }
+    $process = [Diagnostics.Process]::Start($info)
+    $stdout = $process.StandardOutput.ReadToEndAsync()
+    $stderr = $process.StandardError.ReadToEndAsync()
+    if (-not $process.WaitForExit($Seconds * 1000)) { $process.Kill($true); throw 'Bounded Docker operation timed out.' }
+    $null = $stderr.GetAwaiter().GetResult()
+    if ($process.ExitCode -ne 0) { throw 'Proof Docker operation failed; raw diagnostics withheld.' }
+    return $stdout.GetAwaiter().GetResult().Trim()
+}
+function Assert-ProofComposeFrozen {
+    if ((Get-FileHash -LiteralPath $proofComposePath -Algorithm SHA256).Hash -ne $proofComposeSha) { throw 'Reviewed Compose bytes changed.' }
+}
+function Assert-ProofShape {
+    param($Row, [string]$Role)
+    $hostConfig = $Row.HostConfig
+    $expectedImage = if ($Role -eq 'daemon') { $proofDaemonImage } else { 'sha256:7cf4aea277ca4c4710b769b39aa91dac34d51c313cfddc0065d76acc718b7460' }
+    if (-not $expectedImage -or $Row.Image -ne $expectedImage -or [bool]$hostConfig.Privileged -ne ($Role -eq 'daemon')) { throw 'Proof image or privilege shape rejected.' }
+    foreach ($field in @('Devices', 'DeviceRequests', 'VolumesFrom', 'CapAdd')) { if (@($hostConfig.$field | Where-Object { $_ }).Count) { throw 'Proof device/capability inheritance rejected.' } }
+    foreach ($field in @('PidMode', 'UTSMode', 'UsernsMode')) { if ($hostConfig.$field) { throw 'Proof host namespace rejected.' } }
+    if ($hostConfig.IpcMode -and $hostConfig.IpcMode -ne 'private') { throw 'Proof IPC namespace rejected.' }
+    if ($hostConfig.PublishAllPorts -or @($hostConfig.PortBindings.PSObject.Properties).Count) { throw 'Proof published ports rejected.' }
+    foreach ($port in $Row.NetworkSettings.Ports.PSObject.Properties) { if (@($port.Value | Where-Object { $_ }).Count) { throw 'Proof published endpoint rejected.' } }
+    $targets = if ($Role -eq 'daemon') { @{ '/var/lib/docker'='proof-data'; '/run/inner-docker'='proof-socket'; '/work'='proof-workspace' } } else { @{ '/run/inner-docker'='proof-socket'; '/work'='proof-workspace'; '/artifacts'='proof-artifacts' } }
+    $volumes = @{}
+    foreach ($volume in @(Read-ProofRows 'volume')) { $volumes[$volume.Name] = $volume }
+    if (@($Row.Mounts).Count -ne 3 -or @($Row.Mounts.Destination | Select-Object -Unique).Count -ne 3) { throw 'Proof mount count rejected.' }
+    foreach ($mount in $Row.Mounts) {
+        $suffix = $targets[$mount.Destination]
+        $name = "${Project}_$suffix"
+        $volume = $volumes[$name]
+        if (-not $suffix -or -not $volume -or $volume.Labels.'io.armoney.saga-proof' -ne $Project -or $volume.Driver -ne 'local' -or $volume.Scope -ne 'local' -or @($volume.Options.PSObject.Properties).Count -or $mount.Type -ne 'volume' -or $mount.Name -ne $name -or $mount.Source -ne $volume.Mountpoint -or -not $mount.RW) { throw 'Proof host/foreign mount rejected.' }
+    }
+    foreach ($bind in @($hostConfig.Binds | Where-Object { $_ })) {
+        $allowed = $false
+        foreach ($target in $targets.Keys) { if ($bind -eq "${Project}_$($targets[$target]):${target}:rw" -or $bind -eq "${Project}_$($targets[$target]):${target}") { $allowed = $true } }
+        if (-not $allowed) { throw 'Proof host bind rejected.' }
+    }
+    if ($Role -eq 'daemon') {
+        if ($hostConfig.NetworkMode -ne "${Project}_default" -or @($Row.NetworkSettings.Networks.PSObject.Properties).Count -ne 1 -or -not $Row.NetworkSettings.Networks."${Project}_default") { throw 'Proof daemon network rejected.' }
+        $networks = @(Read-ProofRows 'network')
+        if ($networks.Count -ne 1 -or $networks[0].Name -ne "${Project}_default" -or $networks[0].Driver -ne 'bridge' -or $networks[0].Scope -ne 'local' -or $networks[0].Labels.'io.armoney.saga-proof' -ne $Project) { throw 'Proof network driver rejected.' }
+        $expected = @('dockerd', '--host=unix:///run/inner-docker/docker.sock', "--label=io.armoney.saga-proof=$Project", '--storage-driver=overlay2')
+        if (($Row.Config.Cmd | ConvertTo-Json -Compress) -ne ($expected | ConvertTo-Json -Compress)) { throw 'Proof daemon command rejected.' }
+    } else {
+        if (-not $proofDaemon -or $hostConfig.NetworkMode -ne "container:$proofDaemon") { throw 'Proof runner network target rejected.' }
+        if (($Row.Config.Entrypoint | ConvertTo-Json -Compress) -ne (@('/bin/bash') | ConvertTo-Json -Compress)) { throw 'Proof runner entrypoint rejected.' }
+    }
+}
+function Read-ProofRows {
+    param([string]$Kind)
+    $listArguments = @($Kind, 'ls', '-q', '--filter', "label=com.docker.compose.project=$Project")
+    if ($Kind -eq 'container') { $listArguments = @($Kind, 'ls', '-aq', '--filter', "label=com.docker.compose.project=$Project") }
+    $ids = Invoke-ProofDocker -Arguments $listArguments -Cleanup
+    if (-not $ids) { return @() }
+    return @((Invoke-ProofDocker -Arguments (@($Kind, 'inspect') + @($ids -split '\r?\n')) -Cleanup | ConvertFrom-Json))
+}
+function Assert-ProofCollisionFree {
+    foreach ($kind in @('container', 'volume', 'network')) {
+        $listArguments = @($kind, 'ls', '--format', '{{json .}}')
+        if ($kind -eq 'container') { $listArguments = @($kind, 'ls', '-a', '--format', '{{json .}}') }
+        $rows = Invoke-ProofDocker -Arguments $listArguments
+        foreach ($line in @($rows -split '\r?\n' | Where-Object { $_ })) {
+            $row = $line | ConvertFrom-Json
+            if (($row.Names -like "$Project*") -or ($row.Name -like "$Project*") -or ($row.Labels -like "*com.docker.compose.project=$Project*")) { throw 'Proof project collision; no resources adopted.' }
+        }
+    }
+}
+function Capture-ProofInventory {
+    param([switch]$OwnershipOnly)
+    # Only the two exact roles in this fresh, collision-checked project may be
+    # recovered after a partial create. Existing recorded identities never change.
+    foreach ($row in @(Read-ProofRows 'container')) {
+        $role = $row.Config.Labels.'com.docker.compose.service'
+        if ($role -notin @('daemon', 'runner') -or $row.Config.Labels.'io.armoney.saga-proof' -ne $Project -or $row.Name -ne "/${Project}-${role}-1" -or $row.Id -notmatch '^[a-f0-9]{64}$') { throw 'Unknown proof container; inventory refused.' }
+        $known = if ($role -eq 'daemon') { $script:proofDaemon } else { $script:proofRunner }
+        if ($known -and $known -ne $row.Id) { throw 'Proof container identity changed.' }
+        if ($role -eq 'daemon') { $script:proofDaemon = $row.Id } else { $script:proofRunner = $row.Id }
+        if (-not $OwnershipOnly) { Assert-ProofShape -Row $row -Role $role }
+    }
+    foreach ($kind in @('volume', 'network')) {
+        $names = if ($kind -eq 'volume') { @('proof-data', 'proof-socket', 'proof-workspace', 'proof-artifacts') | ForEach-Object { "${Project}_$_" } } else { @("${Project}_default") }
+        foreach ($row in @(Read-ProofRows $kind)) {
+            if ($row.Name -notin $names -or $row.Labels.'io.armoney.saga-proof' -ne $Project) { throw 'Unknown proof resource; inventory refused.' }
+            $known = $proofResources[$row.Name]
+            if ($known -and ($known.id -ne $row.Id -or $known.created -ne $row.CreatedAt)) { throw 'Proof resource identity changed.' }
+            $proofResources[$row.Name] = @{ kind=$kind; id=$row.Id; created=$row.CreatedAt }
+        }
+    }
+}
+function Invoke-ProofCleanup {
+    try { Capture-ProofInventory -OwnershipOnly } catch { $proofCleanupErrors.Add('INVENTORY_REFUSED'); return }
+    if ($proofRunner) {
+        try { Invoke-ProofDocker -Arguments @('stop', '--time', '65', $proofRunner) -Seconds 80 -Cleanup | Out-Null } catch { $proofCleanupErrors.Add('RUNNER_STOP_FAILED') }
+        try {
+            Invoke-ProofDocker -Arguments @('cp', "${proofRunner}:/artifacts/saga-ci", (Join-Path $proofOutput 'reports')) -Seconds 120 -Cleanup | Out-Null
+            $script:proofReportsSaved = $true
+        } catch { $proofCleanupErrors.Add('REPORTS_UNAVAILABLE') }
+    } else { $proofCleanupErrors.Add('REPORTS_UNAVAILABLE') }
+    if ($proofDaemon) {
+        try { Invoke-ProofDocker -Arguments @('stop', '--time', '15', $proofDaemon) -Seconds 30 -Cleanup | Out-Null } catch { $proofCleanupErrors.Add('DAEMON_STOP_FAILED') }
+    }
+    # Re-admit identities after report collection; report failure never skips this.
+    try { Capture-ProofInventory -OwnershipOnly } catch { $proofCleanupErrors.Add('INVENTORY_REFUSED'); return }
+    foreach ($id in @($proofRunner, $proofDaemon) | Where-Object { $_ }) {
+        try { Invoke-ProofDocker -Arguments @('rm', $id) -Cleanup | Out-Null } catch { $proofCleanupErrors.Add('CONTAINER_REMOVE_FAILED') }
+    }
+    foreach ($kind in @('volume', 'network')) {
+        foreach ($entry in @($proofResources.GetEnumerator() | Where-Object { $_.Value.kind -eq $kind })) {
+            try { Invoke-ProofDocker -Arguments @($kind, 'rm', $entry.Key) -Cleanup | Out-Null } catch { $proofCleanupErrors.Add('RESOURCE_REMOVE_FAILED') }
+        }
+    }
+}
+
+try {
+    # No generated source, untracked files, credentials or home caches enter this bundle.
+    New-Item -ItemType Directory -Path $proofOutput | Out-Null
+    [IO.File]::WriteAllText((Join-Path $proofOutput 'empty.env'), '')
+    Assert-ProofCollisionFree
+    $proofBundle = Join-Path $proofOutput 'source.bundle'
+    & git -C $proofRoot bundle create $proofBundle HEAD
+    if ($LASTEXITCODE -ne 0) { throw 'Committed source bundle failed.' }
+    $pins = @(
+        'postgres@sha256:ef257d85f76e48da1c64832459b59fcaba1a4dac97bf5d7450c77753542eee94',
+        'curlimages/curl@sha256:463eaf6072688fe96ac64fa623fe73e1dbe25d8ad6c34404a669ad3ce1f104b6',
+        'docker@sha256:3f3c01aaaebf7cce837356b688b7c059a4749f10bd7660dec7c58fc454a283f0',
+        'eclipse-temurin@sha256:ccbad9e7cb84c27092b12c40a4143e5733e050db9c3784d84f632dcf423fb2ef',
+        'apache/kafka:4.3.1@sha256:77e3df9054047a88b520d0cc46e16696d3b22022e1d580aeccd2632df6532837'
+    )
+    foreach ($pin in $pins) {
+        $row = @(Invoke-ProofDocker -Arguments @('image', 'inspect', $pin) | ConvertFrom-Json)[0]
+        if ($row.Os -ne 'linux' -or $row.Architecture -ne 'amd64' -or $row.RepoDigests -notcontains ($pin -replace ':4.3.1@', '@')) { throw 'Preprovisioned immutable dependency rejected.' }
+        if ($pin -eq 'docker@sha256:3f3c01aaaebf7cce837356b688b7c059a4749f10bd7660dec7c58fc454a283f0') { $proofDaemonImage = $row.Id }
+    }
+    $runnerImage = 'sha256:7cf4aea277ca4c4710b769b39aa91dac34d51c313cfddc0065d76acc718b7460'
+    $row = @(Invoke-ProofDocker -Arguments @('image', 'inspect', $runnerImage) | ConvertFrom-Json)[0]
+    if ($row.Id -ne $runnerImage -or $row.Os -ne 'linux' -or $row.Architecture -ne 'amd64') { throw 'Runner identity differs.' }
+    $imageArchive = Join-Path $proofOutput 'dependencies.tar'
+    Invoke-ProofDocker -Arguments (@('image', 'save', '--output', $imageArchive) + $pins) -Seconds 1200 | Out-Null
+    $proofOwned = $true
+    Invoke-ProofDocker -Arguments ($proofCompose + @('create', '--no-build', 'daemon')) -Seconds 240 | Out-Null
+    Capture-ProofInventory
+    if ($proofDaemon -notmatch '^[a-f0-9]{64}$') { throw 'Daemon container identity unavailable.' }
+    Invoke-ProofDocker -Arguments @('start', $proofDaemon) | Out-Null
+    $daemonReady = $false
+    for ($attempt = 0; $attempt -lt 36; $attempt++) {
+        try { Invoke-ProofDocker -Arguments @('exec', $proofDaemon, 'docker', '--host=unix:///run/inner-docker/docker.sock', 'info') | Out-Null; $daemonReady = $true; break } catch { Start-Sleep -Seconds 5 }
+    }
+    if (-not $daemonReady) { throw 'Owned daemon did not become ready.' }
+    $inner = Invoke-ProofDocker -Arguments @('exec', $proofDaemon, 'docker', '--host=unix:///run/inner-docker/docker.sock', 'info', '--format', '{{json .}}') | ConvertFrom-Json
+    if (-not $inner.ID -or $inner.Containers -ne 0 -or $inner.Labels -notcontains "io.armoney.saga-proof=$Project") { throw 'Fresh owned inner daemon required.' }
+    Invoke-ProofDocker -Arguments @('cp', $imageArchive, "${proofDaemon}:/tmp/dependencies.tar") -Seconds 1200 | Out-Null
+    Invoke-ProofDocker -Arguments @('exec', $proofDaemon, 'docker', '--host=unix:///run/inner-docker/docker.sock', 'load', '--input', '/tmp/dependencies.tar') -Seconds 1200 | Out-Null
+    foreach ($pin in $pins) {
+        $innerImage = $null
+        try { $innerImage = @(Invoke-ProofDocker -Arguments @('exec', $proofDaemon, 'docker', '--host=unix:///run/inner-docker/docker.sock', 'image', 'inspect', $pin) | ConvertFrom-Json)[0] } catch { }
+        $expectedDigest = $pin -replace ':4.3.1@', '@'
+        if (-not $innerImage -or $innerImage.RepoDigests -notcontains $expectedDigest) {
+            # Save/load may omit repository-digest metadata. Restore it only by
+            # the approved immutable reference inside this verified fresh daemon.
+            Invoke-ProofDocker -Arguments @('exec', $proofDaemon, 'docker', '--host=unix:///run/inner-docker/docker.sock', 'pull', '--quiet', $pin) -Seconds 1200 | Out-Null
+            $innerImage = @(Invoke-ProofDocker -Arguments @('exec', $proofDaemon, 'docker', '--host=unix:///run/inner-docker/docker.sock', 'image', 'inspect', $pin) | ConvertFrom-Json)[0]
+        }
+        if ($innerImage.RepoDigests -notcontains $expectedDigest -or $innerImage.Os -ne 'linux' -or $innerImage.Architecture -ne 'amd64') { throw 'Inner immutable dependency admission failed.' }
+    }
+    Invoke-ProofDocker -Arguments ($proofCompose + @('create', '--no-build', 'runner')) | Out-Null
+    Capture-ProofInventory
+    if ($proofRunner -notmatch '^[a-f0-9]{64}$') { throw 'Runner container identity unavailable.' }
+    Invoke-ProofDocker -Arguments @('cp', $proofBundle, "${proofRunner}:/work/source.bundle") | Out-Null
+    foreach ($kind in @('volume', 'network')) {
+        $expectedNames = if ($kind -eq 'volume') { @('proof-data', 'proof-socket', 'proof-workspace', 'proof-artifacts') | ForEach-Object { "${Project}_$_" } } else { @("${Project}_default") }
+        $resources = @(Read-ProofRows $kind)
+        if ($resources.Count -ne $expectedNames.Count) { throw 'Proof resource inventory differs.' }
+        foreach ($resource in $resources) {
+            if ($resource.Name -notin $expectedNames -or $resource.Labels.'io.armoney.saga-proof' -ne $Project) { throw 'Unexpected proof resource; not adopted.' }
+            $proofResources[$resource.Name] = @{ kind=$kind; id=$resource.Id; created=$resource.CreatedAt }
+        }
+    }
+    @{ project=$Project; revision=$Revision; composeSha256=$proofComposeSha; controllerSha256=(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash; bundleSha256=(Get-FileHash -LiteralPath $proofBundle -Algorithm SHA256).Hash; daemonContainer=$proofDaemon; runnerContainer=$proofRunner; innerDaemon=$inner.ID; githubCiGreen=$false; resources=$proofResources } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $proofOutput 'custody.json')
+    Invoke-ProofDocker -Arguments @('start', $proofRunner) | Out-Null
+    while ($true) {
+        $state = Invoke-ProofDocker -Arguments @('inspect', '--format', '{{json .State}}', $proofRunner) | ConvertFrom-Json
+        if (-not $state.Running) { if ($state.ExitCode -ne 0) { throw 'Manual Saga proof failed; inspect sanitized reports.' }; break }
+        Start-Sleep -Seconds 5
+    }
+} catch { $proofFailure = $_; }
+finally {
+    if ($proofOwned) {
+        Invoke-ProofCleanup
+        @{ project=$Project; revision=$Revision; originalFailure=[bool]$proofFailure; composeSha256=$proofComposeSha; reportsSaved=$proofReportsSaved; cleanupErrors=@($proofCleanupErrors); daemonContainer=$proofDaemon; runnerContainer=$proofRunner; resources=$proofResources; verified=($null -eq $proofFailure -and $proofReportsSaved -and $proofCleanupErrors.Count -eq 0); githubCiGreen=$false } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $proofOutput 'cleanup-receipt.json')
+    }
+    $env:SAGA_PROOF_PROJECT = $proofOldProject
+    $env:SAGA_PROOF_REVISION = $proofOldRevision
+}
+if ($proofFailure) { throw $proofFailure }
+if (-not $proofReportsSaved -or $proofCleanupErrors.Count) { throw 'Manual proof incomplete; see sanitized cleanup receipt.' }
+Write-Host 'Manual Saga proof finished; this does not establish GitHub CI success.'
