@@ -14,10 +14,12 @@ public final class CodeConfirmationConfiguration {
     private final String actor,confirmKey,lookupKey,statusKey;
     private final URI observerOrigin;
     private final byte[] proofRetentionKey;
+    final AuthOutboundSettings outbound;
     public CodeConfirmationConfiguration(Map<String,String> environment){this(environment,Map.of());}
     /** Material owned by an explicitly injected local component may not have environment names.
      * This checks provided bytes, never invents provider key aliases or proves remote ring completeness. */
     public CodeConfirmationConfiguration(Map<String,String> environment,Map<String,byte[]> localMaterials){
+        outbound=AuthOutboundSettings.from(environment);
         Objects.requireNonNull(environment);
         Objects.requireNonNull(localMaterials);
         enabled=flag(environment,"AUTH_SSO_CODE_INTENT_CONFIRMATION_ENABLED");

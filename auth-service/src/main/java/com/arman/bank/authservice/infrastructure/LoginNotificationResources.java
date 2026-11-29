@@ -7,7 +7,7 @@ public final class LoginNotificationResources implements AutoCloseable {
     private LoginNotificationResources(HttpLoginNotificationProfiles profiles,LoginNotificationWorker worker){this.profiles=profiles;this.worker=worker;}
     public static Optional<LoginNotificationResources> open(Database database,LoginNotificationConfiguration config,ManagedBankingKeys keys,LegacyMigrationManagedProofCrypto migration){
         Objects.requireNonNull(config);if(!config.enabled)return Optional.empty();
-        var profiles=new HttpLoginNotificationProfiles(config.users,config.serviceKey);
+        var profiles=config.outbound.selected()?new HttpLoginNotificationProfiles(config.users,config.serviceKey,config.outbound):new HttpLoginNotificationProfiles(config.users,config.serviceKey);
         try{var smtp=new MailtrapSmtp(config.email);var outbox=new PostgresLoginNotificationOutbox(database,keys,migration);
             var worker=new LoginNotificationWorker(outbox,profiles,claim->{var email=LoginEmail.render(claim.occurredAt(),claim.displayName());return smtp.send(claim.recipient(),email.subject(),email.text(),email.html());});
             return Optional.of(new LoginNotificationResources(profiles,worker));

@@ -12,13 +12,21 @@ import java.util.concurrent.*;
 public final class HttpLoginNotificationProfiles implements LoginNotificationProfiles,AutoCloseable {
     private static final ObjectMapper JSON=new ObjectMapper().enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION).enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     private final URI endpoint;private final String key;private final HttpClient client;private volatile boolean closed;
+    private final GrpcUserCore rpc;
     private final Set<CompletableFuture<?>> pending=ConcurrentHashMap.newKeySet();
     public HttpLoginNotificationProfiles(URI origin,String key){this(origin,key,HttpCodeSessionObservations.privateClient());}
+    HttpLoginNotificationProfiles(URI origin,String key,AuthOutboundSettings outbound){
+        if(!outbound.selected())throw new IllegalArgumentException("RPC selection required");
+        HttpVerificationProjection.origin(origin);HttpVerificationProjection.credential(key);
+        endpoint=origin.resolve("/v1/users/me");this.key=key;client=null;rpc=new GrpcUserCore(outbound,outbound.user(origin),key);
+    }
     HttpLoginNotificationProfiles(URI origin,String key,HttpClient client){
+        rpc=null;
         if(origin==null||!Set.of("http","https").contains(origin.getScheme())||origin.getHost()==null||origin.getRawUserInfo()!=null||origin.getRawQuery()!=null||origin.getRawFragment()!=null||!Set.of("","/").contains(origin.getRawPath())||key==null||!key.matches("[!-~]{32,256}")||client.followRedirects()!=HttpClient.Redirect.NEVER)throw new IllegalArgumentException("Invalid notice profile configuration");
         endpoint=origin.resolve("/v1/users/me");this.key=key;this.client=client;
     }
     @Override public String displayName(UUID owner)throws InterruptedException{
+        if(rpc!=null)return rpc.displayName(owner);
         if(owner==null||closed)return null;if(Thread.currentThread().isInterrupted())throw new InterruptedException();
         CompletableFuture<HttpResponse<byte[]>> future=null;byte[] bytes=null;Body body=new Body();
         try{
@@ -41,6 +49,6 @@ public final class HttpLoginNotificationProfiles implements LoginNotificationPro
         public synchronized void onComplete(){result.complete(Arrays.copyOf(bytes,count));Arrays.fill(bytes,(byte)0);}
         synchronized void cancel(){if(subscription!=null)subscription.cancel();result.completeExceptionally(new IllegalStateException("Profile unavailable"));Arrays.fill(bytes,(byte)0);}
     }
-    @Override public void close(){closed=true;pending.forEach(future->future.cancel(true));client.shutdownNow();}
+    @Override public void close(){closed=true;if(rpc!=null){rpc.close();return;}pending.forEach(future->future.cancel(true));client.shutdownNow();}
     @Override public String toString(){return "LoginNotificationProfiles[redacted]";}
 }

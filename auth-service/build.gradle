@@ -15,3 +15,8 @@ dependencies {
     implementation project(':rpc-contracts:auth')
     testImplementation testFixtures(project(':platform-runtime'))
 }
+
+dependencies {
+    implementation project(':rpc-contracts:user')
+    implementation project(':rpc-contracts:sso')
+}

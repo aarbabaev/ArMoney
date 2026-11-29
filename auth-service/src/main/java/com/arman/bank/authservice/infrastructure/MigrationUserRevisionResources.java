@@ -21,7 +21,7 @@ public final class MigrationUserRevisionResources implements AutoCloseable {
         // Never call VerificationProjectionConfiguration.store(database)'s unavailable default.
         var projections=registration.registrationProjections();String writer=registration.registrationProjectionWriter();
         var crypto=new LegacyMigrationManagedProofCrypto(migration.proofId,migration.proof());
-        HttpMigrationUserCurrent current=HttpMigrationUserCurrent.open(revision).orElseThrow(()->new IllegalStateException("Migration User observation unavailable"));
+        HttpMigrationUserCurrent current=HttpMigrationUserCurrent.open(revision,migration.outbound).orElseThrow(()->new IllegalStateException("Migration User observation unavailable"));
         try{
             var mutation=new PostgresMigrationUserMutationStore(database,projections,writer,crypto);
             return Optional.of(new MigrationUserRevisionResources(crypto,current,new MigrationUserMutationRoutes(revision,mutation)));

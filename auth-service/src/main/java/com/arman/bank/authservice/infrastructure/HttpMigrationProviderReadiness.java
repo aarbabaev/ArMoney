@@ -33,9 +33,19 @@ public final class HttpMigrationProviderReadiness implements MigrationProviderRe
     private record Exchange(CompletableFuture<?> future,BoundedBody body) {void cancel(){body.cancel();future.cancel(true);}}
     private final Set<Exchange> exchanges=ConcurrentHashMap.newKeySet();
     private volatile boolean closed;
+    private GrpcSsoObservations rpc;
     static HttpMigrationProviderReadiness openMigration(LegacyMigrationConfiguration.ObservationSettings input){
         Objects.requireNonNull(input);
         return new HttpMigrationProviderReadiness(input.readinessEndpoint(),input.key(),input.allowedPairs(),privateClient());
+    }
+    static HttpMigrationProviderReadiness openMigration(LegacyMigrationConfiguration.ObservationSettings input,AuthOutboundSettings outbound){
+        if(!outbound.selected())return openMigration(input);
+        return new HttpMigrationProviderReadiness(input.readinessEndpoint(),input.key(),input.allowedPairs(),outbound);
+    }
+    private HttpMigrationProviderReadiness(URI endpoint,String credential,Set<CodeIntentPairScopes.Pair> pairs,AuthOutboundSettings outbound){
+        HttpVerificationObservations.credential(credential);this.endpoint=Objects.requireNonNull(endpoint);this.credential=credential;transportPairs=Set.copyOf(pairs);client=null;
+        if(transportPairs.isEmpty()||!PATH.equals(endpoint.getRawPath()))throw new IllegalArgumentException("Invalid migration readiness configuration");
+        rpc=new GrpcSsoObservations(outbound,endpoint,credential);
     }
     /** One production client policy, also used by isolated transport fixtures. Never inherit JVM/system proxies. */
     static HttpClient privateClient(){
@@ -72,6 +82,7 @@ public final class HttpMigrationProviderReadiness implements MigrationProviderRe
         long started=System.nanoTime();
         if(closed||originalDatabaseStart==null||Thread.currentThread().isInterrupted())throw unavailable();
         validate(binding);validateRedirect(expected.originalRedirectUri());
+        if(rpc!=null)return rpc.readiness(expected,originalDatabaseStart,Duration.ofNanos(remaining(started,budget)));
         byte[] requestBytes=null,responseBytes=null;Exchange exchange=null;var body=new BoundedBody();
         try{
             var fields=new LinkedHashMap<String,Object>();fields.put("protocol_version",2);fields.put("purpose",expected.purpose().name());fields.put("original_redirect_uri",expected.originalRedirectUri());fields.put("issuer",binding.issuer());fields.put("subject",binding.subject());fields.put("client_id",binding.clientId());fields.put("user_session_id",binding.userSessionId());
@@ -146,6 +157,6 @@ public final class HttpMigrationProviderReadiness implements MigrationProviderRe
         public synchronized void onComplete(){result.complete(Arrays.copyOf(bytes,size));Arrays.fill(bytes,(byte)0);}
         synchronized void cancel(){if(subscription!=null)subscription.cancel();result.completeExceptionally(unavailable());Arrays.fill(bytes,(byte)0);}
     }
-    @Override public void close(){closed=true;for(var exchange:exchanges)exchange.cancel();client.shutdownNow();}
+    @Override public void close(){closed=true;if(rpc!=null){rpc.close();return;}for(var exchange:exchanges)exchange.cancel();client.shutdownNow();}
     @Override public String toString(){return "HttpMigrationProviderReadiness[redacted]";}
 }

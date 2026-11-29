@@ -4,8 +4,9 @@ import java.util.*;
 /** Separate capture/dispatch gate. OTP resources do not select this feature. */
 public final class LoginNotificationConfiguration {
     public final boolean enabled;
-    final EmailConfiguration email;final URI users;final String serviceKey;
+    final EmailConfiguration email;final URI users;final String serviceKey;final AuthOutboundSettings outbound;
     public LoginNotificationConfiguration(Map<String,String> env){
+        outbound=AuthOutboundSettings.from(env);
         String flag=env.getOrDefault("AUTH_LOGIN_NOTIFICATIONS_ENABLED","false");
         if(!Set.of("true","false").contains(flag))throw invalid();enabled=flag.equals("true");
         if(!enabled){email=null;users=null;serviceKey=null;return;}

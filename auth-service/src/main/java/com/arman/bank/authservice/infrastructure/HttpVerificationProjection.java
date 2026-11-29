@@ -20,11 +20,16 @@ public final class HttpVerificationProjection implements Transport {
     private final HttpClient client;
     private final URI endpoint;
     private final String credential;
+    private final GrpcUserBridges rpc;
     private volatile boolean closed;
     public HttpVerificationProjection(URI base,String credential) {
+        this(base,credential,AuthOutboundSettings.from(Map.of()));
+    }
+    HttpVerificationProjection(URI base,String credential,AuthOutboundSettings outbound) {
         origin(base); credential(credential); this.credential=credential;
         endpoint=base.resolve("/v1/internal/verification-projections");
-        client=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).followRedirects(HttpClient.Redirect.NEVER).build();
+        rpc=outbound.selected()?GrpcUserBridges.projection(outbound,base,credential):null;
+        client=rpc==null?HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).followRedirects(HttpClient.Redirect.NEVER).build():null;
     }
     static void origin(URI base) {
         if(base==null || !("http".equals(base.getScheme())||"https".equals(base.getScheme())) || base.getHost()==null
@@ -43,6 +48,7 @@ public final class HttpVerificationProjection implements Transport {
         try{return JSON.writeValueAsBytes(fields);}catch(java.io.IOException invalid){throw new IllegalStateException("Projection encoding unavailable");}
     }
     @Override public Result send(Claim claim) throws InterruptedException {
+        if(rpc!=null)return sendRpc(claim);
         if(closed || claim==null) return Result.retry();
         byte[] bytes=claim.requestBody(), responseBytes=null;
         CompletableFuture<HttpResponse<byte[]>> pending=null;
@@ -91,5 +97,24 @@ public final class HttpVerificationProjection implements Transport {
         public void onError(Throwable error){result.completeExceptionally(new IllegalStateException("Projection response unavailable"));}
         public void onComplete(){result.complete(bytes.toByteArray());}
     }
-    @Override public void close(){closed=true;client.shutdownNow();}
+    private Result sendRpc(Claim claim)throws InterruptedException{
+        if(closed||claim==null)return Result.retry();if(Thread.currentThread().isInterrupted())throw new InterruptedException();
+        try{
+            var c=claim.command();if(!Arrays.equals(claim.requestBody(),body(c)))return new Result(Outcome.BAD_REQUEST,null);
+            var request=com.arman.bank.rpc.user.bridges.v1.ProjectionCommand.newBuilder().setOperationId(c.operationId().toString()).setIdentityId(c.identityId().toString())
+                .setExpectedVersion(c.expectedVersion()).setVersion(c.version()).setCanonicalPhone(c.canonicalPhone()).setPhoneContactVersion(c.phoneContactVersion()).setVerificationEpoch(c.verificationEpoch()).setPayloadHash(c.payloadHash()).build();
+            var reply=rpc.project(request,Duration.ofSeconds(4));
+            if(!reply.hasSuccess()){
+                if(!reply.hasRejection()||!reply.getRejection().hasCode())return Result.retry();
+                return rejection(switch(reply.getRejection().getCode()){
+                    case MALFORMED,REJECTED->400;case PROJECTION_CREDENTIAL_REJECTED,CREDENTIAL_REJECTED->401;case CONFLICT,MIGRATION_CONFLICT->409;
+                    case EXPIRED_OPERATION->410;case CAPACITY,MIGRATION_CAPACITY->429;default->503;});
+            }
+            var fields=GrpcUserBridges.decode(reply.getSuccess(),List.of("operation_id","identity_id","version","phone_contact_version","verification_epoch","payload_hash"),Set.of());
+            var ack=new Ack(rpcUuid((String)fields.get("operation_id")),rpcUuid((String)fields.get("identity_id")),((Number)fields.get("version")).intValue(),((Number)fields.get("phone_contact_version")).intValue(),((Number)fields.get("verification_epoch")).longValue(),(String)fields.get("payload_hash"));
+            return ack.matches(c)?new Result(Outcome.ACK,ack):Result.retry();
+        }catch(RuntimeException unavailable){if(Thread.currentThread().isInterrupted())throw new InterruptedException();return Result.retry();}
+    }
+    private static UUID rpcUuid(String value){if(value==null||!value.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"))throw new IllegalStateException("Projection RPC reply invalid");return UUID.fromString(value);}
+    @Override public void close(){closed=true;if(rpc!=null)rpc.close();else client.shutdownNow();}
 }

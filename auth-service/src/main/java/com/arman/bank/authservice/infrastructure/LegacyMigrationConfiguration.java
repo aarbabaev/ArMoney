@@ -11,6 +11,7 @@ public final class LegacyMigrationConfiguration {
     private static final String LIVE_FLAG="AUTH_MIGRATION_USER_REVISION_ENABLED";
     private static final Set<String> LIVE_SETTINGS=Set.of(LIVE_FLAG,"AUTH_MIGRATION_USER_REVISION_WRITER","AUTH_TO_USER_MIGRATION_USER_CURRENT_KEY","AUTH_TO_USER_MIGRATION_USER_CURRENT_KEY_PREVIOUS","AUTH_MIGRATION_USER_MUTATION_WRITER_ID","USER_TO_AUTH_MIGRATION_USER_MUTATION_KEY");
     public final boolean enabled;
+    final AuthOutboundSettings outbound;
     final LegacyMigrationBrowserConfiguration browser;
     final LegacyMigrationBrowserIngressConfiguration ingress;
     final String actor, encryptionId,digestId,proofId,otpId;
@@ -21,7 +22,7 @@ public final class LegacyMigrationConfiguration {
     final URI userOrigin,smsOrigin;
     final String readKey,stageKey,publicationKey,decisionKey,smsKey;
     final EmailConfiguration email;
-    private LegacyMigrationConfiguration(){enabled=false;browser=null;ingress=null;actor=encryptionId=digestId=proofId=otpId=null;encryption=digests=proof=otpHmac=otpEncryption=Map.of();managed=null;account=null;observation=null;userOrigin=smsOrigin=null;readKey=stageKey=publicationKey=decisionKey=smsKey=null;email=null;}
+    private LegacyMigrationConfiguration(){outbound=AuthOutboundSettings.from(Map.of());enabled=false;browser=null;ingress=null;actor=encryptionId=digestId=proofId=otpId=null;encryption=digests=proof=otpHmac=otpEncryption=Map.of();managed=null;account=null;observation=null;userOrigin=smsOrigin=null;readKey=stageKey=publicationKey=decisionKey=smsKey=null;email=null;}
     public static LegacyMigrationConfiguration from(Map<String,String> env,Map<String,byte[]> injected){
         try{return parse(env,injected);}catch(RuntimeException invalid){throw rejected();}
     }
@@ -42,6 +43,7 @@ public final class LegacyMigrationConfiguration {
         return new LegacyMigrationConfiguration(env,materials);
     }
     private LegacyMigrationConfiguration(Map<String,String> e,Map<String,byte[]> materials){
+        outbound=AuthOutboundSettings.from(e);
         enabled=true;
         actor=match(e,"AUTH_MIGRATION_ACTOR_ID","[A-Za-z0-9_-]{1,64}");
         encryptionId=id(e,"AUTH_MIGRATION_CUSTODY_CURRENT_KEY_ID");digestId=id(e,"AUTH_MIGRATION_DIGEST_CURRENT_KEY_ID");proofId=id(e,"AUTH_MIGRATION_PROOF_CURRENT_KEY_ID");otpId=id(e,"AUTH_MIGRATION_OTP_CURRENT_KEY_ID");

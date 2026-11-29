@@ -60,7 +60,7 @@ public final class Main {
             var managed = managedResources;
             var serviceKey = ServiceRuntime.required("INTERNAL_AUTH_KEY");
             profiles = new com.arman.bank.authservice.infrastructure.HttpRegistrationProfiles(
-                    java.net.URI.create(ServiceRuntime.required("USER_BASE_URL")), serviceKey);
+                    java.net.URI.create(ServiceRuntime.required("USER_BASE_URL")), serviceKey, System.getenv());
             var issuer = System.getenv("SSO_ISSUER");
             if (issuer != null && !issuer.isBlank()) sso = new com.arman.bank.authservice.infrastructure.KeycloakTokens(
                     java.net.URI.create(ServiceRuntime.required("SSO_INTROSPECTION_URL")), issuer,

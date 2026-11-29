@@ -22,8 +22,13 @@ public final class HttpRegistrationProfiles implements RegistrationProfiles, Aut
     private final URI endpoint;
     private final String serviceKey;
     private final Semaphore slots = new Semaphore(16);
+    private final GrpcUserCore rpc;
 
     public HttpRegistrationProfiles(URI base, String serviceKey) {
+        this(base,serviceKey,AuthOutboundSettings.from(Map.of()));
+    }
+    public HttpRegistrationProfiles(URI base,String serviceKey,Map<String,String> environment){this(base,serviceKey,AuthOutboundSettings.from(environment));}
+    HttpRegistrationProfiles(URI base,String serviceKey,AuthOutboundSettings outbound) {
         if (base == null || !("http".equals(base.getScheme()) || "https".equals(base.getScheme())) ||
                 base.getHost() == null || base.getUserInfo() != null || base.getQuery() != null || base.getFragment() != null ||
                 !(base.getPath().isEmpty() || "/".equals(base.getPath())))
@@ -32,10 +37,12 @@ public final class HttpRegistrationProfiles implements RegistrationProfiles, Aut
             throw new IllegalArgumentException("INTERNAL_AUTH_KEY length is invalid");
         this.endpoint = base.resolve("/internal/registrations/me");
         this.serviceKey = serviceKey;
-        client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).followRedirects(HttpClient.Redirect.NEVER).build();
+        rpc=outbound.selected()?new GrpcUserCore(outbound,outbound.user(base),serviceKey):null;
+        client = rpc==null?HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).followRedirects(HttpClient.Redirect.NEVER).build():null;
     }
 
     @Override public void provision(UUID identityId, String phoneNumber) {
+        if(rpc!=null){rpc.provision(identityId,phoneNumber);return;}
         if (!slots.tryAcquire()) throw new AuthFailure(UNAVAILABLE);
         CompletableFuture<HttpResponse<Void>> pending = null;
         try {
@@ -57,5 +64,5 @@ public final class HttpRegistrationProfiles implements RegistrationProfiles, Aut
         finally { if (pending != null && !pending.isDone()) pending.cancel(true); slots.release(); }
     }
 
-    @Override public void close() { client.close(); }
+    @Override public void close() { if(rpc!=null)rpc.close();else client.close(); }
 }
