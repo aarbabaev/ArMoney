@@ -40,7 +40,7 @@ def guard(name,value,details=None):
 def closed_id(value,lengths=(12,40,64)):
     return value if type(value) is str and any(re.fullmatch('[a-f0-9]{'+str(n)+'}',value) for n in lengths) else 'OTHER'
 
-def verify_custody(env,custody,info,head,dirty,archive,hostname):
+def verify_custody(env,custody,info,head,dirty,archive,hostname,kernel_hostname):
     forbidden=('CI','GITHUB_ACTIONS','ARMONEY_DISPOSABLE_CI','DOCKER_CONTEXT','JAVA_TOOL_OPTIONS',
         'TESTCONTAINERS_HOST_OVERRIDE','TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE','TESTCONTAINERS_RYUK_DISABLED')
     offending=[key for key in forbidden if env.get(key)]
@@ -56,9 +56,13 @@ def verify_custody(env,custody,info,head,dirty,archive,hostname):
         {'expected_archive_sha256':closed_id(custody.get('source_archive_sha256')),'actual_archive_sha256':closed_id(archive),'custody_socket_matches':custody.get('docker_host')==SOCKET})
     guard('fresh_owned_inner_daemon',info.get('ID')==custody.get('inner_daemon_id') and info.get('Containers')==0 and 'io.armoney.gradle-check-proof='+custody['project'] in info.get('Labels',[]),
         {'daemon_id_matches':info.get('ID')==custody.get('inner_daemon_id'),'container_count':info.get('Containers') if type(info.get('Containers')) is int else None,'label_matches':'io.armoney.gradle-check-proof='+custody['project'] in info.get('Labels',[])})
-    runner=custody.get('runner_container','');kernel=os.uname().nodename if hasattr(os,'uname') else ''
-    guard('runner_hostname',bool(re.fullmatch(r'[a-f0-9]{64}',runner)) and hostname==runner[:12],
-        {'expected_runner_prefix':closed_id(runner[:12]),'environment_hostname':closed_id(hostname),'kernel_hostname':closed_id(kernel),'environment_matches_kernel':hostname==kernel})
+    runner=custody.get('runner_container','');daemon=custody.get('daemon_container','');expected=custody.get('execution_hostname','')
+    guard('runner_shared_namespace',bool(re.fullmatch(r'[a-f0-9]{64}',runner)) and bool(re.fullmatch(r'[a-f0-9]{64}',daemon)) and runner!=daemon
+        and custody.get('runner_network_mode')=='container:'+daemon and expected==daemon[:12],
+        {'runner_id_valid':bool(re.fullmatch(r'[a-f0-9]{64}',runner)),'daemon_id_valid':bool(re.fullmatch(r'[a-f0-9]{64}',daemon)),
+         'network_mode_matches':custody.get('runner_network_mode')=='container:'+daemon,'execution_hostname_matches_daemon':expected==daemon[:12]})
+    guard('runner_hostname',hostname==kernel_hostname==expected,
+        {'expected_execution_hostname':closed_id(expected),'environment_hostname':closed_id(hostname),'kernel_hostname':closed_id(kernel_hostname),'environment_matches_kernel':hostname==kernel_hostname})
     guard('runner_image',custody.get('runner_image')=='sha256:7cf4aea277ca4c4710b769b39aa91dac34d51c313cfddc0065d76acc718b7460')
 
 def summarize(root):
@@ -96,7 +100,7 @@ def main():
     head=output(['git','rev-parse','HEAD']).decode().strip();dirty=output(['git','status','--porcelain','--untracked-files=all']).strip()
     checkpoint('inner_daemon_read')
     info=json.loads(output(['docker','info','--format','{{json .}}']))
-    verify_custody(os.environ,custody,info,head,dirty,archive,os.environ.get('HOSTNAME',''))
+    verify_custody(os.environ,custody,info,head,dirty,archive,os.environ.get('HOSTNAME',''),os.uname().nodename)
     checkpoint('source_bundle_read')
     bundle_hash=hashlib.sha256(Path('/work/source.bundle').read_bytes()).hexdigest()
     guard('source_bundle_hash',bundle_hash==custody.get('source_bundle_sha256'),{'expected_bundle_sha256':closed_id(custody.get('source_bundle_sha256')),'actual_bundle_sha256':closed_id(bundle_hash)})

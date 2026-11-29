@@ -313,12 +313,18 @@ try {
             $proofResources[$resource.Name] = @{ kind=$kind; id=$resource.Id; created=$resource.CreatedAt }
         }
     }
+    $proofAdmittedDaemon = @(Invoke-ProofDocker -Arguments @('container','inspect',$proofDaemon) | ConvertFrom-Json)[0]
+    $proofAdmittedRunner = @(Invoke-ProofDocker -Arguments @('container','inspect',$proofRunner) | ConvertFrom-Json)[0]
+    Assert-ProofShape -Row $proofAdmittedDaemon -Role 'daemon'
+    Assert-ProofShape -Row $proofAdmittedRunner -Role 'runner'
+    if ($proofAdmittedDaemon.Config.Hostname -ne $proofDaemon.Substring(0,12) -or $proofAdmittedRunner.HostConfig.NetworkMode -ne "container:$proofDaemon") { throw 'Admitted shared execution namespace differs.' }
     $proofCustody = @{
         version=1; execution_kind='manual-owned-dind'; project=$Project;
         source_revision=$Revision; source_archive_sha256=$proofSourceArchiveSha;
         compose_sha256=$proofComposeSha.ToLowerInvariant(); controller_sha256=$proofControllerSha.ToLowerInvariant();
         source_bundle_sha256=(Get-FileHash -LiteralPath $proofBundle -Algorithm SHA256).Hash.ToLowerInvariant();
         daemon_container=$proofDaemon; runner_container=$proofRunner; daemon_image=$proofDaemonImage;
+        execution_hostname=$proofAdmittedDaemon.Config.Hostname; runner_network_mode=$proofAdmittedRunner.HostConfig.NetworkMode;
         runner_image=$runnerImage; inner_daemon_id=$inner.ID; docker_host='unix:///run/inner-docker/docker.sock';
         initial_empty=$true; expires_at=[DateTimeOffset]::new($proofDeadline).ToUnixTimeSeconds(); github_ci_green=$false
     }
