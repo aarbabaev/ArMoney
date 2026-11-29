@@ -2,6 +2,8 @@
 # Digests were read from the official registries without pulling image layers.
 FROM gradle:8.14.3-jdk21@sha256:21bd311ed01360c189b8870c6b6e988199ff10f72d445d02fb39d3cff9da91d7 AS provider-build
 USER root
+# Build-stage only: reuse the distribution already supplied by this pinned image.
+ENV ARMONEY_PROVIDER_USE_INSTALLED_GRADLE=true
 WORKDIR /workspace
 COPY gradlew ./gradlew
 COPY gradle/wrapper/ ./gradle/wrapper/

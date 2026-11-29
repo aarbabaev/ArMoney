@@ -18,6 +18,24 @@ grep -Fqx 'distributionSha256Sum=bd71102213493060956ec229d946beee57158dbd89d0e62
 grep -Fqx "def keycloakVersion = '26.7.4'" "$module_dir/build.gradle"
 javac -version 2>&1 | grep -E '^javac 21\.' >/dev/null
 
+# BUILD-only selection. The Dockerfile FROM digest supplies builder custody;
+# the fixed executable path and version check do not independently attest an image.
+gradle_command=(bash "$repo_dir/gradlew")
+gradle_execution=wrapper
+gradle_tool=repository-gradlew
+case "${ARMONEY_PROVIDER_USE_INSTALLED_GRADLE-false}" in
+  false) ;;
+  true)
+    test "${GRADLE_HOME:-}" = /opt/gradle
+    test -x /opt/gradle/bin/gradle
+    /opt/gradle/bin/gradle --version --no-daemon | grep -Fx 'Gradle 8.14.3' >/dev/null
+    gradle_command=(/opt/gradle/bin/gradle)
+    gradle_execution=installed-pinned-builder
+    gradle_tool=/opt/gradle/bin/gradle
+    ;;
+  *) printf '%s\n' 'Invalid build-only Gradle selector.' >&2; exit 1 ;;
+esac
+
 # Do not alter the leased build file. Apply deterministic archive settings through a generated init script.
 mkdir -p "$module_dir/build"
 init_script="$(mktemp "$module_dir/build/package-init.XXXXXX.gradle")"
@@ -62,7 +80,7 @@ allprojects {
     }
 }
 GRADLE
-bash "$repo_dir/gradlew" --project-dir "$module_dir" --no-daemon --max-workers=1 --init-script "$init_script" check shadowJar packageDependencyProvenance
+"${gradle_command[@]}" --project-dir "$module_dir" --no-daemon --max-workers=1 --init-script "$init_script" check shadowJar packageDependencyProvenance
 
 artifact="$module_dir/build/libs/armoney-keycloak-provider-0.1.0-isolated.jar"
 test -s "$artifact"
@@ -137,7 +155,10 @@ cp -R "$repo_dir/sso-service/themes/armoney/email/." "$output/themes/armoney/ema
     'coordinate=com.arman.bank:armoney-keycloak-provider:0.1.0' \
     'keycloak=26.7.4' \
     'gradle=8.14.3' \
+    "gradle_execution=$gradle_execution" \
+    "gradle_tool=$gradle_tool" \
     'gradle_distribution_sha256=bd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f3531' \
+    'gradle_distribution_sha256_scope=wrapper-properties-pin; installed mode uses the pinned builder tool and version assertion, not a downloaded zip' \
     'builder=gradle:8.14.3-jdk21@sha256:21bd311ed01360c189b8870c6b6e988199ff10f72d445d02fb39d3cff9da91d7' \
     'base=quay.io/keycloak/keycloak:26.7.4@sha256:82a77884f3af238beab1e7afd63b5f530e1b5c0590bd7aa60b40a40463e29b2c' \
     'historical_proof_factories_registered=false' \
