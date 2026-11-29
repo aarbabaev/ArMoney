@@ -67,18 +67,18 @@ class Bootstrap(unittest.TestCase):
     def test_partial_daemon_create_is_recovered_before_known_id_assignment(self):
         self.powershell(self.cleanup_harness() + "$script:proofDaemon=$null;$script:proofRunner=$null;function Read-ProofRows {param($Kind) if($Kind -eq 'container'){@{Id=('a'*64);Name=\"/${Project}-daemon-1\";Config=@{Labels=@{'com.docker.compose.service'='daemon';'io.armoney.saga-proof'=$Project}}}}};Invoke-ProofCleanup;if($calls -notcontains ('stop --time 15 '+('a'*64)) -or $calls -notcontains ('rm '+('a'*64))){throw 'partial daemon leaked'};if($proofReportsSaved){throw 'missing report promoted'}")
 
-    def test_actual_shape_rejects_image_host_bind_ports_and_privilege(self):
+    def test_actual_shape_rejects_image_host_bind_ports_and_privilege(self, _nullable=False):
         project = 'armoney-saga-proof-' + 'b' * 32
         volumes = []
         mounts = []
         for suffix, target in [('proof-data', '/var/lib/docker'), ('proof-socket', '/run/inner-docker'), ('proof-workspace', '/work')]:
             name = project + '_' + suffix
             source = '/var/lib/docker/volumes/' + name + '/_data'
-            volumes.append(dict(Name=name, Mountpoint=source, Driver='local', Scope='local', Options={}, Labels={'io.armoney.saga-proof': project}))
+            volumes.append(dict(Name=name, Mountpoint=source, Driver='local', Scope='local', Options=None if _nullable else {}, Labels={'io.armoney.saga-proof': project}))
             mounts.append(dict(Type='volume', Name=name, Source=source, Destination=target, RW=True))
         row = dict(Image='sha256:' + 'd' * 64, Mounts=mounts,
-                   HostConfig=dict(Privileged=True, NetworkMode=project + '_default', PortBindings={}, Binds=[m['Name'] + ':' + m['Destination'] + ':rw' for m in mounts]),
-                   NetworkSettings=dict(Ports={}, Networks={project + '_default': {}}),
+                   HostConfig=dict(Privileged=True, NetworkMode=project + '_default', PortBindings=None if _nullable else {}, Binds=[m['Name'] + ':' + m['Destination'] + ':rw' for m in mounts]),
+                   NetworkSettings=dict(Ports=None if _nullable else {}, Networks={project + '_default': {}}),
                    Config=dict(Cmd=['dockerd', '--host=unix:///run/inner-docker/docker.sock', '--label=io.armoney.saga-proof=' + project, '--storage-driver=overlay2']))
         network = [dict(Name=project + '_default', Driver='bridge', Scope='local', Labels={'io.armoney.saga-proof': project})]
         prefix = "$tokens=$null;$errors=$null;$ast=[System.Management.Automation.Language.Parser]::ParseFile('" + str(SCRIPT) + "',[ref]$tokens,[ref]$errors);$fn=$ast.Find({param($n)$n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-ProofShape'},$true);Invoke-Expression $fn.Extent.Text;$Project='" + project + "';$proofDaemonImage='sha256:'+('d'*64);$proofDaemon='a'*64;$fixtureVolumes='" + json.dumps(volumes) + "'|ConvertFrom-Json;$network='" + json.dumps(network) + "'|ConvertFrom-Json;function Read-ProofRows {param($Kind)if($Kind -eq 'volume'){$fixtureVolumes}else{$network}};$row='" + json.dumps(row) + "'|ConvertFrom-Json;"
@@ -89,8 +89,14 @@ class Bootstrap(unittest.TestCase):
                 self.powershell(prefix + change + ";$rejected=$false;try{Assert-ProofShape $row daemon}catch{$rejected=$true};if(-not $rejected){throw 'malformed shape admitted'}")
         runner = "$row.Image='sha256:7cf4aea277ca4c4710b769b39aa91dac34d51c313cfddc0065d76acc718b7460';$row.HostConfig.Privileged=$false;$row.HostConfig.NetworkMode='container:'+('a'*64);$row.Config|Add-Member Entrypoint @('/bin/bash');$row.Mounts[0].Destination='/artifacts';$row.Mounts[0].Name=$Project+'_proof-artifacts';$row.Mounts[0].Source='/var/lib/docker/volumes/'+$Project+'_proof-artifacts/_data';$fixtureVolumes[0].Name=$row.Mounts[0].Name;$fixtureVolumes[0].Mountpoint=$row.Mounts[0].Source;$row.HostConfig.Binds[0]=$row.Mounts[0].Name+':/artifacts:rw';"
         self.powershell(prefix + runner + 'Assert-ProofShape $row runner')
+        if _nullable:
+            self.powershell(prefix + runner + '$row.NetworkSettings.Networks=$null;Assert-ProofShape $row runner')
+            self.powershell(prefix + '$row.NetworkSettings.Networks=$null;$rejected=$false;try{Assert-ProofShape $row daemon}catch{$rejected=$true};if(-not $rejected){throw "missing daemon network admitted"}')
         for change in ("$row.HostConfig.Privileged=$true", "$row.HostConfig.NetworkMode='container:'+('e'*64)"):
             self.powershell(prefix + runner + change + ";$rejected=$false;try{Assert-ProofShape $row runner}catch{$rejected=$true};if(-not $rejected){throw 'malformed runner admitted'}")
+
+    def test_engine_nullable_options_ports_and_runner_networks(self):
+        self.test_actual_shape_rejects_image_host_bind_ports_and_privilege(_nullable=True)
 
     def test_changed_compose_is_rejected(self):
         with tempfile.TemporaryDirectory() as temp:

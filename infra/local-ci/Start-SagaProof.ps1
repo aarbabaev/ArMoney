@@ -77,8 +77,8 @@ function Assert-ProofShape {
     foreach ($field in @('Devices', 'DeviceRequests', 'VolumesFrom', 'CapAdd')) { if (@($hostConfig.$field | Where-Object { $_ }).Count) { throw 'Proof device/capability inheritance rejected.' } }
     foreach ($field in @('PidMode', 'UTSMode', 'UsernsMode')) { if ($hostConfig.$field) { throw 'Proof host namespace rejected.' } }
     if ($hostConfig.IpcMode -and $hostConfig.IpcMode -ne 'private') { throw 'Proof IPC namespace rejected.' }
-    if ($hostConfig.PublishAllPorts -or @($hostConfig.PortBindings.PSObject.Properties).Count) { throw 'Proof published ports rejected.' }
-    foreach ($port in $Row.NetworkSettings.Ports.PSObject.Properties) { if (@($port.Value | Where-Object { $_ }).Count) { throw 'Proof published endpoint rejected.' } }
+    if ($hostConfig.PublishAllPorts -or @($hostConfig.PortBindings.PSObject.Properties | Where-Object { $_ }).Count) { throw 'Proof published ports rejected.' }
+    foreach ($port in @($Row.NetworkSettings.Ports.PSObject.Properties | Where-Object { $_ })) { if (@($port.Value | Where-Object { $_ }).Count) { throw 'Proof published endpoint rejected.' } }
     $targets = if ($Role -eq 'daemon') { @{ '/var/lib/docker'='proof-data'; '/run/inner-docker'='proof-socket'; '/work'='proof-workspace' } } else { @{ '/run/inner-docker'='proof-socket'; '/work'='proof-workspace'; '/artifacts'='proof-artifacts' } }
     $volumes = @{}
     foreach ($volume in @(Read-ProofRows 'volume')) { $volumes[$volume.Name] = $volume }
@@ -87,7 +87,7 @@ function Assert-ProofShape {
         $suffix = $targets[$mount.Destination]
         $name = "${Project}_$suffix"
         $volume = $volumes[$name]
-        if (-not $suffix -or -not $volume -or $volume.Labels.'io.armoney.saga-proof' -ne $Project -or $volume.Driver -ne 'local' -or $volume.Scope -ne 'local' -or @($volume.Options.PSObject.Properties).Count -or $mount.Type -ne 'volume' -or $mount.Name -ne $name -or $mount.Source -ne $volume.Mountpoint -or -not $mount.RW) { throw 'Proof host/foreign mount rejected.' }
+        if (-not $suffix -or -not $volume -or $volume.Labels.'io.armoney.saga-proof' -ne $Project -or $volume.Driver -ne 'local' -or $volume.Scope -ne 'local' -or @($volume.Options.PSObject.Properties | Where-Object { $_ }).Count -or $mount.Type -ne 'volume' -or $mount.Name -ne $name -or $mount.Source -ne $volume.Mountpoint -or -not $mount.RW) { throw 'Proof host/foreign mount rejected.' }
     }
     foreach ($bind in @($hostConfig.Binds | Where-Object { $_ })) {
         $allowed = $false
@@ -95,7 +95,7 @@ function Assert-ProofShape {
         if (-not $allowed) { throw 'Proof host bind rejected.' }
     }
     if ($Role -eq 'daemon') {
-        if ($hostConfig.NetworkMode -ne "${Project}_default" -or @($Row.NetworkSettings.Networks.PSObject.Properties).Count -ne 1 -or -not $Row.NetworkSettings.Networks."${Project}_default") { throw 'Proof daemon network rejected.' }
+        if ($hostConfig.NetworkMode -ne "${Project}_default" -or @($Row.NetworkSettings.Networks.PSObject.Properties | Where-Object { $_ }).Count -ne 1 -or -not $Row.NetworkSettings.Networks."${Project}_default") { throw 'Proof daemon network rejected.' }
         $networks = @(Read-ProofRows 'network')
         if ($networks.Count -ne 1 -or $networks[0].Name -ne "${Project}_default" -or $networks[0].Driver -ne 'bridge' -or $networks[0].Scope -ne 'local' -or $networks[0].Labels.'io.armoney.saga-proof' -ne $Project) { throw 'Proof network driver rejected.' }
         $expected = @('dockerd', '--host=unix:///run/inner-docker/docker.sock', "--label=io.armoney.saga-proof=$Project", '--storage-driver=overlay2')
