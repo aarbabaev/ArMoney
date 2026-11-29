@@ -127,4 +127,39 @@ class ProductionProviderAcceptanceControllerSpec extends Specification {
         smtp.code('recipient@example.test')=='314159'
         cleanup:smtp?.close()
     }
+    def 'optional login notice namespace preserves baseline capabilities and rejects caller scopes'(){
+        given:
+        controller.close()
+        controller=new ProductionProviderAcceptanceController(KEY,USER,new ProductionProviderAcceptanceController.Operations(){
+            Map delivery(String p,ProductionProviderAcceptanceController.Deadline d){throw new ProductionProviderAcceptanceController.Rejected(503)}
+            Map outcomes(ProductionProviderAcceptanceController.Deadline d){throw new ProductionProviderAcceptanceController.Rejected(503)}
+            Map notices(ProductionProviderAcceptanceController.Deadline d){calls.incrementAndGet();[intent_count:1,sent_count:1,pending_count:0,trusted_event_count:1]}
+            void removePolicy(ProductionProviderAcceptanceController.Deadline d){}
+            void restorePolicy(ProductionProviderAcceptanceController.Deadline d){}
+        })
+        controller.enableLoginNoticeEvidence();controller.start('127.0.0.1',0)
+        def notice={Map body,String key ->
+            def builder=HttpRequest.newBuilder(URI.create('http://127.0.0.1:'+controller.port()+ProductionProviderAcceptanceController.NOTICE_PATH))
+                .timeout(Duration.ofSeconds(5)).header('Content-Type','application/json')
+            if(key!=null)builder.header(ProductionProviderAcceptanceController.HEADER,key)
+            client.send(builder.POST(HttpRequest.BodyPublishers.ofString(JsonOutput.toJson(body))).build(),HttpResponse.BodyHandlers.ofString())
+        }
+        expect:
+        new JsonSlurper().parseText(post('capabilities',[:]).body()).operations==['capabilities','outcomes','read_delivery','remove_policy','restore_policy']
+        notice([username:USER],null).statusCode()==401
+        notice([username:USER,owner_id:UUID.randomUUID().toString()],KEY).statusCode()==400
+        calls.get()==0
+        when:def result=notice([username:USER],KEY)
+        then:result.statusCode()==200
+        new JsonSlurper().parseText(result.body())==[intent_count:1,sent_count:1,pending_count:0,trusted_event_count:1]
+        calls.get()==1
+    }
+    def 'login notice namespace stays absent by default'(){
+        when:
+        def request=HttpRequest.newBuilder(URI.create('http://127.0.0.1:'+controller.port()+ProductionProviderAcceptanceController.NOTICE_PATH))
+            .header('Content-Type','application/json').header(ProductionProviderAcceptanceController.HEADER,KEY)
+            .POST(HttpRequest.BodyPublishers.ofString(JsonOutput.toJson([username:USER]))).build()
+        def response=client.send(request,HttpResponse.BodyHandlers.ofString())
+        then:response.statusCode()==404;calls.get()==0
+    }
 }

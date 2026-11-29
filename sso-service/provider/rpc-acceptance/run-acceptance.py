@@ -26,11 +26,14 @@ ENVS = ('AUTH_DB', 'USER_DB', 'SSO_DB', 'SSO', 'USER', 'SMS', 'AUTH', 'AUTH_HIST
 SERVICES = ('sso-service', 'user-service', 'auth-backend', 'auth-secondary', 'auth-service', 'rpc-probe', 'app-gateway',
             'production-controller', 'acceptance-edge', 'tools')
 ALLOWED_NAMES = frozenset(('peer.properties', 'probe.properties', 'trust.p12', 'key.p12', 'ca.crt',
-                          'http-trust.args', 'Caddyfile', 'server.crt', 'server.key', 'provision.json', 'acceptance.json', 'migration.json', 'control.key'))
+                          'http-trust.args', 'Caddyfile', 'server.crt', 'server.key', 'provision.json', 'acceptance.json', 'migration.json', 'control.key', 'smtp-sink.crt', 'smtp-sink.key', 'login-notice.json'))
 RUNTIME_CASES = ('actual_authority_and_standard_oidc', 'real_enrollment_observation', 'real_code_session_observation',
                  'edge_http_private_path_denial', 'separate_authorization_and_token_budgets',
                  'shared_lookup_confirmation_budget_no_false_token', 'managed_session_cross_node_validation',
-                 'verified_registration_sms_contact', 'managed_logout_cross_node_revocation', 'genuine_historical_migration_decision',
+                 'verified_registration_sms_contact', 'managed_logout_cross_node_revocation',
+                 'genuine_login_notice_starttls', 'login_notice_refresh_replay_exclusion',
+                 'login_notice_concurrent_event_dedup', 'managed_cutover_legacy_admission_denied',
+                 'genuine_historical_migration_decision',
                  'purpose_primary_readback_positive', 'purpose_primary_outage_ordinary_secondary_healthy')
 PENDING = ('migration_v2_positive', 'untrusted_client_certificate', 'missing_client_certificate',
            'server_hostname_mismatch', 'session_expiry_removal', 'runtime_shutdown_recovery',
@@ -175,7 +178,7 @@ def parse_manifest(path):
     require({'probe.properties', 'trust.p12', 'key.p12'} <= set(data['inject']['rpc-probe']))
     require({'trust.p12', 'key.p12'} <= set(data['inject']['sso-service']))
     require({'Caddyfile', 'server.crt', 'server.key'} <= set(data['inject']['acceptance-edge']))
-    require({'provision.json', 'acceptance.json', 'migration.json', 'control.key', 'ca.crt'} <= set(data['inject']['tools']))
+    require({'provision.json', 'acceptance.json', 'migration.json', 'control.key', 'ca.crt','smtp-sink.crt','smtp-sink.key','login-notice.json'} <= set(data['inject']['tools']))
     supplied = data['inject']['tools']
     acceptance = json.loads((directory / supplied['acceptance.json']).read_bytes(), object_pairs_hook=pairs)
     require(type(acceptance) is dict and all(acceptance.get(key) == 'https://fixture.local:8443'
@@ -243,7 +246,7 @@ def manual_guard(source):
     return module.admit(path, os.environ, ROOT, source)
 
 INJECT_OPERATIONS={'payload_validate','source_read','target_admission','tar_import','builtin_import','start_waiting_services'}
-INJECT_ITEMS={'configuration','ready','provisioner','production_core','concurrency','runtime_cases','migration_prefinal','migration_complete','migration_witness'}
+INJECT_ITEMS={'configuration','ready','provisioner','production_core','concurrency','runtime_cases','migration_prefinal','migration_complete','migration_witness','login_notice_witness'}
 STDERR_CATEGORIES={'permission_denied','readonly_filesystem','executable_missing','container_not_running','container_missing','invalid_archive','unclassified'}
 
 
@@ -553,7 +556,7 @@ class Runner:
         items={'provision.py':'provisioner','test_production_provider_acceptance.py':'production_core',
             'test_production_provider_concurrency.py':'concurrency','runtime-cases.py':'runtime_cases',
             'test_production_provider_prefinal_migration.py':'migration_prefinal','test_production_provider_complete_migration.py':'migration_complete',
-            'migration-witness.py':'migration_witness'}
+            'migration-witness.py':'migration_witness','login-notice-witness.py':'login_notice_witness'}
         require(destination in items)
         self.injection_operation('tools','source_read',items[destination])
         self.inject_bytes('tools', {destination: source.read_bytes()},item=items[destination])
@@ -668,6 +671,7 @@ class Runner:
         for module in ('test_production_provider_prefinal_migration.py','test_production_provider_complete_migration.py'):
             self.source(fixture/module,module)
         self.source(ROOT/'sso-service/provider/rpc-acceptance/migration-witness.py','migration-witness.py')
+        self.source(ROOT/'sso-service/provider/rpc-acceptance/login-notice-witness.py','login-notice-witness.py')
         for service in ('user-service', 'auth-backend'):
             self.release(service)
         self.ready('http://sms-sandbox:8080/health/ready')

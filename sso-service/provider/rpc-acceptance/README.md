@@ -196,9 +196,32 @@ it is never substituted with a successful mock or silently skipped.
 
 The keytool command choices follow the [official JDK 21 keytool manual](https://docs.oracle.com/en/java/javase/21/docs/specs/man/keytool.html). This does not replace actual PKI and Netty handshake evidence.
 
+## Managed login notification witness
+
+The managed phases enable the normal Auth Main notification worker only after
+historical admission is closed. A fixture-only SMTP receiver uses STARTTLS on
+port 2525, an exact `sandbox.smtp.mailtrap.io` certificate signed by the private
+fixture CA, and that hostname's alias on the isolated tools network. Production
+SMTP hostname and certificate checks remain unchanged. No host DNS or real
+Mailtrap credentials are used.
+
+The witness requires genuine Keycloak interactive proof, a public banking
+exchange, persisted notification evidence and SMTP acceptance for the verified
+recipient. Four additional cases cover delivery, refresh/replay exclusion,
+concurrent event deduplication and closed legacy admission. They extend the
+original twelve runtime assertions; source or protocol checks alone do not pass
+these cases.
+
+The separate `/fixture/login-notice/v1/outcomes` endpoint is an optional,
+authenticated, fixed-owner, read-only test extension. It does not change the
+existing production-provider fixture's v2 capability contract and is never
+included in normal service artifacts or production edge routes. Its response
+contains bounded counters and binding assertions, not personal data or tokens.
+
 ## Explicit remaining cases
 
-The current bounded stage does not implement positive migration-v2 observation,
+The staged historical witness stops at DECISION and does not establish complete
+migration-v2 execution. Packaged-runtime coverage remains outstanding for
 missing/untrusted client certificates, server-hostname mismatch, session expiry
 or removal, runtime shutdown/recovery, client-only/listener-only startup, or
 augmentation with RPC-enabled configuration and unreachable peers, or direct

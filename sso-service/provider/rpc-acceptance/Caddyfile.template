@@ -31,6 +31,9 @@ https://fixture.local:8443 {
   handle /fixture/production-provider/* {
     reverse_proxy production-controller:8092
   }
+  handle /fixture/login-notice/v1/outcomes {
+    reverse_proxy production-controller:8092
+  }
   @migrationGet {
     method GET
     expression `"https://" + {http.request.hostport} == "https://fixture.local:8443" && ({http.request.tls.server_name} == "" || {http.request.tls.server_name} == "fixture.local") && {http.request.orig_uri}.matches('^/migration/(legacy|legacy/verify/status|legacy/account-oidc/callback([?].*)?|managed/callback([?].*)?)$')`

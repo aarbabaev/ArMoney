@@ -31,6 +31,18 @@ class PortsTests(unittest.TestCase):
   with patch.dict(os.environ,{'CI':'true','ARMONEY_DISPOSABLE_CI':'true'}):
    for deadline in (time.monotonic()-1,ports.deadline+1):
     with self.assertRaises(Exception):ports.require_custody(deadline)
+ def test_notice_evidence_namespace_is_fixed_and_custody_checked_before_io(self):
+  wire=Mock();wire.data={'controller_origin':'https://fixture.local:8443','controller_key':'synthetic-controller','username':'+971501234567'}
+  wire.request=Mock(return_value=(200,{},b'{"intent_count":0,"sent_count":0,"pending_count":0,"trusted_event_count":0}'))
+  deadline=time.monotonic()+3;ports=R.NoticePorts(wire,deadline)
+  with patch.dict(os.environ,{'CI':'true','ARMONEY_DISPOSABLE_CI':'true'}):
+   self.assertEqual(ports.snapshot(deadline)['intent_count'],0)
+  self.assertEqual(wire.request.call_args.args[0],'https://fixture.local:8443/fixture/login-notice/v1/outcomes')
+  self.assertEqual(wire.request.call_args.kwargs['document'],{'username':'+971501234567'})
+  wire.request.reset_mock()
+  with patch.dict(os.environ,{},clear=True):
+   with self.assertRaises(Exception):ports.snapshot(deadline)
+  wire.request.assert_not_called()
  def test_private_generator_helper_has_no_service_execution_or_socket_port(self):
   import ast
   source=(ROOT/'sso-service/provider/rpc-acceptance/generator-private-proof.py').read_text()

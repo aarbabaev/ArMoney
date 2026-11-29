@@ -19,7 +19,7 @@ ROOT = HERE.parents[2]
 SPEC = importlib.util.spec_from_file_location('production_synthetic_bundle', ROOT / 'scripts/production-provider-fixture-environment.py')
 B = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(B)
-ROLES = ('auth-backend', 'auth-secondary', 'user-service', 'production-controller', 'sso-service', 'auth-service', 'rpc-probe', 'edge')
+ROLES = ('auth-backend', 'auth-secondary', 'user-service', 'production-controller', 'sso-service', 'auth-service', 'rpc-probe', 'edge', 'smtp-sink')
 checkpoint='admission'
 
 BUILT = ('SSO', 'AUTH', 'USER', 'GATEWAY', 'SMS', 'CONTROLLER', 'DRIVER')
@@ -148,6 +148,8 @@ def material(receipt):
             migration['AUTH_MIGRATION_'+mode+'_'+suffix]=B.ISSUER+'/protocol/openid-connect/'+path
     migration['ARMONEY_SSO_LEGACY_PAIRS']=json.dumps([{'issuer':B.ISSUER,'client_id':'armoney-migration-account'}],separators=(',',':'))
     controller=env['controller.env']
+    controller['AUTH_PRODUCTION_ACCEPTANCE_LOGIN_NOTICE_EVIDENCE_ENABLED']='true'
+    migration['AUTH_LOGIN_NOTIFICATIONS_ENABLED']='true'
     for name in ('VERIFICATION_SMS_BASE_URL','VERIFICATION_SMS_SEND_TOKEN','MAILTRAP_SMTP_USERNAME','MAILTRAP_SMTP_PASSWORD','MAILTRAP_FROM_EMAIL','MAILTRAP_FROM_NAME'):
         migration[name]=controller[name]
     env['auth-migration.env']=migration
@@ -175,7 +177,8 @@ def material(receipt):
     output = {name: raw for name, raw in base.items() if not name.endswith('.env')}
     output.update({name: B.env_bytes(values) for name, values in env.items()})
     output.update({'peer.properties': properties(peer), 'probe.properties': properties(probe),
-        'migration.json': json.dumps(target,separators=(',',':')).encode('ascii'), '.pki.properties': properties(passwords), 'control.key': control.encode('ascii'),
+        'migration.json': json.dumps(target,separators=(',',':')).encode('ascii'),
+        'login-notice.json':json.dumps({'smtp_username':controller['MAILTRAP_SMTP_USERNAME'],'smtp_password':controller['MAILTRAP_SMTP_PASSWORD']},separators=(',',':')).encode('ascii'), '.pki.properties': properties(passwords), 'control.key': control.encode('ascii'),
         'Caddyfile': (HERE / 'Caddyfile.template').read_text().replace('@@MIGRATION_EDGE_KEY@@',migration_edge).encode('ascii')})
     for role in ('auth-backend','auth-secondary','production-controller'):
         output[role+'-http-trust.args']=('-Djavax.net.ssl.trustStore=/run/armoney-rpc/trust.p12\n-Djavax.net.ssl.trustStoreType=PKCS12\n-Djavax.net.ssl.trustStorePassword='+passwords[role+'.trust_password']+'\n').encode('ascii')
@@ -192,7 +195,7 @@ def material(receipt):
             'auth-service': injected('auth-service', **{'peer.properties': 'peer.properties'}),
             'rpc-probe': injected('rpc-probe', **{'probe.properties': 'probe.properties'}), 'app-gateway': {},
             'production-controller': injected('production-controller',**{'http-trust.args':'production-controller-http-trust.args'}), 'acceptance-edge': {'Caddyfile': 'Caddyfile', 'server.crt': 'edge.crt', 'server.key': 'edge.key'},
-            'tools': {'provision.json': 'provision.json', 'acceptance.json': 'acceptance.json', 'migration.json': 'migration.json', 'control.key': 'control.key', 'ca.crt': 'ca.crt'}}}
+            'tools': {'provision.json': 'provision.json', 'acceptance.json': 'acceptance.json', 'migration.json': 'migration.json', 'login-notice.json':'login-notice.json','smtp-sink.crt':'smtp-sink.crt','smtp-sink.key':'smtp-sink.key', 'control.key': 'control.key', 'ca.crt': 'ca.crt'}}}
     output['manifest.json'] = json.dumps(manifest, separators=(',', ':')).encode('ascii')
     return output
 

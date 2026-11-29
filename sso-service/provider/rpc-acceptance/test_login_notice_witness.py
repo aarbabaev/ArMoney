@@ -1,0 +1,88 @@
+"""Offline and real loopback STARTTLS protocol checks; no Auth/provider/Docker claims."""
+import importlib.util
+from pathlib import Path
+import shutil
+import smtplib
+import socket
+import ssl
+import subprocess
+import tempfile
+import time
+import unittest
+from email.message import EmailMessage
+
+HERE=Path(__file__).parent
+spec=importlib.util.spec_from_file_location('login_notice',HERE/'login-notice-witness.py')
+N=importlib.util.module_from_spec(spec);spec.loader.exec_module(N)
+OPENSSL=shutil.which('openssl') or (r'C:\Program Files\Git\usr\bin\openssl.exe' if Path(r'C:\Program Files\Git\usr\bin\openssl.exe').is_file() else None)
+
+class EvidenceTests(unittest.TestCase):
+    def test_closed_count_schema_rejects_untrusted_missing_extra_and_boolean_counts(self):
+        good={'intent_count':2,'sent_count':1,'pending_count':0,'trusted_event_count':2}
+        self.assertEqual(N.evidence(good),good)
+        for bad in (dict(good,trusted_event_count=1),dict(good,recipient='private@example.test'),dict(good,intent_count=True),{}):
+            with self.assertRaises(RuntimeError):N.evidence(bad)
+    def test_production_smtp_host_and_verification_are_not_weakened(self):
+        root=HERE.parents[2]
+        source=(root/'auth-service/src/main/java/com/arman/bank/authservice/infrastructure/EmailConfiguration.java').read_text()
+        self.assertIn('smtpHost.equals("sandbox.smtp.mailtrap.io")',source)
+        source=(root/'auth-service/src/main/java/com/arman/bank/authservice/infrastructure/MailtrapSmtp.java').read_text()
+        self.assertIn('mail.smtp.ssl.checkserveridentity',source)
+        self.assertIn('mail.smtp.starttls.required',source)
+    def test_generator_notice_flag_excludes_historical_and_real_worker_keeps_authority_scope(self):
+        source=(HERE/'generate-fixture.py').read_text()
+        self.assertLess(source.index("historical = dict(auth"),source.index("migration['AUTH_LOGIN_NOTIFICATIONS_ENABLED']='true'"))
+        self.assertIn("controller['AUTH_PRODUCTION_ACCEPTANCE_LOGIN_NOTICE_EVIDENCE_ENABLED']='true'",source)
+        self.assertIn("'smtp-sink.crt':'smtp-sink.crt'",source)
+
+@unittest.skipUnless(OPENSSL,'OpenSSL required for bounded loopback certificate generation')
+class ProtocolTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.directory=tempfile.TemporaryDirectory();root=Path(cls.directory.name)
+        cls.cert=root/'sink.crt';cls.key=root/'sink.key'
+        result=subprocess.run([OPENSSL,'req','-x509','-newkey','rsa:2048','-nodes','-keyout',str(cls.key),'-out',str(cls.cert),
+            '-days','1','-subj','/CN='+N.HOST,'-addext','subjectAltName=DNS:'+N.HOST],capture_output=True,timeout=15)
+        if result.returncode:raise AssertionError('Ephemeral TLS fixture certificate unavailable')
+    @classmethod
+    def tearDownClass(cls):cls.directory.cleanup()
+    def sink(self):return N.SmtpSink(str(self.cert),str(self.key),'synthetic-user','synthetic-password','fixture@example.test',time.monotonic()+12,bind='127.0.0.1',port=0)
+    def client(self,port):
+        class Client(smtplib.SMTP):
+            def _get_socket(self,host,selected_port,timeout):
+                if host!=N.HOST:raise AssertionError('Unexpected test hostname')
+                return socket.create_connection(('127.0.0.1',selected_port),timeout)
+        return Client(N.HOST,port,timeout=3)
+    def test_actual_starttls_hostname_auth_and_data_ack(self):
+        with self.sink() as sink:
+            context=ssl.create_default_context(cafile=str(self.cert));self.assertTrue(context.check_hostname)
+            with self.client(sink.port) as client:
+                client.starttls(context=context);client.login('synthetic-user','synthetic-password')
+                message=EmailMessage();message['From']='bank@example.test';message['To']='fixture@example.test';message['Subject']='ArMoney successful sign-in'
+                message.set_content('ArMoney successful sign-in at 2030-01-01T00:00:00Z (UTC).')
+                message.add_alternative('<html>ArMoney successful sign-in at 2030-01-01T00:00:00Z (UTC).</html>',subtype='html')
+                self.assertEqual(client.send_message(message),{})
+            self.assertEqual(sink.snapshot(),{'accepted':1,'failed':False})
+            self.assertNotIn('synthetic-password',repr(sink))
+    def test_plaintext_auth_is_rejected_before_credential_or_delivery(self):
+        with self.sink() as sink:
+            with socket.create_connection(('127.0.0.1',sink.port),timeout=3) as client:
+                stream=client.makefile('rwb',buffering=0);self.assertTrue(stream.readline().startswith(b'220'))
+                stream.write(b'AUTH LOGIN\r\n');self.assertEqual(stream.readline(),b'');stream.close()
+            self.assertEqual(sink.snapshot(),{'accepted':0,'failed':True})
+    def test_wrong_hostname_is_rejected_even_with_trusted_fixture_ca(self):
+        with self.sink() as sink:
+            client=self.client(sink.port);client._host='wrong.example.test'
+            try:
+                with self.assertRaises(ssl.SSLCertVerificationError):client.starttls(context=ssl.create_default_context(cafile=str(self.cert)))
+            finally:client.close()
+            self.assertEqual(sink.snapshot()['accepted'],0)
+    def test_untrusted_certificate_is_rejected_without_tls_bypass(self):
+        with self.sink() as sink:
+            client=self.client(sink.port)
+            try:
+                with self.assertRaises(ssl.SSLCertVerificationError):client.starttls(context=ssl.create_default_context())
+            finally:client.close()
+            self.assertEqual(sink.snapshot()['accepted'],0)
+
+if __name__=='__main__':unittest.main()

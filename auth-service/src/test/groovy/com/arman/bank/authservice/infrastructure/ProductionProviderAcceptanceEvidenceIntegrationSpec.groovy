@@ -199,4 +199,12 @@ class ProductionProviderAcceptanceEvidenceIntegrationSpec extends Specification 
         when:def expected=confirmedEvents(1)
         then:evidence.outcomes(deadline()).confirmed_event_ids==expected
     }
+    def 'notice evidence reads cannot manufacture registration login event or intent'(){
+        when:evidence.loginNotices(deadline())
+        then:thrown(ProductionProviderAcceptanceController.Rejected)
+        when:projected();def before=database.transaction{sql->['login_notification_outbox','sso_login_events','managed_banking_event_consumptions'].collectEntries{table->[(table):sql.fetchOne('select count(*) from '+table).get(0,Long)]}}
+        def result=evidence.loginNotices(deadline())
+        then:result==[intent_count:0,sent_count:0,pending_count:0,trusted_event_count:0]
+        database.transaction{sql->before.every{table,count->sql.fetchOne('select count(*) from '+table).get(0,Long)==count}}
+    }
 }

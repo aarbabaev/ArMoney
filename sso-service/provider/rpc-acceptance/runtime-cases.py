@@ -204,7 +204,32 @@ def initialize_migration_provider(target,deadline):
     C.require(time.monotonic()<deadline,'provider_setup_deadline')
 
 
+class NoticePorts:
+    # Separate optional test-only namespace; baseline v2 capabilities remain unchanged.
+    def __init__(self,wire,deadline):self.wire=wire;self.deadline=deadline
+    def snapshot(self,deadline):
+        C.require(deadline<=self.deadline and time.monotonic()<deadline
+            and os.environ.get('CI')=='true' and os.environ.get('ARMONEY_DISPOSABLE_CI')=='true','notice_custody')
+        self.wire.control_pacer.before_post()
+        status,_,raw=self.wire.request(self.wire.data['controller_origin']+'/fixture/login-notice/v1/outcomes',
+            document={'username':self.wire.data['username']},headers={'X-ArMoney-Production-Acceptance-Key':self.wire.data['controller_key']})
+        C.require(status==200 and time.monotonic()<deadline,'notice_evidence_status')
+        return C.parse_json(raw)
+
+
 def execute_phased(data,key,original_deadline):
+    deadline=min(time.monotonic()+900,original_deadline)
+    C.require(time.monotonic()<deadline,'original_fixture_deadline')
+    spec=importlib.util.spec_from_file_location('genuine_login_notice',HERE/'login-notice-witness.py')
+    notice=importlib.util.module_from_spec(spec);spec.loader.exec_module(notice)
+    credentials=C.parse_json(C.read_private('/run/armoney-rpc/login-notice.json'))
+    C.require(type(credentials) is dict and set(credentials)=={'smtp_username','smtp_password'},'notice_private_schema')
+    with notice.SmtpSink('/run/armoney-rpc/smtp-sink.crt','/run/armoney-rpc/smtp-sink.key',
+            credentials['smtp_username'],credentials['smtp_password'],data['email'],deadline) as sink:
+        _execute_phased(data,key,deadline,notice,sink)
+
+
+def _execute_phased(data,key,original_deadline,notice,sink):
     deadline=min(time.monotonic()+900,original_deadline)
     C.require(time.monotonic()<deadline,'original_fixture_deadline')
     target=C.configuration(C.read_private('/run/armoney-rpc/migration.json'))
@@ -219,6 +244,9 @@ def execute_phased(data,key,original_deadline):
     C.require(baseline==['actual_authority_and_standard_oidc','real_enrollment_observation','real_code_session_observation',
         'edge_http_private_path_denial','separate_authorization_and_token_budgets','shared_lookup_confirmation_budget_no_false_token',
         'managed_session_cross_node_validation','verified_registration_sms_contact','managed_logout_cross_node_revocation'],'baseline_case_inventory')
+    notice_wire=C.Wire(data);notice_wire.deadline=deadline;notice_wire.control_pacer=C.ControlPacer(deadline)
+    C.require(notice.execute(C,notice_wire,NoticePorts(notice_wire,deadline),sink,deadline)==
+        ['genuine_login_notice_starttls','login_notice_refresh_replay_exclusion','login_notice_concurrent_event_dedup','managed_cutover_legacy_admission_denied'],'notice_case_inventory')
     # A second genuine interactive authorization establishes the ordinary B witness.
     ordinary=C.Wire(data);ordinary.deadline=deadline;ordinary.control_pacer=C.ControlPacer(deadline)
     form,nonce=C.fresh_code(ordinary);tokens=C.token_response(ordinary,form,nonce)

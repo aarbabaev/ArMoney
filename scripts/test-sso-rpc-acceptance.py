@@ -37,7 +37,7 @@ class ManifestTests(unittest.TestCase):
             'rpc-probe': ('probe.properties', 'trust.p12', 'key.p12'),
             'sso-service': ('trust.p12', 'key.p12'),
             'acceptance-edge': ('Caddyfile', 'server.crt', 'server.key'),
-            'tools': ('provision.json', 'acceptance.json', 'migration.json', 'control.key', 'ca.crt'),
+            'tools': ('provision.json', 'acceptance.json', 'migration.json', 'control.key', 'ca.crt','smtp-sink.crt','smtp-sink.key','login-notice.json'),
         }.items():
             inject[role] = {name: 'private.dat' for name in names}
         acceptance = root / 'acceptance.json'
@@ -296,6 +296,24 @@ class InjectionDiagnosticsTests(unittest.TestCase):
         source=inspect.getsource(R.Runner.execute)
         self.assertLess(source.index('self.tools_deadline=time.monotonic()+900'),source.index("self.injection_operation('NONE','start_waiting_services')"))
         self.assertIn('self.peer_deadline=min(self.tools_deadline,time.monotonic()+900)',source)
+
+    def test_notice_fields_and_case_vector_extend_without_replacing_baseline_or_migration(self):
+        notice=('genuine_login_notice_starttls','login_notice_refresh_replay_exclusion',
+                'login_notice_concurrent_event_dedup','managed_cutover_legacy_admission_denied')
+        self.assertEqual(R.RUNTIME_CASES[9:13],notice)
+        self.assertEqual(R.RUNTIME_CASES[-3:],('genuine_historical_migration_decision','purpose_primary_readback_positive',
+            'purpose_primary_outage_ordinary_secondary_healthy'))
+        self.assertEqual(len(R.RUNTIME_CASES),16);self.assertEqual(len(set(R.RUNTIME_CASES)),16)
+        self.assertTrue({'smtp-sink.crt','smtp-sink.key','login-notice.json'}<=R.ALLOWED_NAMES)
+        self.assertNotIn('arbitrary-smtp.json',R.ALLOWED_NAMES)
+        runner=R.Runner.__new__(R.Runner);runner.inject_bytes=Mock()
+        with tempfile.TemporaryDirectory() as directory:
+            source=Path(directory)/'public.py';source.write_bytes(b'# public helper')
+            runner.source(source,'login-notice-witness.py')
+        runner.inject_bytes.assert_called_once_with('tools',{'login-notice-witness.py':b'# public helper'},item='login_notice_witness')
+        self.assertIn("'login_notice_witness'",repr(R.INJECT_ITEMS))
+        execute=inspect.getsource(R.Runner.execute)
+        self.assertIn("/login-notice-witness.py','login-notice-witness.py'",execute)
 
     def test_source_read_failure_keeps_fixed_module_item_and_no_filename(self):
         runner=R.Runner.__new__(R.Runner)

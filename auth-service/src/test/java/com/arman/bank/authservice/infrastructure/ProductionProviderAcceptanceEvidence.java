@@ -88,6 +88,30 @@ final class ProductionProviderAcceptanceEvidence {
             """,issuer,owner);
         return outcomes(active,projected,sessions,confirmedEventIds(events.getValues("event_id",String.class)));
     });}
+    /** Optional v1 notice evidence namespace. Fixed synthetic owner, scalar counts only, no writes. */
+    Map<String,?> loginNotices(Deadline deadline){return read(deadline,sql->{
+        Record e=enrollment(sql);if(e==null)throw new Rejected(503);
+        var authority=sql.fetchOne("select pending_identity_id from verification_authorities where enrollment_id=?",e.get("id",UUID.class));
+        if(authority==null||authority.get("pending_identity_id",UUID.class)==null)throw new Rejected(503);
+        UUID owner=authority.get("pending_identity_id",UUID.class);
+        var row=sql.fetchOne("""
+            select count(*) as intent_count,
+              count(*) filter(where n.state='SENT') as sent_count,
+              count(*) filter(where n.state in('PENDING','LEASED')) as pending_count,
+              count(*) filter(where exists(select 1 from sso_login_events v
+                where v.issuer=n.issuer and v.event_id=n.event_id and v.identity_id=n.identity_id
+                  and v.verified_email=? and v.password_authenticated_at=n.occurred_at
+                  and exists(select 1 from sso_login_proofs p where p.issuer=v.issuer and p.event_id=v.event_id
+                    and p.kind='interactive' and p.login_notice_eligible=true)
+                  and exists(select 1 from managed_banking_event_consumptions c where c.issuer=v.issuer and c.event_id=v.event_id and c.identity_id=v.identity_id))) as trusted_event_count
+            from login_notification_outbox n where n.issuer=? and n.identity_id=?
+            """,email,issuer,owner);
+        var result=new LinkedHashMap<String,Integer>();
+        for(String key:List.of("intent_count","sent_count","pending_count","trusted_event_count")){
+            long count=row.get(key,Long.class);if(count<0||count>64)throw new Rejected(503);result.put(key,(int)count);
+        }
+        return Collections.unmodifiableMap(result);
+    });}
     static List<String> confirmedEventIds(List<?> events){
         if(events==null||events.size()>16)throw new Rejected(503);var ids=new TreeSet<String>();
         for(Object item:events){

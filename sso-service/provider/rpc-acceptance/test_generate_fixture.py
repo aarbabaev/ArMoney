@@ -95,8 +95,14 @@ class BundleTests(unittest.TestCase):
         for filename in ('auth.env', 'sso.env', 'peer.properties', 'probe.properties', '.pki.properties'):
             self.assertNotEqual(first[filename], second[filename])
         values = dict(line.split('=', 1) for line in first['.pki.properties'].decode().splitlines())
-        self.assertEqual(len(values), 17)
-        self.assertEqual(len(set(values.values())), 17)
+        roles={'auth-backend','auth-secondary','user-service','production-controller','sso-service','auth-service','rpc-probe','edge','smtp-sink'}
+        self.assertEqual(set(G.ROLES),roles)
+        self.assertEqual(set(values),{'ca_password'}|{role+'.'+kind for role in roles for kind in ('store_password','trust_password')})
+        self.assertEqual(len(values), 19)
+        self.assertEqual(len(set(values.values())), 19)
+        old_values={key:value for key,value in values.items() if not key.startswith('smtp-sink.')}
+        self.assertEqual(len(set(old_values.values())),17)
+        self.assertTrue(set(old_values.values()).isdisjoint({values['smtp-sink.store_password'],values['smtp-sink.trust_password']}))
 
     def test_manifest_uses_only_reviewed_external_pins_and_private_leaf_files(self):
         output = G.material(self.receipts())
@@ -106,6 +112,9 @@ class BundleTests(unittest.TestCase):
             self.assertEqual(manifest['images'][role], reference)
         self.assertEqual(manifest['inject']['auth-backend']['key.p12'], 'auth-backend-key.p12')
         self.assertEqual(manifest['inject']['auth-service']['key.p12'], 'auth-service-key.p12')
+        self.assertTrue(all('ca.p12' not in files.values() for files in manifest['inject'].values()))
+        self.assertEqual(manifest['inject']['tools']['smtp-sink.crt'],'smtp-sink.crt')
+        self.assertEqual(manifest['inject']['tools']['smtp-sink.key'],'smtp-sink.key')
         self.assertTrue(all('ca.p12' not in files.values() for files in manifest['inject'].values()))
         self.assertEqual(G.strict(output['acceptance.json'])['ca_file'], '/run/armoney-rpc/ca.crt')
 

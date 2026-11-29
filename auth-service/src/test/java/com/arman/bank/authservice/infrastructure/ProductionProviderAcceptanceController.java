@@ -7,7 +7,9 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/** Disposable test artifact only. Never registered by AuthMain. Capabilities are declarative. */
+/** Disposable test artifact only. Never registered by AuthMain.
+ * Baseline v2 capabilities describe PREFIX only. Optional NOTICE_PATH is an independent
+ * v1 read-only evidence namespace, explicitly enabled by the isolated test launcher. */
 public final class ProductionProviderAcceptanceController implements AutoCloseable {
     static final String PREFIX="/fixture/production-provider/", HEADER="X-ArMoney-Production-Acceptance-Key";
     static final List<String> OPERATIONS=List.of("capabilities","outcomes","read_delivery","remove_policy","restore_policy");
@@ -23,6 +25,7 @@ public final class ProductionProviderAcceptanceController implements AutoCloseab
         long millis(){return Math.max(1,TimeUnit.NANOSECONDS.toMillis(remaining()));}
     }
     interface Operations {
+        default Map<String,?> notices(Deadline deadline){throw new Rejected(503);}
         Map<String,?> delivery(String purpose,Deadline deadline) throws Exception;
         Map<String,?> outcomes(Deadline deadline) throws Exception;
         void removePolicy(Deadline deadline) throws Exception;
@@ -35,7 +38,12 @@ public final class ProductionProviderAcceptanceController implements AutoCloseab
         void closeDelivery();
     }
     private MigrationOperations migration;
-    private List<String> supported(){return migration==null?OPERATIONS:List.of("capabilities","bind_migration_context","migration_read_delivery","migration_journal","close_migration_delivery");}
+    private boolean loginNoticeEvidence;
+    static final String NOTICE_PATH="/fixture/login-notice/v1/outcomes";
+    void enableLoginNoticeEvidence(){if(listener!=null||migration!=null)throw new Rejected(503);loginNoticeEvidence=true;}
+    private String route(String operation){return operation.equals("notice_outcomes")?NOTICE_PATH:PREFIX+operation;}
+
+    private List<String> supported(){return migration==null?(loginNoticeEvidence?java.util.stream.Stream.concat(OPERATIONS.stream(),java.util.stream.Stream.of("notice_outcomes")).toList():OPERATIONS):List.of("capabilities","bind_migration_context","migration_read_delivery","migration_journal","close_migration_delivery");}
     ProductionProviderAcceptanceController(String key,String username,MigrationOperations migration){
         this(key,username,new Operations(){
             public Map<String,?> delivery(String p,Deadline d){throw new Rejected(503);}
@@ -64,10 +72,10 @@ public final class ProductionProviderAcceptanceController implements AutoCloseab
         listener=Javalin.create(config->{
             config.http.maxRequestSize=2048;
             config.routes.before(ctx->{ctx.header("Cache-Control","no-store");
-                if(!"POST".equals(ctx.req().getMethod())||supported().stream().noneMatch(op->ctx.path().equals(PREFIX+op)))
+                if(!"POST".equals(ctx.req().getMethod())||supported().stream().noneMatch(op->ctx.path().equals(route(op))))
                     throw new io.javalin.http.HttpResponseException(404,"");});
             config.routes.exception(Exception.class,(error,ctx)->ctx.status(error instanceof io.javalin.http.HttpResponseException e&&e.getStatus()==404?404:503).result(""));
-            for(String operation:supported())config.routes.post(PREFIX+operation,ctx->{
+            for(String operation:supported())config.routes.post(route(operation),ctx->{
                 boolean acquired=false;Future<Map<String,?>> pending=null;byte[] bytes=null;
                 try{
                     CodeIntentHttp.authenticate(ctx,HEADER,key); // Must precede body reads and work admission.
@@ -80,7 +88,7 @@ public final class ProductionProviderAcceptanceController implements AutoCloseab
                     if(bytes.length>2048)throw new Rejected(400);
                     JsonNode body;
                     try{body=JSON.readTree(ProductionProviderAcceptanceTransport.strictUtf8(bytes));}catch(Exception invalid){throw new Rejected(400);}
-                    Set<String> fields=switch(operation){case "read_delivery"->Set.of("username","purpose");case "migration_read_delivery"->Set.of("username","purpose","issue_command_id");case "bind_migration_context"->Set.of("owner_id","profile_id","email","phone");case "outcomes"->Set.of("username");default->Set.of();};
+                    Set<String> fields=switch(operation){case "read_delivery"->Set.of("username","purpose");case "migration_read_delivery"->Set.of("username","purpose","issue_command_id");case "bind_migration_context"->Set.of("owner_id","profile_id","email","phone");case "outcomes","notice_outcomes"->Set.of("username");default->Set.of();};
                     CodeIntentHttp.exact(body,fields);
                     if(fields.contains("username")&&(!body.path("username").isTextual()||!username.equals(body.path("username").textValue())))throw new Rejected(400);
                     String purpose=fields.contains("purpose")?body.path("purpose").asText(""):"";
@@ -89,13 +97,14 @@ public final class ProductionProviderAcceptanceController implements AutoCloseab
                     if(operation.equals("bind_migration_context"))for(String field:fields){if(!body.path(field).isTextual())throw new Rejected(400);context.put(field,body.path(field).textValue());}
                     UUID issue=operation.equals("migration_read_delivery")?ProductionProviderAcceptanceTransport.uuid(body.path("issue_command_id").asText("")):null;
                     pending=executor.submit(()->{deadline.remaining();return switch(operation){
-                        case "capabilities"->Map.of("version",migration==null?2:3,"production_provider_only",true,"operations",supported());
+                        case "capabilities"->Map.of("version",migration==null?2:3,"production_provider_only",true,"operations",migration==null?OPERATIONS:supported());
                         case "read_delivery"->operations.delivery(purpose,deadline);
                         case "bind_migration_context"->migration.bind(Collections.unmodifiableMap(context),deadline);
                         case "migration_read_delivery"->migration.delivery(purpose,issue,deadline);
                         case "migration_journal"->migration.journal(deadline);
                         case "close_migration_delivery"->{migration.closeDelivery();yield Map.of("state","closed");}
                         case "outcomes"->outcomes(operations.outcomes(deadline));
+                        case "notice_outcomes"->noticeOutcomes(operations.notices(deadline));
                         case "remove_policy"->{operations.removePolicy(deadline);yield Map.of("state","disabled");}
                         case "restore_policy"->{operations.restorePolicy(deadline);yield Map.of("state","restored");}
                         default->throw new Rejected(404);
@@ -112,6 +121,11 @@ public final class ProductionProviderAcceptanceController implements AutoCloseab
     }
     private synchronized void admit(){long now=System.nanoTime();credits=Math.min(20,credits+(now-refilled)/1_000_000_000.0*2);refilled=now;
         if(credits<1||requests>=512)throw new Rejected(429);credits--;requests++;}
+    private static Map<String,?> noticeOutcomes(Map<String,?> result){
+        if(result==null||!result.keySet().equals(Set.of("intent_count","sent_count","pending_count","trusted_event_count")))throw new Rejected(503);
+        for(Object value:result.values())if(!(value instanceof Integer count)||count<0||count>64)throw new Rejected(503);
+        return Collections.unmodifiableMap(new LinkedHashMap<>(result));
+    }
     private static Map<String,?> outcomes(Map<String,?> result){
         if(result==null||!result.keySet().equals(Set.of("registration_active","projection_acknowledged","bank_session_count","confirmed_event_ids"))
             ||!(result.get("registration_active") instanceof Boolean)||!(result.get("projection_acknowledged") instanceof Boolean)

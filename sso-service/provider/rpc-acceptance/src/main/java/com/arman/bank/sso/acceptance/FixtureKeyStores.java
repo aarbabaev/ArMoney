@@ -8,7 +8,7 @@ import java.util.concurrent.TimeUnit;
 
 /** Creates only short-lived synthetic TLS fixtures; no Docker, network or service operation. */
 public final class FixtureKeyStores {
-    static final List<String> ROLES=List.of("auth-backend","auth-secondary","user-service","production-controller","sso-service","auth-service","rpc-probe","edge");
+    static final List<String> ROLES=List.of("auth-backend","auth-secondary","user-service","production-controller","sso-service","auth-service","rpc-probe","edge","smtp-sink");
     private static void require(boolean valid){if(!valid)throw DriverSettings.refused();}
     private static void command(String password,List<String> arguments)throws Exception{
         var all=new ArrayList<String>();all.add(Path.of(System.getProperty("java.home"),"bin","keytool").toString());all.addAll(arguments);
@@ -38,18 +38,18 @@ public final class FixtureKeyStores {
             String password=values.getProperty(role+".store_password"),trustPassword=values.getProperty(role+".trust_password");
             Path store=directory.resolve(role+"-key.p12"),trust=directory.resolve(role+"-trust.p12"),csr=directory.resolve(role+".csr"),signed=directory.resolve(role+".crt");
             for(Path path:List.of(store,trust,csr,signed))fresh(path);
-            String dns=role.equals("edge")?"fixture.local":role;
+            String dns=role.equals("edge")?"fixture.local":role.equals("smtp-sink")?"sandbox.smtp.mailtrap.io":role;
             command(password,args("-genkeypair","-alias","fixture-key","-dname","CN="+dns,"-keyalg","RSA","-keysize","2048","-sigalg","SHA256withRSA","-validity","2","-storetype","PKCS12","-keystore",store.toString(),"-storepass:env","FIXTURE_STORE_PASSWORD","-keypass:env","FIXTURE_STORE_PASSWORD","-noprompt"));protect(store);
             command(password,args("-certreq","-alias","fixture-key","-keystore",store.toString(),"-storepass:env","FIXTURE_STORE_PASSWORD","-file",csr.toString()));protect(csr);
             command(caPassword,args("-gencert","-rfc","-alias","fixture-ca","-keystore",ca.toString(),"-storepass:env","FIXTURE_STORE_PASSWORD","-infile",csr.toString(),"-outfile",signed.toString(),"-validity","2","-ext","SAN=dns:"+dns,"-ext","KU=digitalSignature,keyEncipherment","-ext","EKU=serverAuth,clientAuth"));protect(signed);
             command(password,args("-importcert","-alias","fixture-ca","-keystore",store.toString(),"-storepass:env","FIXTURE_STORE_PASSWORD","-file",certificate.toString(),"-noprompt"));
             command(password,args("-importcert","-alias","fixture-key","-keystore",store.toString(),"-storepass:env","FIXTURE_STORE_PASSWORD","-file",signed.toString(),"-noprompt"));
             command(trustPassword,args("-importcert","-alias","fixture-ca","-storetype","PKCS12","-keystore",trust.toString(),"-storepass:env","FIXTURE_STORE_PASSWORD","-file",certificate.toString(),"-noprompt"));protect(store);protect(trust);
-            if(role.equals("edge")){
+            if(role.equals("edge")||role.equals("smtp-sink")){
                 KeyStore keys=KeyStore.getInstance("PKCS12");try(var input=Files.newInputStream(store)){keys.load(input,password.toCharArray());}
                 Key key=keys.getKey("fixture-key",password.toCharArray());require(key instanceof PrivateKey);
                 String pem="-----BEGIN PRIVATE KEY-----\n"+Base64.getMimeEncoder(64,new byte[]{'\n'}).encodeToString(key.getEncoded())+"\n-----END PRIVATE KEY-----\n";
-                Path target=directory.resolve("edge.key");fresh(target);Files.writeString(target,pem,StandardOpenOption.CREATE_NEW);protect(target);
+                Path target=directory.resolve(role+".key");fresh(target);Files.writeString(target,pem,StandardOpenOption.CREATE_NEW);protect(target);
             }
         }
     }

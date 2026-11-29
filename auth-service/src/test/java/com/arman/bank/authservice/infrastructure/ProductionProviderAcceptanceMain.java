@@ -107,9 +107,13 @@ public final class ProductionProviderAcceptanceMain {
             controller=new ProductionProviderAcceptanceController(env.get("AUTH_PRODUCTION_ACCEPTANCE_KEY"),evidence.username,new Operations(){
                 public Map<String,?> delivery(String purpose,Deadline deadline){return boundDelivery.read(purpose,deadline);}
                 public Map<String,?> outcomes(Deadline deadline){return evidence.outcomes(deadline);}
+                public Map<String,?> notices(Deadline deadline){return evidence.loginNotices(deadline);}
                 public void removePolicy(Deadline deadline) throws Exception{boundPolicy.remove(deadline);}
                 public void restorePolicy(Deadline deadline) throws Exception{boundPolicy.restore(deadline);}
             });
+            String noticeEvidence=env.getOrDefault("AUTH_PRODUCTION_ACCEPTANCE_LOGIN_NOTICE_EVIDENCE_ENABLED","false");
+            if(!Set.of("true","false").contains(noticeEvidence))throw new Rejected(503);
+            if(noticeEvidence.equals("true"))controller.enableLoginNoticeEvidence();
             var boundController=controller;var boundDatabase=database;
             Runnable cleanup=()->{
                 if(!closed.compareAndSet(false,true))return;
