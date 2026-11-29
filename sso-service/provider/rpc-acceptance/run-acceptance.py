@@ -393,9 +393,43 @@ def command_stderr_category(buffers):
     return next((category for category,markers in patterns if any(marker in text for marker in markers)),'unclassified')
 
 
+CHILD_CHECKPOINTS={0:'ADMISSION',1:'CONFIGURATION',2:'SMTP_SETUP',3:'HISTORICAL_REGISTER',4:'HISTORICAL_LOGIN',
+    5:'HISTORICAL_ME',6:'HISTORICAL_PROFILE_UPDATE',7:'HISTORICAL_PROFILE_READ',8:'MANAGED_CUTOVER',
+    9:'BASELINE_CASES',10:'NOTICE_CASES',11:'ORDINARY_SESSION',12:'MIGRATION_DELIVERY',13:'PROVIDER_SETUP',
+    14:'PROVIDER_EMAIL',15:'MIGRATION_DECISION',16:'PURPOSE_READBACK',17:'PURPOSE_OUTAGE',18:'COMPLETE'}
+CHILD_CLASSES={0:'UNKNOWN',1:'CONTRACT_REJECTED',2:'RUNTIME_ERROR',3:'VALUE_ERROR',4:'KEY_ERROR',5:'OS_ERROR',6:'TIMEOUT_ERROR'}
+CHILD_ASSERTIONS={0:'UNCLASSIFIED',1:'custody',2:'rpc_control_key',3:'original_fixture_deadline',4:'transport',
+    5:'response_bound',6:'controller_status',7:'controller_schema',8:'client_redirect',9:'missing_form',
+    10:'contract',11:'historical_response_bound',12:'historical_public_route',13:'migration_custody'}
+CHILD_HTTP_STATUSES={0,200,201,202,204,302,303,400,401,403,404,409,415,422,429,500,502,503,504}
+
+def parse_duplex_failure(raw):
+    require(type(raw) is bytes and len(raw)<=64)
+    match=re.fullmatch(rb'FAIL ([0-9]{1,2}) ([0-9]) ([0-9]{1,2}) ([0-9]{1,3})\n',raw)
+    if match is None:return None
+    values=tuple(int(value) for value in match.groups())
+    if any(str(value).encode('ascii')!=text for value,text in zip(values,match.groups())):return None
+    stage,kind,assertion,status=values
+    if stage not in CHILD_CHECKPOINTS or kind not in CHILD_CLASSES or assertion not in CHILD_ASSERTIONS or status not in CHILD_HTTP_STATUSES:return None
+    return {'child_checkpoint':CHILD_CHECKPOINTS[stage],'child_exception_class':CHILD_CLASSES[kind],
+        'child_assertion':CHILD_ASSERTIONS[assertion],'child_http_status':status}
+
+
+def closed_duplex_failure(value):
+    if type(value) is not dict:return {}
+    out={}
+    for key,allowed in (('child_checkpoint',CHILD_CHECKPOINTS.values()),('child_exception_class',CHILD_CLASSES.values()),('child_assertion',CHILD_ASSERTIONS.values())):
+        if type(value.get(key)) is str and value[key] in allowed:out[key]=value[key]
+    if type(value.get('child_http_status')) is int and value['child_http_status'] in CHILD_HTTP_STATUSES:out['child_http_status']=value['child_http_status']
+    if value.get('child_exit_reason') in ('REPORTED_FAILURE','EOF_BEFORE_COMPLETION','NONZERO_EXIT','PROTOCOL_REJECTED','STDERR_OVERFLOW','STREAM_FAILURE','DEADLINE'):out['child_exit_reason']=value['child_exit_reason']
+    for key in ('tools_cleanup_failed','primary_restore_failed','child_forced_termination','duplex_cleanup_failed'):
+        if type(value.get(key)) is bool:out[key]=value[key]
+    return out
+
+
 def closed_runtime_failure(error, current=None):
     metadata=error.metadata if isinstance(error,CommandFailure) else {}
-    out={}
+    out=closed_duplex_failure(metadata)
     for key in ('timeout','output_overflow','incomplete_stream'):
         if type(metadata.get(key)) is bool:out[key]=metadata[key]
     if type(metadata.get('exit_code')) is int and -65536<=metadata['exit_code']<=65535:out['exit_code']=metadata['exit_code']
@@ -447,6 +481,7 @@ def sanitized_child_receipts(buffers):
         if type(value.get('exit_code')) is int and -65536<=value['exit_code']<=65535:row['exit_code']=value['exit_code']
         for key in ('timeout','output_overflow','incomplete_stream'):
             if type(value.get(key)) is bool:row[key]=value[key]
+        row.update(closed_duplex_failure(value))
         records.append(row)
     return records[-8:]
 
@@ -716,6 +751,8 @@ class Runner:
         process=subprocess.Popen(arguments,cwd=ROOT,env=self.environment,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
         messages=queue.Queue(maxsize=16)
         invalid=threading.Event()
+        stdout_closed=threading.Event()
+        failures=[];invalid_reason=['PROTOCOL_REJECTED'];original_failure=None
         def receive():
             try:
                 while True:
@@ -723,6 +760,10 @@ class Runner:
                     if not raw: return
                     if len(raw)>64 or not raw.endswith(b'\n'):
                         invalid.set();process.kill();return
+                    diagnostic=parse_duplex_failure(raw)
+                    if diagnostic is not None:
+                        if failures:invalid.set();process.kill();return
+                        failures.append(diagnostic);continue
                     try: signal=raw[:-1].decode('ascii')
                     except UnicodeError: invalid.set();process.kill();return
                     if signal not in allowed:
@@ -730,9 +771,13 @@ class Runner:
                     try: messages.put_nowait(signal)
                     except queue.Full: invalid.set();process.kill();return
             except Exception:
+                invalid_reason[0]='STREAM_FAILURE'
                 invalid.set()
                 if process.poll() is None:process.kill()
-            finally: process.stdout.close()
+            finally:
+                stdout_closed.set()
+                try:process.stdout.close()
+                except Exception:invalid_reason[0]='STREAM_FAILURE';invalid.set()
         def discard():
             total=0
             try:
@@ -740,33 +785,81 @@ class Runner:
                     raw=process.stderr.read(8192)
                     if not raw:return
                     total+=len(raw)
-                    if total>131072:invalid.set();process.kill();return
+                    if total>131072:invalid_reason[0]='STDERR_OVERFLOW';invalid.set();process.kill();return
             except Exception:
+                invalid_reason[0]='STREAM_FAILURE'
                 invalid.set()
                 if process.poll() is None:process.kill()
-            finally:process.stderr.close()
+            finally:
+                try:process.stderr.close()
+                except Exception:invalid_reason[0]='STREAM_FAILURE';invalid.set()
         threads=[threading.Thread(target=receive,daemon=True),threading.Thread(target=discard,daemon=True)]
         for thread in threads:thread.start()
+        def failed(reason,timeout=False):
+            code=process.poll()
+            if code is None and (stdout_closed.is_set() or failures):
+                try:code=process.wait(timeout=min(.5,max(.001,deadline-time.monotonic())))
+                except subprocess.TimeoutExpired:pass
+            error=CommandFailure(code,timeout=timeout or time.monotonic()>=deadline,output_overflow=reason=='STDERR_OVERFLOW',incomplete_stream=reason=='STREAM_FAILURE')
+            error.metadata['child_exit_reason']=reason
+            if failures:error.metadata.update(failures[0])
+            return error
+        def next_message():
+            while True:
+                if failures:raise failed('REPORTED_FAILURE')
+                if invalid.is_set():raise failed(invalid_reason[0])
+                remaining=deadline-time.monotonic()
+                if remaining<=0:raise failed('DEADLINE',True)
+                try:return messages.get(timeout=min(.05,remaining))
+                except queue.Empty:
+                    if failures or invalid.is_set():continue
+                    if stdout_closed.is_set():raise failed('EOF_BEFORE_COMPLETION')
         try:
             for expected,mutation,answer in exchanges:
-                require(messages.get(timeout=max(0.001,deadline-time.monotonic()))==expected and not invalid.is_set())
+                require(next_message()==expected and not invalid.is_set())
                 verify_source(self.data)
                 if self.manual is not None:manual_guard(self.source_identity)
                 require(time.monotonic()<deadline)
                 mutation(deadline)
                 require(time.monotonic()<deadline)
-                process.stdin.write((answer+'\n').encode('ascii'));process.stdin.flush()
-            require(messages.get(timeout=max(0.001,deadline-time.monotonic()))=='COMPLETE' and not invalid.is_set())
-            process.stdin.close()
-            require(process.wait(timeout=max(0.001,deadline-time.monotonic()))==0)
+                try:process.stdin.write((answer+'\n').encode('ascii'));process.stdin.flush()
+                except (OSError,ValueError):raise failed('STREAM_FAILURE') from None
+            require(next_message()=='COMPLETE' and not invalid.is_set())
+            try:process.stdin.close()
+            except (OSError,ValueError):raise failed('STREAM_FAILURE') from None
+            if process.wait(timeout=max(0.001,deadline-time.monotonic()))!=0:raise failed('NONZERO_EXIT')
             for thread in threads:thread.join(timeout=min(2,max(0.001,deadline-time.monotonic())))
+            if failures:raise failed('REPORTED_FAILURE')
+            if invalid.is_set():raise failed(invalid_reason[0])
             require(time.monotonic()<deadline and messages.empty() and not invalid.is_set() and not any(thread.is_alive() for thread in threads))
             completed=True
+        except BaseException as error:
+            original_failure=error;raise
         finally:
-            if process.poll() is None:process.kill();process.wait(timeout=10)
-            if not process.stdin.closed:process.stdin.close()
-            for thread in threads:thread.join(timeout=2)
-            if not completed:self.stop_duplex_tools(tools_id)
+            # Each cleanup step is independent: broken stdin must never skip
+            # receiver joins or destruction of the admitted private tools context.
+            cleanup_failed=False;forced=False;tools_failed=False
+            try:
+                if process.poll() is None:process.kill();forced=True;process.wait(timeout=10)
+            except Exception:cleanup_failed=True
+            try:
+                if not process.stdin.closed:process.stdin.close()
+            except Exception:cleanup_failed=True
+            for thread in threads:
+                try:thread.join(timeout=2)
+                except Exception:cleanup_failed=True
+            if not completed or cleanup_failed:
+                try:self.stop_duplex_tools(tools_id)
+                except Exception:tools_failed=True
+            if isinstance(original_failure,CommandFailure):
+                if original_failure.metadata.get('exit_code') is None:original_failure.metadata['exit_code']=process.poll()
+                if forced:original_failure.metadata['child_forced_termination']=True
+                if cleanup_failed:original_failure.metadata['duplex_cleanup_failed']=True
+                if tools_failed:original_failure.metadata['tools_cleanup_failed']=True
+            elif original_failure is None and (cleanup_failed or tools_failed):
+                error=CommandFailure(process.poll(),incomplete_stream=True)
+                error.metadata.update(child_exit_reason='STREAM_FAILURE',duplex_cleanup_failed=cleanup_failed,tools_cleanup_failed=tools_failed)
+                raise error
         require(not invalid.is_set() and not any(thread.is_alive() for thread in threads))
 
     def stop_duplex_tools(self, expected):
@@ -1060,12 +1153,18 @@ class Runner:
             ('BASELINE_COMPLETE',lambda deadline:self.restart_phase('migration_delivery',('auth-backend','auth-secondary','production-controller'),deadline),'MIGRATION_DELIVERY_READY'),
             ('DELIVERY_CLOSED',lambda deadline:self.restart_phase('decision_primary',('auth-backend',),deadline),'PRIMARY_RESTORED'),
             ('PURPOSE_READS_READY',lambda deadline:self.call(self.compose+['stop','--timeout','20','auth-backend'],timeout=min(40,max(1,deadline-time.monotonic()))),'PRIMARY_STOPPED')]
+        duplex_failure=None
         try:
             self.duplex(['docker','exec','-i',self.cid('tools'),'python','-B','/run/armoney-rpc/runtime-cases.py',
                 '--input','/run/armoney-rpc/acceptance.json','--control-key','/run/armoney-rpc/control.key','--phased','--deadline',str(self.peer_deadline)],exchanges,timeout=min(900,self.peer_deadline-time.monotonic()))
+        except BaseException as error:
+            duplex_failure=error;raise
         finally:
             # Restoration is required even if the witness fails after stopping PRIMARY.
-            self.restart_phase('decision_primary',('auth-backend',),time.monotonic()+120)
+            try:self.restart_phase('decision_primary',('auth-backend',),time.monotonic()+120)
+            except Exception:
+                if duplex_failure is None:raise
+                if isinstance(duplex_failure,CommandFailure):duplex_failure.metadata['primary_restore_failed']=True
         self.cases.extend(RUNTIME_CASES)
         return {'phase': 'sso_rpc_acceptance', 'status': 'scoped_passed', 'execution_kind': self.execution_kind, 'github_ci_green': False, 'source_revision': self.data['source_revision'],
                 'source_archive_sha256': self.data['source_archive_sha256'], 'cases': self.cases, 'pending': list(PENDING), 'whole_issue_complete': False}

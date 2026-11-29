@@ -5,15 +5,15 @@ import os
 import sys
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch,Mock
 ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('migration_runner',ROOT/'sso-service/provider/rpc-acceptance/run-acceptance.py')
 R=importlib.util.module_from_spec(spec);spec.loader.exec_module(R)
 class DuplexTests(unittest.TestCase):
  def runner(self):
   value=R.Runner.__new__(R.Runner);value.manual=None;value.data={};value.environment=dict(os.environ);return value
- def run_child(self,script,exchanges,timeout=2):
-  with patch.object(R,'verify_source'),patch.object(R.Runner,'stop_duplex_tools') as cleanup,patch.object(R.Runner,'cid',return_value='a'*64):
+ def run_child(self,script,exchanges,timeout=2,cleanup_error=None):
+  with patch.object(R,'verify_source'),patch.object(R.Runner,'stop_duplex_tools',side_effect=cleanup_error) as cleanup,patch.object(R.Runner,'cid',return_value='a'*64):
    self.cleanup=cleanup
    return self.runner().duplex([sys.executable,'-u','-c',"import sys;sys.stdout.reconfigure(newline='\\n');"+script],exchanges,timeout)
  def test_only_fixed_signals_cross_parent_child_boundary(self):
@@ -21,6 +21,73 @@ class DuplexTests(unittest.TestCase):
   def mutation(deadline):self.assertGreater(deadline,time.monotonic());calls.append('cutover')
   self.run_child("import sys;private='sensitive-context';print('HISTORICAL_READY');assert input()=='CUTOVER_COMPLETE';print('COMPLETE')",[('HISTORICAL_READY',mutation,'CUTOVER_COMPLETE')])
   self.assertEqual(calls,['cutover']);self.cleanup.assert_not_called()
+ def test_early_eof_reports_actual_exit_without_waiting_original_budget(self):
+  for code in (0,7):
+   started=time.monotonic()
+   with self.assertRaises(R.CommandFailure) as caught:
+    self.run_child('sys.exit('+str(code)+')',[('HISTORICAL_READY',lambda _:None,'CUTOVER_COMPLETE')],5)
+   self.assertLess(time.monotonic()-started,2)
+   self.assertEqual(caught.exception.metadata['exit_code'],code)
+   self.assertEqual(caught.exception.metadata['child_exit_reason'],'EOF_BEFORE_COMPLETION')
+   self.cleanup.assert_called_once()
+ def test_closed_stdin_still_joins_and_stops_owned_tools(self):
+  with self.assertRaises(R.CommandFailure) as caught:
+   self.run_child("import os,time;os.close(0);print('HISTORICAL_READY',flush=True);time.sleep(.25)",
+       [('HISTORICAL_READY',lambda _:None,'CUTOVER_COMPLETE')],2)
+  self.cleanup.assert_called_once()
+  self.assertEqual(caught.exception.metadata['child_exit_reason'],'STREAM_FAILURE')
+  self.assertIsInstance(caught.exception.metadata['exit_code'],int)
+ def test_failure_frame_grace_retains_delayed_actual_exit_code(self):
+  with self.assertRaises(R.CommandFailure) as caught:
+   self.run_child("import time;print('FAIL 3 2 0 503',flush=True);time.sleep(.25);sys.exit(7)",[],2)
+  self.assertEqual(caught.exception.metadata['exit_code'],7)
+  self.assertEqual(caught.exception.metadata['child_exit_reason'],'REPORTED_FAILURE')
+  self.assertNotIn('child_forced_termination',caught.exception.metadata)
+  self.cleanup.assert_called_once()
+ def test_hung_failure_report_attests_forced_exit_within_original_deadline(self):
+  started=time.monotonic()
+  with self.assertRaises(R.CommandFailure) as caught:
+   self.run_child("import time;print('FAIL 3 2 0 503',flush=True);time.sleep(10)",[],.15)
+  self.assertLess(time.monotonic()-started,1)
+  self.assertTrue(caught.exception.metadata['child_forced_termination'])
+  self.assertTrue(caught.exception.metadata['timeout'])
+  self.assertIsInstance(caught.exception.metadata['exit_code'],int)
+  self.cleanup.assert_called_once()
+ def test_closed_failure_frame_retains_stage_and_exit_but_never_private_stderr(self):
+  with self.assertRaises(R.CommandFailure) as caught:
+   self.run_child("sys.stderr.write('PRIVATE_SENTINEL');print('FAIL 3 2 0 503');sys.exit(7)",[],5)
+  metadata=R.closed_runtime_failure(caught.exception)
+  self.assertEqual(metadata['exit_code'],7)
+  self.assertEqual(metadata['child_checkpoint'],'HISTORICAL_REGISTER')
+  self.assertEqual(metadata['child_exception_class'],'RUNTIME_ERROR')
+  self.assertEqual(metadata['child_http_status'],503)
+  self.assertNotIn('PRIVATE_SENTINEL',repr(metadata))
+  self.cleanup.assert_called_once()
+ def test_cleanup_failure_cannot_replace_original_nonzero_child_failure(self):
+  with self.assertRaises(R.CommandFailure) as caught:
+   self.run_child('sys.exit(7)',[],5,RuntimeError('PRIVATE_CLEANUP'))
+  self.assertEqual(caught.exception.metadata['exit_code'],7)
+  self.assertTrue(caught.exception.metadata['tools_cleanup_failed'])
+  self.assertNotIn('PRIVATE_CLEANUP',repr(caught.exception.metadata))
+ def test_primary_restoration_failure_preserves_original_child_error(self):
+  runner=self.runner();runner.project='synthetic-sequencing-only';runner.compose=['docker','compose'];runner.cases=[]
+  runner.data={'images':{'SSO':'sha256:'+'a'*64},'built_sources':{},'inject':{service:{} for service in R.SERVICES}}
+  def io(arguments,**kwargs):
+   if arguments[:3]==['docker','image','inspect']:return b'sha256:'+b'a'*64
+   if arguments[:2]==['docker','wait']:return b'0'
+   if arguments[:2]==['docker','logs']:return b'{"phase":"sso_rpc_transport_probe","status":"scoped_passed","cases":5}'
+   return b''
+  runner.call=io;runner.wait_for_injection=Mock();runner.inject=Mock();runner.release=Mock();runner.source=Mock();runner.tools=Mock();runner.ready=Mock();runner.cid=Mock(return_value='a'*64)
+  original=R.CommandFailure(7);original.metadata['child_checkpoint']='HISTORICAL_REGISTER'
+  runner.duplex=Mock(side_effect=original);runner.restart_phase=Mock(side_effect=RuntimeError('PRIVATE_RESTORE'))
+  with patch.object(R,'verify_source'),self.assertRaises(R.CommandFailure) as caught:runner.execute()
+  self.assertIs(caught.exception,original);self.assertEqual(caught.exception.metadata['exit_code'],7)
+  self.assertTrue(caught.exception.metadata['primary_restore_failed'])
+  self.assertNotIn('PRIVATE_RESTORE',repr(caught.exception.metadata));runner.restart_phase.assert_called_once()
+ def test_unknown_failure_labels_are_not_copied(self):
+  for frame in (b'FAIL 99 2 0 503\n',b'FAIL 3 9 0 503\n',b'FAIL 3 2 99 503\n',b'FAIL 3 2 0 207\n',b'FAIL 03 2 0 503\n',b'FAIL PRIVATE_SENTINEL\n'):
+   self.assertIsNone(R.parse_duplex_failure(frame))
+  self.assertEqual(R.closed_duplex_failure({'child_checkpoint':'PRIVATE_SENTINEL','child_exception_class':'private','child_http_status':True}),{})
  def test_unknown_output_and_wrong_phase_fail_closed(self):
   for text in ['PRIVATE_SENTINEL','MANAGED_READY']:
    with self.assertRaises(Exception):

@@ -4,11 +4,41 @@ from pathlib import Path
 import os
 import time
 import unittest
-from unittest.mock import patch,Mock
+from unittest.mock import patch,Mock,MagicMock
 ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('migration_runtime',ROOT/'sso-service/provider/rpc-acceptance/runtime-cases.py')
 R=importlib.util.module_from_spec(spec);spec.loader.exec_module(R)
 class PortsTests(unittest.TestCase):
+ def test_closed_failure_frame_never_formats_private_exception_text(self):
+  class PrivateFailure(Exception):
+   def __str__(self):raise AssertionError('private exception must not be formatted')
+  R.checkpoint(3)
+  self.assertEqual(R.failure_frame(PrivateFailure('PRIVATE_SENTINEL')),b'FAIL 3 0 0 0\n')
+  self.assertEqual(R.failure_frame(R.C.Rejected('PRIVATE_SENTINEL')),b'FAIL 3 1 0 0\n')
+  self.assertEqual(R.failure_frame(R.C.Rejected('transport')),b'FAIL 3 1 4 0\n')
+ def test_public_registration_checkpoint_retains_only_closed_http_status(self):
+  ports=self.ports();ports.require_custody=Mock()
+  ports.wire.data['gateway_origin']='https://fixture.local:8443'
+  response=MagicMock();response.status=503;response.read.return_value=b'{"error":"generic"}'
+  ports.wire.opener.open.return_value=response
+  observed=ports.public_request('POST','/v1/auth/register',{'email':'synthetic@fixture.test'},None,time.monotonic()+2)
+  self.assertEqual(observed,(503,{'error':'generic'}))
+  self.assertEqual(R.failure_frame(RuntimeError('PRIVATE_SENTINEL')),b'FAIL 3 2 0 503\n')
+ def test_phased_main_emits_closed_failure_instead_of_silent_nonzero(self):
+  import io
+  from types import SimpleNamespace
+  output=io.BytesIO()
+  with patch.object(R.os,'environ',{'CI':'true','ARMONEY_DISPOSABLE_CI':'true'}),\
+       patch.object(R.C,'read_private',side_effect=R.C.Rejected('PRIVATE_SENTINEL')),\
+       patch('sys.argv',['runtime-cases.py','--input','unused','--control-key','unused','--phased','--deadline',str(time.monotonic()+2)]),\
+       patch('sys.stdout',SimpleNamespace(buffer=output)):
+   result=R.main()
+  self.assertEqual(result,1);self.assertEqual(output.getvalue(),b'FAIL 1 1 0 0\n')
+ def test_parent_and_child_closed_code_tables_match_exactly(self):
+  spec=importlib.util.spec_from_file_location('duplex_parent_tables',ROOT/'sso-service/provider/rpc-acceptance/run-acceptance.py')
+  parent=importlib.util.module_from_spec(spec);spec.loader.exec_module(parent)
+  for name in ('CHILD_CHECKPOINTS','CHILD_CLASSES','CHILD_ASSERTIONS','CHILD_HTTP_STATUSES'):
+   self.assertEqual(getattr(R,name),getattr(parent,name))
  def test_stock_verification_ports_never_write_verified_flag(self):
   from types import SimpleNamespace
   subject='10000000-0000-0000-0000-000000000001'

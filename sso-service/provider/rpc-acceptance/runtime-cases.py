@@ -14,6 +14,30 @@ if not CORE.is_file():CORE=HERE.parent/'acceptance-fixture/test_production_provi
 SPEC = importlib.util.spec_from_file_location('rpc_production_core',CORE)
 C = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(C)
+CHILD_CHECKPOINTS={0:'ADMISSION',1:'CONFIGURATION',2:'SMTP_SETUP',3:'HISTORICAL_REGISTER',4:'HISTORICAL_LOGIN',
+    5:'HISTORICAL_ME',6:'HISTORICAL_PROFILE_UPDATE',7:'HISTORICAL_PROFILE_READ',8:'MANAGED_CUTOVER',
+    9:'BASELINE_CASES',10:'NOTICE_CASES',11:'ORDINARY_SESSION',12:'MIGRATION_DELIVERY',13:'PROVIDER_SETUP',
+    14:'PROVIDER_EMAIL',15:'MIGRATION_DECISION',16:'PURPOSE_READBACK',17:'PURPOSE_OUTAGE',18:'COMPLETE'}
+CHILD_CLASSES={0:'UNKNOWN',1:'CONTRACT_REJECTED',2:'RUNTIME_ERROR',3:'VALUE_ERROR',4:'KEY_ERROR',5:'OS_ERROR',6:'TIMEOUT_ERROR'}
+CHILD_ASSERTIONS={0:'UNCLASSIFIED',1:'custody',2:'rpc_control_key',3:'original_fixture_deadline',4:'transport',
+    5:'response_bound',6:'controller_status',7:'controller_schema',8:'client_redirect',9:'missing_form',
+    10:'contract',11:'historical_response_bound',12:'historical_public_route',13:'migration_custody'}
+CHILD_HTTP_STATUSES={0,200,201,202,204,302,303,400,401,403,404,409,415,422,429,500,502,503,504}
+child_checkpoint=0
+child_http_status=0
+
+def checkpoint(value):
+    global child_checkpoint,child_http_status
+    C.require(type(value) is int and value in CHILD_CHECKPOINTS)
+    child_checkpoint=value;child_http_status=0
+
+def failure_frame(error):
+    # Exact known types only. Never inspect arbitrary message/cause/toString.
+    kinds={C.Rejected:1,RuntimeError:2,ValueError:3,KeyError:4,OSError:5,TimeoutError:6}
+    kind=kinds.get(type(error),0);assertion=0
+    if type(error) is C.Rejected and type(error.args) is tuple and len(error.args)==1 and type(error.args[0]) is str:
+        assertion=next((code for code,label in CHILD_ASSERTIONS.items() if error.args[0]==label),0)
+    return ('FAIL %d %d %d %d\n'%(child_checkpoint,kind,assertion,child_http_status)).encode('ascii')
 
 
 def control(key, path, method='GET'):
@@ -126,6 +150,10 @@ class MigrationPorts:
         C.require(observed==(expected+'\n').encode('ascii'),'migration_ack')
         self.require_custody(deadline)
     def public_request(self,method,path,body,bearer,deadline):
+        global child_http_status
+        stages={('POST','/v1/auth/register'):3,('POST','/v1/auth/login'):4,('GET','/v1/auth/me'):5,
+            ('PUT','/v1/users/me'):6,('GET','/v1/users/me'):7}
+        if (method,path) in stages:checkpoint(stages[(method,path)])
         self.require_custody(deadline)
         C.require((method,path) in (('POST','/v1/auth/register'),('POST','/v1/auth/login'),
             ('GET','/v1/auth/me'),('PUT','/v1/users/me'),('GET','/v1/users/me')),'historical_public_route')
@@ -139,6 +167,7 @@ class MigrationPorts:
             raw=response.read(C.LIMIT+1)
             C.require(len(raw)<=C.LIMIT,'historical_response_bound')
             status=response.status
+            child_http_status=status if status in CHILD_HTTP_STATUSES else 0
         self.require_custody(deadline)
         return status,C.parse_json(raw)
     def migration_control(self,operation,payload,deadline):
@@ -239,6 +268,7 @@ class NoticePorts:
 
 
 def execute_phased(data,key,original_deadline):
+    checkpoint(2)
     deadline=min(time.monotonic()+900,original_deadline)
     C.require(time.monotonic()<deadline,'original_fixture_deadline')
     spec=importlib.util.spec_from_file_location('genuine_login_notice',HERE/'login-notice-witness.py')
@@ -265,36 +295,47 @@ def _execute_phased(data,key,original_deadline,notice,sink,provider_email,mailbo
     witness=importlib.util.module_from_spec(spec);spec.loader.exec_module(witness)
     credentials={'email':target['email'],'password':target['password'],'phone_number':target['username'],'display_name':'Historical synthetic owner'}
     original=witness.provision_historical(credentials,ports,deadline)
+    checkpoint(8)
     ports.exchange_signal('HISTORICAL_READY','CUTOVER_COMPLETE',deadline)
+    checkpoint(9)
     baseline=execute(data,key)
     C.require(baseline==['actual_authority_and_standard_oidc','real_enrollment_observation','real_code_session_observation',
         'edge_http_private_path_denial','separate_authorization_and_token_budgets','shared_lookup_confirmation_budget_no_false_token',
         'managed_session_cross_node_validation','verified_registration_sms_contact','managed_logout_cross_node_revocation'],'baseline_case_inventory')
+    checkpoint(10)
     notice_wire=C.Wire(data);notice_wire.deadline=deadline;notice_wire.control_pacer=C.ControlPacer(deadline)
     C.require(notice.execute(C,notice_wire,NoticePorts(notice_wire,deadline),sink,deadline)==
         ['genuine_login_notice_starttls','login_notice_refresh_replay_exclusion','login_notice_concurrent_event_dedup','managed_cutover_legacy_admission_denied'],'notice_case_inventory')
     # A second genuine interactive authorization establishes the ordinary B witness.
+    checkpoint(11)
     ordinary=C.Wire(data);ordinary.deadline=deadline;ordinary.control_pacer=C.ControlPacer(deadline)
     form,nonce=C.fresh_code(ordinary);tokens=C.token_response(ordinary,form,nonce)
     C.proof(C.introspect(ordinary,tokens['access_token']),True)
     C.require(peer_document(key,'retain-ordinary-session',{'provider_token':tokens['access_token']},deadline)=={'state':'ordinary_session_retained'},'ordinary_retention')
     del tokens
+    checkpoint(12)
     ports.exchange_signal('BASELINE_COMPLETE','MIGRATION_DELIVERY_READY',deadline)
     binding={'owner_id':original.fields['original_owner'],'profile_id':original.fields['original_profile'],
         'email':credentials['email'],'phone':credentials['phone_number']}
     C.require(ports.migration_control('bind_migration_context',binding,deadline)=={'state':'bound'},'migration_binding')
+    checkpoint(13)
     email_ports=initialize_migration_provider(target,deadline,mailbox,smtp)
+    checkpoint(14)
     C.require(provider_email.verify_provider_email(email_ports,target['email'],deadline)==
         {'state':'stock_provider_email_verified'},'stock_provider_email_verified')
+    checkpoint(15)
     queries=witness.witness_until_decision(original,target,ports,deadline)
     fields=queries.fields;query=fields['decision_query']
     document={name:query[name] for name in ('migration_id','stage_operation_id','command_id','payload_hash')}
     document.update(decision_id=fields['evidence_query']['decision_id'],baseline_hash=fields['baseline_hash'],
         stage_ack_hash=fields['stage_ack_hash'],identity_id=original.fields['original_owner'])
+    checkpoint(16)
     C.require(peer_document(key,'migration-readback',document,deadline)=={'state':'purpose_reads_verified'},'purpose_positive')
     ports.exchange_signal('PURPOSE_READS_READY','PRIMARY_STOPPED',deadline)
+    checkpoint(17)
     C.require(peer_document(key,'migration-outage',None,deadline)=={'state':'pinned_outage_verified'},'purpose_outage')
     ports.require_custody(deadline)
+    checkpoint(18)
     print('COMPLETE',flush=True)
 
 
@@ -305,8 +346,10 @@ def main():
     parser.add_argument('--phased',action='store_true')
     parser.add_argument('--deadline',type=float)
     args = parser.parse_args()
+    checkpoint(0)
     try:
         C.require(os.environ.get('CI') == 'true' and os.environ.get('ARMONEY_DISPOSABLE_CI') == 'true', 'custody')
+        checkpoint(1)
         data = C.configuration(C.read_private(args.input))
         key = C.read_private(args.control_key).decode('ascii').strip()
         C.require(re.fullmatch(r'[!-~]{32,512}', key) is not None, 'rpc_control_key')
@@ -320,8 +363,11 @@ def main():
                         'server_hostname_mismatch', 'session_expiry_removal', 'runtime_shutdown_recovery'],
             'whole_issue_complete': False}, separators=(',', ':')))
         return 0
-    except Exception:
-        if args.phased:return 1
+    except Exception as error:
+        if args.phased:
+            import sys
+            sys.stdout.buffer.write(failure_frame(error));sys.stdout.buffer.flush()
+            return 1
         print('{"phase":"packaged_rpc_runtime","status":"not_verified","whole_issue_complete":false}')
         return 1
 
