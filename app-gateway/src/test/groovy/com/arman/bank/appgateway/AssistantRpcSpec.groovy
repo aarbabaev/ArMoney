@@ -30,16 +30,23 @@ class AssistantRpcSpec extends Specification {
     RpcChannels callbackChannel
     AssistantRespondClient responder
     AssistantProxy proxy
+    GatewayDrain drain
     ServiceRuntime runtime
     HttpClient http
     Closure action
     String capturedHandle
+    volatile java.util.concurrent.CountDownLatch authEntered
+    volatile java.util.concurrent.CountDownLatch authRelease
 
     def setupSpec() { certificates = new RpcTestCertificates() }
     def cleanupSpec() { certificates?.close() }
     def setup() {
         auth = AssistantProxySpec.server { ex ->
             authCalls.incrementAndGet(); seen.authBearer = ex.requestHeaders.getFirst('Authorization')
+            if (authEntered != null && authCalls.get() == 1) {
+                authEntered.countDown()
+                if (!authRelease.await(5, java.util.concurrent.TimeUnit.SECONDS)) throw new IllegalStateException('Synthetic Auth barrier timed out')
+            }
             AssistantProxySpec.respond(ex, authStatus.get(), InternalHttp.JSON.writeValueAsString([id:this.owner.toString(), email:null]))
         }
         backend = AssistantProxySpec.server { ex ->
@@ -74,11 +81,12 @@ class AssistantRpcSpec extends Specification {
         } as AssistantProxy.AssistantResponder
         proxy = new AssistantProxy(AssistantProxySpec.uri(auth), AssistantProxySpec.uri(backend), AssistantProxySpec.uri(backend), BANK,
             URI.create('http://127.0.0.1:1'), OUT, IN, Clock.systemUTC(), null, trackedResponder)
+        drain = new GatewayDrain(proxy::beginDrain)
         gatewayHost = RpcServerHost.start(RpcConfiguration.fromPurpose(certificates.environment('server', [INTERNAL_AUTH_KEY:'DO-NOT-READ-FOR-PURPOSE',
-            INTERNAL_GRPC_PORT:RpcTestCertificates.availablePort().toString()])), { true },
+            INTERNAL_GRPC_PORT:RpcTestCertificates.availablePort().toString()])), { !drain.draining() },
             [new GatewayAssistantRpcAdapter(proxy)], GatewayAssistantRpcAdapter.policies(IN))
         callbackChannel = purposeChannel(IN)
-        runtime = ServiceRuntime.start('app-gateway', 0, null, { proxy.configure(it) })
+        runtime = ServiceRuntime.start('app-gateway', 0, { !drain.draining() }, null, { drain.configure(it); proxy.configure(it) })
         http = HttpClient.newHttpClient()
         action = { String handle -> answer() }
     }
@@ -273,5 +281,46 @@ class AssistantRpcSpec extends Specification {
         '{"message":42}'                           | 400
         '{"message":"A","unexpected":"B"}'       | 400
         ('x' * 4097)                               | 413
+    }
+    def 'draining removes new public admission and readiness while an already opened handle can finish current authenticated reads'() {
+        given:
+        action = { String handle ->
+            drain.begin()
+            assert drain.draining() && drain.active() == 1
+            assert message().statusCode() == 503
+            assert HealthGrpc.newBlockingStub(callbackChannel.channel()).check(HealthCheckRequest.defaultInstance).status == HealthCheckResponse.ServingStatus.NOT_SERVING
+            def balance = callback(handle).getBalance(BalanceRequest.newBuilder().setWalletId(wallet.toString()).build())
+            assert balance.hasBalance() && balance.balance.balanceMinor == 123L
+            answer(Answer.newBuilder().setReply('Your balance is 1.23 AED.').setOutcome(Outcome.ANSWERED).setFacts(Facts.newBuilder()
+                .setWallets(WalletFacts.newBuilder().addWallets(Wallet.newBuilder().setWalletId(wallet.toString()).setCurrency(com.arman.bank.rpc.assistant.v1.Currency.AED).setBalanceMinor(123)))))
+        }
+        when: def completed = message()
+        then:
+        completed.statusCode() == 200
+        respondCalls.get() == 1 && backendCalls.get() == 1
+        proxy.activeDelegations() == 0
+        drain.await(Duration.ofSeconds(1))
+        callback().listWallets(com.arman.bank.rpc.gateway.v1.Empty.defaultInstance).rejection.code == com.arman.bank.rpc.gateway.v1.RejectionCode.INVALID_DELEGATION
+    }
+    def 'pre-drain admitted HTTP request cannot create a new capability after its Auth check crosses the drain barrier'() {
+        given:
+        authEntered = new java.util.concurrent.CountDownLatch(1)
+        authRelease = new java.util.concurrent.CountDownLatch(1)
+        def executor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        when:
+        def pending = executor.submit({ -> message() } as java.util.concurrent.Callable)
+        assert authEntered.await(2,java.util.concurrent.TimeUnit.SECONDS)
+        assert drain.active() == 1 && proxy.activeDelegations() == 0
+        drain.begin()
+        authRelease.countDown()
+        def result = pending.get(3,java.util.concurrent.TimeUnit.SECONDS)
+        then:
+        result.statusCode() == 503
+        respondCalls.get() == 0 && backendCalls.get() == 0
+        proxy.activeDelegations() == 0
+        drain.await(Duration.ofSeconds(1))
+        callback('a' * 43).listWallets(com.arman.bank.rpc.gateway.v1.Empty.defaultInstance).rejection.code == com.arman.bank.rpc.gateway.v1.RejectionCode.INVALID_DELEGATION
+        cleanup:
+        authRelease?.countDown(); executor?.shutdownNow(); executor?.awaitTermination(1,java.util.concurrent.TimeUnit.SECONDS)
     }
 }

@@ -25,7 +25,8 @@ public final class AssistantProxy implements AutoCloseable {
         .followRedirects(HttpClient.Redirect.NEVER).build();
     private final Semaphore turns = new Semaphore(4), reads = new Semaphore(16);
     private final AssistantDelegations delegations = new AssistantDelegations();
-    private final AssistantRateLimit quota;
+    private final GatewayAdmission quota;
+    private final boolean ownsQuota;
     private final GatewayRpcClients coreRpc;
     private final AssistantResponder responder;
 
@@ -47,8 +48,19 @@ public final class AssistantProxy implements AutoCloseable {
     AssistantProxy(URI auth, URI wallets, URI payments, String internalKey,
                    URI assistant, String outboundKey, String inboundKey, Clock clock,
                    GatewayRpcClients coreRpc, AssistantResponder responder) {
+        this(auth, wallets, payments, internalKey, assistant, outboundKey, inboundKey, clock, coreRpc, responder,
+            GatewayAdmission.local(clock), true);
+    }
+    AssistantProxy(URI auth, URI wallets, URI payments, String internalKey,
+                   URI assistant, String outboundKey, String inboundKey, Clock clock,
+                   GatewayRpcClients coreRpc, AssistantResponder responder, GatewayAdmission quota) {
+        this(auth, wallets, payments, internalKey, assistant, outboundKey, inboundKey, clock, coreRpc, responder, quota, false);
+    }
+    private AssistantProxy(URI auth, URI wallets, URI payments, String internalKey,
+                   URI assistant, String outboundKey, String inboundKey, Clock clock,
+                   GatewayRpcClients coreRpc, AssistantResponder responder, GatewayAdmission quota, boolean ownsQuota) {
         this.coreRpc = coreRpc; this.responder = responder;
-        this.quota = new AssistantRateLimit(Objects.requireNonNull(clock));
+        this.quota = Objects.requireNonNull(quota); this.ownsQuota = ownsQuota; Objects.requireNonNull(clock);
         this.auth = origin(auth); this.wallets = origin(wallets); this.payments = origin(payments);
         this.internalKey = key(internalKey);
         this.assistant = assistant == null ? null : origin(assistant);
@@ -75,6 +87,7 @@ public final class AssistantProxy implements AutoCloseable {
         config.routes.get("/v1/internal/assistant/payments/page", ctx -> tool(ctx, "payments"));
     }
     int activeDelegations() { return delegations.size(); }
+    void beginDrain() { delegations.stopCreating(); }
     private void message(Context ctx) {
         ctx.header("Cache-Control", "no-store");
         AssistantDelegations.Turn turn = null;
@@ -91,7 +104,9 @@ public final class AssistantProxy implements AutoCloseable {
             if (body.get("message").textValue().isBlank()) throw failure(400);
             UUID owner = identity(bearer, deadline);
             if (assistant == null) throw failure(503);
-            if (!quota.allow(owner)) { ctx.header("Retry-After", "60"); throw failure(429); }
+            var decision = quota.assistant(owner);
+            if (decision == GatewayAdmission.Decision.UNAVAILABLE) throw failure(503);
+            if (decision == GatewayAdmission.Decision.EXHAUSTED) { ctx.header("Retry-After", "60"); throw failure(429); }
             if (!turns.tryAcquire()) throw failure(429);
             admitted = true;
             turn = delegations.create(bearer, owner, deadline);
@@ -380,5 +395,5 @@ public final class AssistantProxy implements AutoCloseable {
         public void onError(Throwable error) { if (!failed) delegate.onError(error); }
         public void onComplete() { if (!failed) delegate.onComplete(); }
     }
-    @Override public void close() { delegations.clear(); quota.clear(); client.close(); }
+    @Override public void close() { delegations.clear(); try { if (ownsQuota) quota.close(); } finally { client.close(); } }
 }

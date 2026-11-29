@@ -12,8 +12,10 @@ import java.util.concurrent.atomic.AtomicInteger;
 final class AssistantDelegations {
     private final SecureRandom random = new SecureRandom();
     private final Map<String, Turn> active = new ConcurrentHashMap<>();
+    private boolean accepting = true;
 
-    Turn create(String bearer, UUID owner, long deadline) {
+    synchronized Turn create(String bearer, UUID owner, long deadline) {
+        if (!accepting) throw new IllegalStateException("Assistant turns are draining");
         byte[] bytes = new byte[32];
         Turn turn;
         do {
@@ -30,6 +32,7 @@ final class AssistantDelegations {
     }
     void remove(Turn turn) { turn.open = false; active.remove(turn.handle, turn); }
     int size() { return active.size(); }
+    synchronized void stopCreating() { accepting = false; }
     void clear() { active.values().forEach(turn -> turn.open = false); active.clear(); }
 
     static final class Turn {

@@ -24,12 +24,12 @@ final class GatewayRpcClients implements AutoCloseable {
     static GatewayRpcClients open(Map<String,String> env) throws IOException {
         var config = RpcConfiguration.from(env);
         if (!config.outboundEnabled()) return null;
-        // Validate all destinations before allocating any channel.
-        var endpoints = List.of("AUTH_GRPC_TARGET", "USER_GRPC_TARGET", "WALLET_GRPC_TARGET", "PAYMENT_GRPC_TARGET")
-            .stream().map(name -> RpcEndpoint.parse(env.get(name))).toList();
         var opened = new ArrayList<RpcChannels>();
         try {
-            for (var endpoint : endpoints) opened.add(RpcChannels.open(config, endpoint));
+            opened.add(RpcChannels.openCore(config, env, "AUTH_GRPC_TARGET", "armoney.auth.v1.AuthRpc"));
+            opened.add(RpcChannels.openCore(config, env, "USER_GRPC_TARGET", "armoney.user.v1.UserRpc"));
+            opened.add(RpcChannels.openCore(config, env, "WALLET_GRPC_TARGET", "armoney.wallet.v1.WalletRpc"));
+            opened.add(RpcChannels.openCore(config, env, "PAYMENT_GRPC_TARGET", "armoney.payment.v1.PaymentRpc"));
             return new GatewayRpcClients(opened);
         } catch (Exception failure) { opened.forEach(RpcChannels::close); throw failure; }
     }
@@ -342,5 +342,6 @@ final class GatewayRpcClients implements AutoCloseable {
         }
         throw new IllegalArgumentException("Unlisted assistant read");
     }
+    boolean ready() { return channels.stream().allMatch(RpcChannels::ready); }
     @Override public void close() { channels.forEach(RpcChannels::close); }
 }

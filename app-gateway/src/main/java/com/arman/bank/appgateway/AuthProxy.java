@@ -15,19 +15,25 @@ import java.util.concurrent.Semaphore;
 public final class AuthProxy implements AutoCloseable {
     private final URI upstream;
     private final String serviceKey;
-    private final Clock clock;
     private final HttpClient client;
     private final GatewayRpcClients rpc;
+    private final GatewayAdmission admission;
+    private final boolean ownsAdmission;
     private final Semaphore requests = new Semaphore(16);
-    private long window;
-    private int attempts;
 
     public AuthProxy(URI upstream, String serviceKey, Clock clock) {
         this(upstream, serviceKey, clock, null);
     }
 
     AuthProxy(URI upstream, String serviceKey, Clock clock, GatewayRpcClients rpc) {
+        this(upstream, serviceKey, clock, rpc, GatewayAdmission.local(clock), true);
+    }
+    AuthProxy(URI upstream, String serviceKey, Clock clock, GatewayRpcClients rpc, GatewayAdmission admission) {
+        this(upstream, serviceKey, clock, rpc, admission, false);
+    }
+    private AuthProxy(URI upstream, String serviceKey, Clock clock, GatewayRpcClients rpc, GatewayAdmission admission, boolean ownsAdmission) {
         this.rpc = rpc;
+        this.admission = java.util.Objects.requireNonNull(admission); this.ownsAdmission = ownsAdmission;
         if (!("http".equals(upstream.getScheme()) || "https".equals(upstream.getScheme())) ||
                 upstream.getHost() == null || upstream.getUserInfo() != null || upstream.getQuery() != null ||
                 upstream.getFragment() != null || !(upstream.getPath().isEmpty() || upstream.getPath().equals("/")))
@@ -35,7 +41,6 @@ public final class AuthProxy implements AutoCloseable {
         if (serviceKey == null || serviceKey.length() < 32) throw new IllegalArgumentException("INTERNAL_AUTH_KEY must have at least 32 characters");
         this.upstream = upstream;
         this.serviceKey = serviceKey;
-        this.clock = clock;
         client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).followRedirects(HttpClient.Redirect.NEVER).build();
     }
 
@@ -57,14 +62,10 @@ public final class AuthProxy implements AutoCloseable {
         config.routes.post("/v1/auth/logout", ctx -> forward(ctx, "/v1/auth/logout", false));
     }
 
-    private synchronized boolean allowAttempt() {
-        long current = clock.instant().getEpochSecond() / 60;
-        if (current != window) { window = current; attempts = 0; }
-        return ++attempts <= 60;
-    }
-
     private void forward(Context ctx, String path, boolean credentials) throws Exception {
-        if (credentials && !allowAttempt()) {
+        var decision = credentials ? admission.authAttempt() : GatewayAdmission.Decision.ALLOW;
+        if (decision == GatewayAdmission.Decision.UNAVAILABLE) { error(ctx, 503, "auth_unavailable"); return; }
+        if (decision == GatewayAdmission.Decision.EXHAUSTED) {
             ctx.header("Retry-After", "60");
             error(ctx, 429, "too_many_attempts");
             return;
@@ -113,5 +114,5 @@ public final class AuthProxy implements AutoCloseable {
         ctx.status(status).contentType("application/json").result("{\"error\":\"" + code + "\"}");
     }
 
-    @Override public void close() { client.close(); }
+    @Override public void close() { try { client.close(); } finally { if (ownsAdmission) admission.close(); } }
 }
