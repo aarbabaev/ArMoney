@@ -135,6 +135,33 @@ def private_failure(error):
     if globals().get('private_render_reason') is not None:result['reason']=private_render_reason
     return result
 
+RUNTIME_STEPS=('COMPOSE','CONTAINER_IDENTITY','RESOURCE_IDENTITY','ROW_IMAGE','ROW_NETWORK','ROW_ALIASES','ROW_USER','ROW_ENVIRONMENT','ROW_COMMAND','ROW_MOUNTS','ROW_BINDS','ROW_TMPFS','RESOURCE_GRAPH','CLEANUP_INVENTORY','CLEANUP_CONTAINERS','CLEANUP_RESOURCES')
+runtime_step=None
+
+def runtime_checkpoint(step):
+    global runtime_step
+    need(step in RUNTIME_STEPS);runtime_step=step
+
+def runtime_failure(error):
+    # Source locations only: no exception messages, source text, locals or arguments.
+    names={'RuntimeError','KeyError','ValueError','TypeError','OSError','PermissionError','FileNotFoundError','TimeoutExpired','CalledProcessError','KeyboardInterrupt','AssertionError'}
+    functions={'need','main','dc','inventory','admit_row','resources','cleanup','checked_command','runtime_checkpoint','runtime_failure','__init__','tool','add_fault_helpers','wait_probe_exit'}
+    frames=[];tb=error.__traceback__
+    while tb is not None:
+        code=tb.tb_frame.f_code
+        if code.co_filename==__file__ and code.co_name in functions and 0<tb.tb_lineno<=100000:
+            frames.append({'file':'prepare-replica-process.py','line':tb.tb_lineno,'function':code.co_name})
+        tb=tb.tb_next
+    command=last_command_failure or {}
+    operation=command.get('operation','SOURCE_GUARD')
+    exit_code=command.get('exit_code')
+    return {'step':runtime_step if runtime_step in RUNTIME_STEPS else 'OTHER',
+            'exception_type':type(error).__name__ if type(error).__name__ in names else 'OTHER',
+            'operation':operation if operation in ('PYTHON','GIT','BASH','DOCKER','SOURCE_GUARD','OTHER') else 'OTHER',
+            'exit_code':exit_code if type(exit_code) is int and -2147483648<=exit_code<=2147483647 else None,
+            'trace':frames[-8:]}
+
+
 def guard(env):
     need(all(env.get(key) == 'true' for key in ('CI','ARMONEY_DISPOSABLE_CI','ARMONEY_REPLICA_ACCEPTANCE_ISOLATED')))
     need(env.get('DOCKER_HOST') == HOST and not env.get('DOCKER_CONTEXT'))
@@ -296,6 +323,7 @@ class OwnedRuntime:
             need(not any(name.startswith(project+'_') for name in docker(kind,'ls','--format','{{.Name}}').splitlines()))
 
     def dc(self, *args, timeout=180):
+        runtime_checkpoint('COMPOSE')
         source(self.revision)
         need(hashlib.sha256(self.path.read_bytes()).hexdigest() == self.hash)
         need(docker('info','--format','{{.ID}}').strip() == self.daemon)
@@ -306,17 +334,20 @@ class OwnedRuntime:
         need(docker('info','--format','{{.ID}}').strip() == self.daemon)
         current = docker('ps','-aq','--filter','label=com.docker.compose.project='+self.project).split()
         rows = json.loads(docker('inspect',*current)) if current else []
+        runtime_checkpoint('CONTAINER_IDENTITY')
         for row in rows:
             labels = row['Config'].get('Labels') or {}; role = labels.get('com.docker.compose.service')
             need(role in self.model['services'] and labels.get(LABEL) == self.nonce and row['Name'] == '/'+self.project+'-'+role+'-1')
             need(role not in self.ids or self.ids[role] == row['Id']); self.ids[role] = row['Id']
+        runtime_checkpoint('RESOURCE_IDENTITY')
         for kind, known in (('volume',self.volumes),('network',self.networks)):
             for name in docker(kind,'ls','-q','--filter','label=com.docker.compose.project='+self.project).split():
                 item = json.loads(docker(kind,'inspect',name))[0]
                 need(item['Name'] in {v['name'] for v in self.model[kind+'s'].values() if not v.get('external')})
                 need(item['Labels'].get(LABEL) == self.nonce)
                 value = {'created_at':item['CreatedAt']} if kind == 'volume' else item['Id']
-                need(name not in known or known[name] == value); known[name] = value
+                resource_name=item['Name']
+                need(resource_name not in known or known[resource_name] == value); known[resource_name] = value
                 if shape:
                     need(item.get('Scope') == 'local')
                     need(item['Driver'] == ('local' if kind == 'volume' else 'bridge'))
@@ -338,22 +369,29 @@ class OwnedRuntime:
             need(set(hc.get('Tmpfs') or {})=={'/var/lib/docker'})
             need(all(m['Type']=='tmpfs' and m['Destination']=='/var/lib/docker' for m in row['Mounts']))
             return
+        runtime_checkpoint('ROW_IMAGE')
         need(row['Image'] == spec['image'] and not hc.get('Privileged') and not hc.get('PortBindings') and not hc.get('PublishAllPorts'))
         need(not any(hc.get(k) for k in ('Devices','DeviceRequests','VolumesFrom','CapAdd','PidMode','UTSMode','UsernsMode')))
         need(hc.get('IpcMode') in ('',None,'private'))
+        runtime_checkpoint('ROW_NETWORK')
         expected_networks = {self.model['networks'][key]['name'] for key in spec.get('networks',{})}
         need(set(row['NetworkSettings']['Networks']) == expected_networks and hc['NetworkMode'] not in ('host','none'))
+        runtime_checkpoint('ROW_ALIASES')
         for network,settings in spec.get('networks',{}).items():
             wanted=set((settings or {}).get('aliases',[]));actual=set(row['NetworkSettings']['Networks'][self.model['networks'][network]['name']].get('Aliases') or [])
             need(wanted<=actual and actual<=wanted|{role,row['Name'].removeprefix('/'),row['Id'][:12]})
+        runtime_checkpoint('ROW_USER')
         need(row['Config'].get('User','') == spec.get('user',defaults.get('User','')))
         need(row['Config'].get('WorkingDir','') == spec.get('working_dir',defaults.get('WorkingDir','')))
+        runtime_checkpoint('ROW_ENVIRONMENT')
         pairs=[value.split('=',1) for value in row['Config'].get('Env') or []]
         need(all(len(value)==2 for value in pairs) and len({value[0] for value in pairs})==len(pairs))
         actual_env=dict(pairs)
         need(all(actual_env.get(key)==str(value) for key,value in spec.get('environment',{}).items()))
+        runtime_checkpoint('ROW_COMMAND')
         need(row['Config'].get('Cmd') == spec.get('command',defaults.get('Cmd')) and row['Config'].get('Entrypoint') == spec.get('entrypoint',defaults.get('Entrypoint')))
         need(hc.get('ReadonlyRootfs',False) == spec.get('read_only',False))
+        runtime_checkpoint('ROW_MOUNTS')
         wanted = spec.get('volumes',[]); mounts = [m for m in row['Mounts'] if m['Type'] != 'tmpfs']
         need(len(mounts) == len(wanted) and len({m['Destination'] for m in mounts}) == len(mounts))
         for mount in mounts:
@@ -366,12 +404,15 @@ class OwnedRuntime:
                 expected_name=self.model['volumes'].get(value['source'],{}).get('name',value['source'])
                 need(mount['Name']==expected_name and mount['Name'] in self.volumes)
                 volume=json.loads(docker('volume','inspect',mount['Name']))[0]; need(mount['Source']==volume['Mountpoint'])
+        runtime_checkpoint('ROW_BINDS')
         allowed={(self.model['volumes'].get(m['source'],{}).get('name',m['source']) if m['type']=='volume' else m['source'])+':'+m['target']+':'+('ro' if m.get('read_only') else 'rw') for m in wanted}
         need(all(v in allowed for v in hc.get('Binds') or []))
+        runtime_checkpoint('ROW_TMPFS')
         need(set(hc.get('Tmpfs') or {}) == {value.split(':',1)[0] for value in spec.get('tmpfs',[])})
 
     def resources(self):
         self.inventory()
+        runtime_checkpoint('RESOURCE_GRAPH')
         need(set(self.ids)==set(self.model['services']))
         return {'containers':dict(self.ids),'volumes':dict(self.volumes),'networks':dict(self.networks)}
 
@@ -386,6 +427,7 @@ class OwnedRuntime:
         self.dc('create','fault-gateway','fault-assistant');self.inventory()
 
     def cleanup(self):
+        runtime_checkpoint('CLEANUP_INVENTORY')
         self.inventory(shape=False)
         union=set(docker('ps','-aq','--filter','label='+LABEL+'='+self.nonce).split())
         need(union==set(self.ids.values())|set(self.jobs))
@@ -395,7 +437,9 @@ class OwnedRuntime:
             docker('rm','-f',identity);self.jobs.pop(identity,None)
         order=[role for role in ('replica-proof-probe','fault-gateway','fault-assistant') if role in self.ids]
         order += [role for role in self.ids if role not in order]
+        runtime_checkpoint('CLEANUP_CONTAINERS')
         for role in order: docker('rm','-f',self.ids[role])
+        runtime_checkpoint('CLEANUP_RESOURCES')
         for kind, known in (('volume',self.volumes),('network',self.networks)):
             for name in known: docker(kind,'rm',name)
         for kind in ('container','volume','network'):
@@ -761,6 +805,7 @@ def main():
         report.update(acceptance_receipt(report['qa'],mode,revision,report['source_archive_sha256']))
     except (Exception,KeyboardInterrupt) as error:
         report.update(result='failed',verified=False,full_verified=False,scoped_verified=False,legacy_scope_verified=False)
+        report['failure_metadata']=runtime_failure(error)
         if stage=='PRIVATE_RENDER':report['private_render_failure']=private_failure(error)
     finally:
         report['phase']=stage;runtime_clean=False;kafka_clean=False
@@ -774,11 +819,11 @@ def main():
         report['probe_exit_code']=getattr(runtime,'probe_exit_code',None)
         if runtime is not None:
             try:runtime.cleanup();runtime_clean=True
-            except (Exception,KeyboardInterrupt):pass
+            except (Exception,KeyboardInterrupt) as error:report.setdefault('cleanup_failures',{})['runtime']=runtime_failure(error)
         else:runtime_clean=True
         if kafka is not None and runtime_clean:
             try:kafka.cleanup();kafka_clean=True
-            except (Exception,KeyboardInterrupt):pass
+            except (Exception,KeyboardInterrupt) as error:report.setdefault('cleanup_failures',{})['kafka']=runtime_failure(error)
         elif kafka is None:kafka_clean=True
         report['cleanup_verified']=runtime_clean and kafka_clean
         if runtime is not None:

@@ -18,6 +18,42 @@ spec=importlib.util.spec_from_file_location('replica_builder',ROOT/'scripts/prep
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 
 class ReplicaBuilder(unittest.TestCase):
+    def test_engine_network_ids_are_recorded_under_admitted_names(self):
+        runtime=m.OwnedRuntime.__new__(m.OwnedRuntime)
+        runtime.project='armoney-replicated-test-'+'a'*32;runtime.nonce='nonce';runtime.daemon='daemon'
+        name=runtime.project+'_bank';identity='b'*64
+        runtime.model={'services':{},'volumes':{},'networks':{'bank':{'name':name}}}
+        runtime.ids={};runtime.volumes={};runtime.networks={}
+        def docker(*args):
+            if args[:2]==('info','--format'):return 'daemon'
+            if args[:2]==('ps','-aq'):return ''
+            if args[:2]==('volume','ls'):return ''
+            if args[:2]==('network','ls'):return identity[:12]
+            if args==('network','inspect',identity[:12]):return json.dumps([{'Name':name,'Id':identity,'Labels':{m.LABEL:'nonce'},'Scope':'local','Driver':'bridge'}])
+            raise AssertionError('unexpected operation')
+        with patch.object(m,'docker',docker,create=True):runtime.inventory()
+        self.assertEqual(runtime.networks,{name:identity})
+        self.assertNotIn(identity[:12],runtime.networks)
+
+    def test_closed_primary_and_cleanup_diagnostics_do_not_expose_private_values(self):
+        m.runtime_checkpoint('ROW_NETWORK')
+        try:m.need(False)
+        except RuntimeError as error:diagnostic=m.runtime_failure(error)
+        self.assertEqual(diagnostic['step'],'ROW_NETWORK')
+        self.assertTrue(diagnostic['trace'])
+        self.assertEqual(diagnostic['trace'][-1]['function'],'need')
+        self.assertLessEqual(len(diagnostic['trace']),8)
+        self.assertTrue(all(set(row)=={'file','line','function'} and row['file']=='prepare-replica-process.py' and 0<row['line']<=100000 for row in diagnostic['trace']))
+        try:raise ValueError('secret-token /private/source password=example')
+        except ValueError as error:cleanup=m.runtime_failure(error)
+        self.assertEqual(cleanup['trace'],[])
+        self.assertNotIn('secret-token',json.dumps(cleanup))
+        self.assertNotIn('/private',json.dumps(cleanup))
+        source=(ROOT/'scripts/prepare-replica-process.py').read_text()
+        self.assertIn("report['failure_metadata']=runtime_failure(error)",source)
+        self.assertIn("['runtime']=runtime_failure(error)",source)
+        self.assertIn("['kafka']=runtime_failure(error)",source)
+
     def test_selected_inputs_require_independent_status_key_and_honor_defaults(self):
         required=set()
         for name in m.SELECTED_COMPOSE:required.update(re.findall(r'\$\{([A-Z][A-Z0-9_]*):\?',(ROOT/name).read_text()))
