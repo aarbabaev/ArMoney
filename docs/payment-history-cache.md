@@ -299,3 +299,32 @@ certificates and non-root file access, not just the test fixture's credentials:
 Record outcomes without password/hash/key/certificate contents or customer data.
 No cache memory setting or these functional checks establishes a strict Java heap
 bound for a bulk reply received before its application size check.
+
+Disposable operational gate
+---------------------------
+
+The orchestrator may run `scripts/history-cache-operational.py` after independent
+review. Under the serialized build lease, use JDK 21 to compile
+`:payment-service:compileTestJava :payment-service:installDist`. Package only
+`HistoryCacheOperationalProbe.class` and its own inner classes in `probe/probe.jar`,
+with the normal checked Payment runtime JARs in `lib/`. Never package the test
+output directory or Saga/funding fixtures. Freeze the committed revision, the
+gate's source hashes and every archive entry in the strict manifest.
+
+The CLI requires an explicitly reviewed local Docker context and daemon ID,
+the approved helper image ID, archive/manifest paths and SHA-256 values, the
+committed revision and a new external receipt path. It rejects remote contexts
+before daemon requests and refuses existing resources. Generated credentials
+stay in fresh private volumes; readers use UID 1000 and separate 0600 files.
+The trusted setup helper has only CHOWN/DAC_OVERRIDE; application and probe
+readers have no added capabilities. No host ports, banking database, financial
+funding, network package installation or application Docker socket is used.
+
+The gate exercises Redis TLS/ACL behavior and the actual Payment TLS/Jedis/cache
+adapter, including expiration, health and restart. It permits at most two running
+containers, limits Redis to 128 MiB and the helper to 256 MiB, and bounds each
+command to 120 seconds. A passing receipt establishes only disposable cache
+operations. It does not establish financial workflows, Windows bind-mount
+permissions, database generation correctness or production readiness. Keep
+failed receipts and closed setup diagnostics; any assertion or cleanup residue
+fails the gate. Source review and offline tests are not runtime success.
