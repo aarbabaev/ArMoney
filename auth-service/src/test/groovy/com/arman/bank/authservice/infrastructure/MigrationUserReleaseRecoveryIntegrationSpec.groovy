@@ -227,9 +227,10 @@ class MigrationUserReleaseRecoveryIntegrationSpec extends Specification {
         def restarted=browser();def completed=browserStep(BrowserCheckpoint.RESTARTED_FINAL,true){restarted.finish(context.cookie,context.form.csrf(),context.form.commandId())}
         then:completed.status()==B.Status.COMPLETED;calls.get()==2;Arrays.equals(bodies[0],bodies[1])
         when:
-        def replay=browserStep(BrowserCheckpoint.FINAL_REPLAY,true){restarted.finish(context.cookie,context.form.csrf(),context.form.commandId())}
-        // Read-only DB-clock wait for real actor credits; original browser deadlines remain unchanged.
+        // Replay also enters shared admission before reading the cached result.
+        // Wait for natural credits without changing the command or original browser deadlines.
         awaitNaturalAdmissionCredits()
+        def replay=browserStep(BrowserCheckpoint.FINAL_REPLAY,true){restarted.finish(context.cookie,context.form.csrf(),context.form.commandId())}
         def status=browserStep(BrowserCheckpoint.COMPLETED_STATUS,true){restarted.status(context.cookie)}
         then:replay==completed;status==completed;calls.get()==2;count('legacy_migration_final_completions')==1
     }
