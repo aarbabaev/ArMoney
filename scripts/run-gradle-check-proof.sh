@@ -12,6 +12,17 @@ ARTIFACTS=Path('/artifacts/gradle-check-proof')
 PG='postgres@sha256:ef257d85f76e48da1c64832459b59fcaba1a4dac97bf5d7450c77753542eee94'
 REDIS='redis@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3'
 SOCKET='unix:///run/inner-docker/docker.sock'
+AUTH_SUITES=tuple('com.arman.bank.authservice.infrastructure.'+name for name in ('LoginProofEligibilityIntegrationSpec','MigrationSourcePromotionIntegrationSpec','MigrationUserReleaseRecoveryIntegrationSpec'))
+MODES={'Full':'full-gradle-check','AuthMigration':'auth-migration-regressions'}
+
+def selected_mode(env):
+    mode=env.get('GRADLE_CHECK_PROOF_MODE','Full');require(mode in MODES);return mode
+
+def gradle_arguments(mode):
+    require(mode in MODES)
+    if mode=='Full':return ['./gradlew','--no-daemon','--max-workers=1','--continue','check']
+    return ['./gradlew','--no-daemon','--max-workers=1',':auth-service:integrationTest']+[value for suite in AUTH_SUITES for value in ('--tests',suite)]
+
 
 def require(value):
     if not value:raise RuntimeError('manual_gradle_check_rejected')
@@ -47,7 +58,8 @@ def verify_custody(env,custody,info,head,dirty,archive,hostname,kernel_hostname)
     guard('ambient_environment',not offending,{'offending_environment_names':offending})
     guard('inner_socket_selection',env.get('DOCKER_HOST')==SOCKET and env.get('GRADLE_CHECK_PROOF_CUSTODY_FILE')=='/work/gradle-check-proof-custody.json',
         {'docker_host_matches':env.get('DOCKER_HOST')==SOCKET,'custody_location_matches':env.get('GRADLE_CHECK_PROOF_CUSTODY_FILE')=='/work/gradle-check-proof-custody.json'})
-    guard('custody_kind',custody.get('execution_kind')=='manual-owned-dind' and custody.get('purpose')=='full-gradle-check' and custody.get('initial_empty') is True and custody.get('github_ci_green') is False)
+    mode=selected_mode(env)
+    guard('custody_kind',custody.get('mode')==mode and custody.get('execution_kind')=='manual-owned-dind' and custody.get('purpose')==MODES[mode] and custody.get('initial_empty') is True and custody.get('github_ci_green') is False)
     guard('project_identity',bool(re.fullmatch(r'armoney-gradle-check-proof-[a-f0-9]{32}',custody.get('project',''))))
     guard('finite_lifetime',type(custody.get('expires_at')) is int and time.time()<custody['expires_at']<=time.time()+180*60)
     guard('source_revision_and_cleanliness',custody.get('source_revision')==env.get('GRADLE_CHECK_PROOF_REVISION')==head and not dirty,
@@ -65,13 +77,15 @@ def verify_custody(env,custody,info,head,dirty,archive,hostname,kernel_hostname)
         {'expected_execution_hostname':closed_id(expected),'environment_hostname':closed_id(hostname),'kernel_hostname':closed_id(kernel_hostname),'environment_matches_kernel':hostname==kernel_hostname})
     guard('runner_image',custody.get('runner_image')=='sha256:7cf4aea277ca4c4710b769b39aa91dac34d51c313cfddc0065d76acc718b7460')
 
-def summarize(root):
+def summarize(root,mode='Full'):
+    require(mode in MODES)
     totals=dict(tests=0,failures=0,errors=0,skipped=0,integration_tests=0,integration_skipped=0,xml_files=0)
-    seen=set()
+    seen=set();nonempty=set()
     for path in sorted(root.glob('**/build/test-results/*/TEST-*.xml')):
         if 'buildSrc' in path.parts:continue
         data=ET.parse(path).getroot();require(data.tag=='testsuite')
         totals['xml_files']+=1;seen.add(data.attrib.get('name'))
+        if int(data.attrib.get('tests','0'))>0:nonempty.add(data.attrib.get('name'))
         for key in ('tests','failures','errors','skipped'):
             value=data.attrib.get(key,'0');require(re.fullmatch(r'[0-9]+',value));totals[key]+=int(value)
         if path.parent.name=='integrationTest':
@@ -80,13 +94,19 @@ def summarize(root):
     for source in root.glob('*/src/test/groovy/**/*IntegrationSpec.groovy'):
         text=source.read_text();package=re.search(r'^package\s+([\w.]+)',text,re.M)
         if package and re.search(r'\bclass\s+'+re.escape(source.stem)+r'\b',text) and not re.search(r'\babstract\s+class\s+'+re.escape(source.stem)+r'\b',text):expected.add(package[1]+'.'+source.stem)
+    if mode=='AuthMigration':expected=set(AUTH_SUITES)
     totals['missing_integration_suites']=len(expected-seen)
+    totals['required_suites']=sorted(expected)
+    totals['missing_nonempty_required_suites']=len(expected-nonempty)
+    if mode=='AuthMigration':require(seen<=expected)
     return totals
 
 def main():
     global DIAGNOSTIC
     os.umask(0o077);ARTIFACTS.mkdir(parents=True,exist_ok=True)
     DIAGNOSTIC={'status':'preflight_running','checkpoint':'initial','checks':{},'gradle_started':False,'githubCiGreen':False}
+    diagnostic_mode=os.environ.get('GRADLE_CHECK_PROOF_MODE','Full')
+    DIAGNOSTIC.update(mode=diagnostic_mode if diagnostic_mode in MODES else 'OTHER',purpose=MODES.get(diagnostic_mode,'OTHER'),fullCheckVerified=False,scopedVerified=False)
     save_diagnostic()
     guard('canonical_workspace',Path.cwd()==ROOT)
     custody_path=Path(os.environ.get('GRADLE_CHECK_PROOF_CUSTODY_FILE','/invalid'))
@@ -101,6 +121,7 @@ def main():
     checkpoint('inner_daemon_read')
     info=json.loads(output(['docker','info','--format','{{json .}}']))
     verify_custody(os.environ,custody,info,head,dirty,archive,os.environ.get('HOSTNAME',''),os.uname().nodename)
+    mode=selected_mode(os.environ)
     checkpoint('source_bundle_read')
     bundle_hash=hashlib.sha256(Path('/work/source.bundle').read_bytes()).hexdigest()
     guard('source_bundle_hash',bundle_hash==custody.get('source_bundle_sha256'),{'expected_bundle_sha256':closed_id(custody.get('source_bundle_sha256')),'actual_bundle_sha256':closed_id(bundle_hash)})
@@ -118,7 +139,7 @@ def main():
     code=-1
     with (ARTIFACTS/'gradle.log').open('xb') as log:
         try:
-            task=subprocess.Popen(['./gradlew','--no-daemon','--max-workers=1','check'],env=env,stdout=log,stderr=subprocess.STDOUT)
+            task=subprocess.Popen(gradle_arguments(mode),env=env,stdout=log,stderr=subprocess.STDOUT)
             DIAGNOSTIC['gradle_started']=True;save_diagnostic()
             code=task.wait(timeout=max(1,custody['expires_at']-time.time()-60))
         except subprocess.TimeoutExpired:
@@ -128,14 +149,14 @@ def main():
     for path in ROOT.glob('**/build/test-results/*/TEST-*.xml'):
         dest=ARTIFACTS/'junit'/path.relative_to(ROOT);dest.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(path,dest);dest.chmod(0o600)
     checkpoint('junit_summary')
-    counts=summarize(ROOT)
+    counts=summarize(ROOT,mode)
     checkpoint('resolved_images')
     images=[]
     for line in output(['docker','image','ls','--digests','--no-trunc','--format','{{json .}}']).splitlines():
         require(len(images)<4096);row=json.loads(line);images.append({key:row.get(key) for key in ('ID','Repository','Tag','Digest')})
     (ARTIFACTS/'resolved-images.json').write_text(json.dumps(images,separators=(',',':')))
-    passed=code==0 and counts['tests']>0 and counts['xml_files']>0 and counts['integration_tests']>0 and counts['failures']==0 and counts['errors']==0 and counts['integration_skipped']==0 and counts['missing_integration_suites']==0
-    summary=dict(counts,status='manual_check_passed' if passed else 'manual_check_failed',gradle_exit_code=code,
+    passed=code==0 and counts['tests']>0 and counts['xml_files']>0 and counts['integration_tests']>0 and counts['failures']==0 and counts['errors']==0 and counts['integration_skipped']==0 and counts['skipped']==0 and counts['missing_integration_suites']==0 and counts['missing_nonempty_required_suites']==0
+    summary=dict(counts,mode=mode,purpose=MODES[mode],fullCheckVerified=(passed and mode=='Full'),scopedVerified=(passed and mode=='AuthMigration'),status=('manual_check_passed' if mode=='Full' else 'auth_migration_passed_scoped') if passed else 'manual_check_failed',gradle_exit_code=code,
         source_revision=head,source_archive_sha256=archive,execution_kind='manual-owned-dind',githubCiGreen=False)
     (ARTIFACTS/'summary.json').write_text(json.dumps(summary,separators=(',',':')))
     print(json.dumps(summary,separators=(',',':')))

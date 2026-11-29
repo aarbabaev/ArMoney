@@ -18,6 +18,21 @@ class MigrationSourcePromotionIntegrationSpec extends Specification {
     PostgresMigrationFinalAckStore producer
     PostgresMigrationBankingEligibilityStore consumer
     HttpMigrationUserCurrent currentUser
+    /** Read-only DB-clock wait; never refill by SQL or extend any original evidence deadline. */
+    void awaitNaturalAdmissionCredits(){
+        def managed=fixture.fixture
+        byte[] writer=com.arman.bank.authservice.domain.LoginProof.writerHash(managed.ACTOR)
+        long deadline=System.nanoTime()+java.util.concurrent.TimeUnit.SECONDS.toNanos(12)
+        boolean full=false
+        while(!full&&System.nanoTime()<deadline){
+            full=managed.database.transaction{sql->
+                def row=sql.fetchOne('select least(20,credits+greatest(0,extract(epoch from clock_timestamp()-refilled_at))*2)>=20 as full from sso_login_proof_admission where writer_hash=?',new Object[]{writer})
+                row==null||Boolean.TRUE.equals(row.get('full',Boolean))
+            }
+            if(!full)Thread.sleep(50)
+        }
+        assert full:'Genuine fixture admission credits did not naturally replenish within 12 seconds'
+    }
     def setup(){
         fixture=new LegacyMigrationFinalizationIntegrationSpec();fixture.setup()
         // Reconfigure only the isolated synthetic fixture, before any owner/bootstrap/stage.
@@ -279,11 +294,17 @@ class MigrationSourcePromotionIntegrationSpec extends Specification {
         def principal={boolean verified->new SsoTokens.Principal(binding.issuer(),binding.subject(),managed.PHONE,managed.EMAIL,verified,true,
             new SsoTokens.TokenContext(SsoTokens.Metadata.present(binding.clientId()),SsoTokens.Metadata.present(binding.userSessionId()),SsoTokens.Metadata.present(input.issuedAt()),
                 SsoTokens.Metadata.present(input.expiresAt()),SsoTokens.Metadata.present(new SsoTokens.ProofClaims('interactive',input.eventId(),true))))}
-        when:service.exchange('migration.false.email.flag',principal(false))
-        then:thrown(LoginProof.Failure)
+        when:
+        awaitNaturalAdmissionCredits()
+        service.exchange('migration.false.email.flag',principal(false))
+        then:
+        def rejection=thrown(LoginProof.Failure)
+        rejection.error()==LoginProof.Error.CONFLICT
         managed.count('managed_banking_operations')==0;managed.count('managed_banking_sessions')==0
         managed.count('managed_banking_event_consumptions')==0;managed.count('managed_banking_completions')==0
-        when:def session=service.exchange('migration.true.email.flag',principal(true))
+        when:
+        awaitNaturalAdmissionCredits()
+        def session=service.exchange('migration.true.email.flag',principal(true))
         then:session.accessToken().size()==43
         managed.count('managed_banking_sessions')==1;managed.count('managed_banking_event_consumptions')==1
         when:def owner=service.validate('Bearer '+session.accessToken())

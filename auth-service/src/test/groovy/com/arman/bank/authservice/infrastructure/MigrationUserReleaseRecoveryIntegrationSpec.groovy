@@ -18,7 +18,7 @@ class MigrationUserReleaseRecoveryIntegrationSpec extends Specification {
     def browserStep(BrowserCheckpoint checkpoint,boolean diagnostics,Closure action){
         try{return action.call()}
         catch(B.Failure failure){
-            if(diagnostics)java.util.logging.Logger.getLogger(MigrationUserReleaseRecoveryIntegrationSpec.name).warning('armoney_test_browser_failure stage='+checkpoint.name()+' kind='+failure.kind().name())
+            if(diagnostics)System.err.println('armoney_test_browser_failure stage='+checkpoint.name()+' kind='+failure.kind().name())
             throw failure
         }
     }

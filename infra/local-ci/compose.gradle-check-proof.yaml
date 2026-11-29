@@ -24,6 +24,7 @@ services:
     entrypoint: [/bin/bash]
     command: [-lc, 'mkdir -p /artifacts/gradle-check-proof && git clone --no-checkout /work/source.bundle /work/ArMoney/ArMoney && cd /work/ArMoney/ArMoney && git checkout --detach "$$GRADLE_CHECK_PROOF_REVISION" && test -z "$$(git status --porcelain --untracked-files=all)" && test -f scripts/run-gradle-check-proof.sh && bash scripts/run-gradle-check-proof.sh']
     environment:
+      GRADLE_CHECK_PROOF_MODE: ${GRADLE_CHECK_PROOF_MODE:-Full}
       GRADLE_CHECK_PROOF_CUSTODY_FILE: /work/gradle-check-proof-custody.json
       DOCKER_HOST: unix:///run/inner-docker/docker.sock
       GRADLE_CHECK_PROOF_REVISION: ${GRADLE_CHECK_PROOF_REVISION:?Exact committed revision required}

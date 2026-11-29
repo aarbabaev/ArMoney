@@ -1,6 +1,8 @@
 """Offline guards only. No Docker/Gradle execution and no runtime success claim."""
 import copy
 import json
+import shutil
+import subprocess
 from pathlib import Path
 import tempfile
 import time
@@ -16,11 +18,43 @@ class GuardTests(unittest.TestCase):
     def fixture(self):
         revision='a'*40;runner='b'*64;daemon='d'*64;project='armoney-gradle-check-proof-'+'c'*32
         env={'DOCKER_HOST':N['SOCKET'],'GRADLE_CHECK_PROOF_CUSTODY_FILE':'/work/gradle-check-proof-custody.json','GRADLE_CHECK_PROOF_REVISION':revision}
-        custody={'execution_kind':'manual-owned-dind','purpose':'full-gradle-check','initial_empty':True,'github_ci_green':False,'project':project,
+        custody={'execution_kind':'manual-owned-dind','mode':'Full','purpose':'full-gradle-check','initial_empty':True,'github_ci_green':False,'project':project,
             'expires_at':int(time.time())+60,'source_revision':revision,'source_archive_sha256':'d'*64,'docker_host':N['SOCKET'],
             'inner_daemon_id':'owned','runner_container':runner,'daemon_container':daemon,'runner_network_mode':'container:'+daemon,'execution_hostname':daemon[:12],'runner_image':'sha256:7cf4aea277ca4c4710b769b39aa91dac34d51c313cfddc0065d76acc718b7460'}
         info={'ID':'owned','Containers':0,'Labels':['io.armoney.gradle-check-proof='+project]}
         return [env,custody,info,revision,b'','d'*64,daemon[:12],daemon[:12]]
+    def test_outer_summary_accepts_only_requested_scope(self):
+        controller=ROOT/'infra/local-ci/Start-GradleCheckProof.ps1'
+        program="$ErrorActionPreference='Stop';$t=$null;$e=$null;$ast=[Management.Automation.Language.Parser]::ParseFile('"+str(controller)+"',[ref]$t,[ref]$e);$fn=$ast.Find({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-ProofSummary'},$true);Invoke-Expression $fn.Extent.Text;$Revision='a'*40;$proofSourceArchiveSha='b'*64;$summary=[pscustomobject]@{mode='AuthMigration';purpose='auth-migration-regressions';status='auth_migration_passed_scoped';fullCheckVerified=$false;scopedVerified=$true;gradle_exit_code=0;integration_skipped=0;skipped=0;failures=0;errors=0;missing_integration_suites=0;missing_nonempty_required_suites=0;tests=3;source_revision=$Revision;source_archive_sha256=$proofSourceArchiveSha;githubCiGreen=$false;required_suites=@('LoginProofEligibilityIntegrationSpec','MigrationSourcePromotionIntegrationSpec','MigrationUserReleaseRecoveryIntegrationSpec')|ForEach-Object{'com.arman.bank.authservice.infrastructure.'+$_}};$Mode='AuthMigration';if(-not (Test-ProofSummary $summary)){throw 'valid scope rejected'};$Mode='Full';if(Test-ProofSummary $summary){throw 'scope promoted to Full'};$Mode='AuthMigration';$summary.fullCheckVerified=$true;if(Test-ProofSummary $summary){throw 'full claim accepted'};$summary.fullCheckVerified=$false;$summary.required_suites=@('wrong');if(Test-ProofSummary $summary){throw 'missing exact suites accepted'}"
+        completed=subprocess.run([shutil.which('pwsh') or 'pwsh','-NoProfile','-Command',program],capture_output=True,text=True,timeout=20)
+        self.assertEqual(completed.returncode,0,completed.stderr)
+    def test_closed_mode_defaults_and_exact_auth_task_selectors(self):
+        self.assertEqual(N['selected_mode']({}),'Full')
+        self.assertEqual(N['gradle_arguments']('Full'),['./gradlew','--no-daemon','--max-workers=1','--continue','check'])
+        args=N['gradle_arguments']('AuthMigration')
+        self.assertEqual(args[:4],['./gradlew','--no-daemon','--max-workers=1',':auth-service:integrationTest'])
+        self.assertEqual(args[4:],[value for name in N['AUTH_SUITES'] for value in ('--tests',name)])
+        for mode in ('','full','check','--tests','AuthMigration --tests *'):
+            with self.assertRaises(RuntimeError):N['selected_mode']({'GRADLE_CHECK_PROOF_MODE':mode})
+    def test_mode_and_purpose_cannot_override_each_other(self):
+        args=self.fixture();args[0]['GRADLE_CHECK_PROOF_MODE']='AuthMigration'
+        with self.assertRaises(RuntimeError):N['verify_custody'](*args)
+        args[1].update(mode='AuthMigration',purpose='auth-migration-regressions');N['verify_custody'](*args)
+        for mode,purpose in [('Full','full-gradle-check'),('AuthMigration','full-gradle-check'),('Full','auth-migration-regressions')]:
+            bad=copy.deepcopy(args);bad[1].update(mode=mode,purpose=purpose)
+            with self.assertRaises(RuntimeError):N['verify_custody'](*bad)
+    def test_auth_summary_requires_all_three_actual_nonempty_suites(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);folder=root/'auth-service/build/test-results/integrationTest';folder.mkdir(parents=True)
+            for name in N['AUTH_SUITES']:
+                (folder/('TEST-'+name+'.xml')).write_text('<testsuite name="'+name+'" tests="1" failures="0" errors="0" skipped="0"/>')
+            counts=N['summarize'](root,'AuthMigration');self.assertEqual(counts['missing_integration_suites'],0);self.assertEqual(counts['missing_nonempty_required_suites'],0)
+            file=folder/('TEST-'+N['AUTH_SUITES'][0]+'.xml');file.unlink()
+            self.assertEqual(N['summarize'](root,'AuthMigration')['missing_integration_suites'],1)
+            file.write_text('<testsuite name="'+N['AUTH_SUITES'][0]+'" tests="0"/>')
+            self.assertEqual(N['summarize'](root,'AuthMigration')['missing_nonempty_required_suites'],1)
+            (folder/'TEST-extra.xml').write_text('<testsuite name="extra" tests="1"/>')
+            with self.assertRaises(RuntimeError):N['summarize'](root,'AuthMigration')
     def test_fresh_manual_custody_is_accepted(self):N['verify_custody'](*self.fixture())
     def test_ci_and_precustody_testproperty_are_rejected(self):
         for key in ('CI','GITHUB_ACTIONS','ARMONEY_DISPOSABLE_CI','JAVA_TOOL_OPTIONS','TESTCONTAINERS_RYUK_DISABLED','TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE'):
@@ -91,7 +125,7 @@ class GuardTests(unittest.TestCase):
                 self.assertNotIn('secret-exception-message',json.dumps(summary))
             finally:N['ARTIFACTS']=old_artifacts;N['DIAGNOSTIC']=old_diagnostic
     def test_full_unfiltered_command_and_properties_follow_custody(self):
-        self.assertIn("['./gradlew','--no-daemon','--max-workers=1','check']",SHELL)
+        self.assertIn("['./gradlew','--no-daemon','--max-workers=1','--continue','check']",SHELL)
         self.assertLess(SHELL.index('verify_custody(os.environ'),SHELL.index("env=dict(os.environ,JAVA_TOOL_OPTIONS="))
         for forbidden in ('--exclude-task','-x test','-x integrationTest','CI=true','GITHUB_ACTIONS=true','ledger-smoke','funding'):
             self.assertNotIn(forbidden,SHELL)

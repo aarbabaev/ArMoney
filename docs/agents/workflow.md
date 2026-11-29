@@ -109,13 +109,18 @@ Across the host, run at most two heavy build/test jobs concurrently, including m
 For a manual whole-repository check, the orchestrator may use
 `infra/local-ci/Start-GradleCheckProof.ps1` with a clean exact committed revision,
 a fresh proof project and a new protected output directory. It runs the full
-unfiltered `./gradlew check` in its own Docker daemon, including the Auth fixture
+unfiltered `./gradlew --continue check` in its own Docker daemon, including the Auth fixture
 that binds port 8080. Source, image and fresh-daemon custody must pass before
 enabling the test-only isolation property. No user stack is mounted. Keep the
 actual process exit, private Gradle log, JUnit XML, resolved image identities and
 cleanup evidence. Missing integration reports, integration skips and failed
 cleanup prevent a verified manual result. This evidence keeps
 `githubCiGreen=false`; required GitHub checks remain separate delivery gates.
+Continuing independent tasks after a failure collects the remaining evidence;
+any failed task still prevents Full verification. The optional closed
+`-Mode AuthMigration` runs only the three named migration regression suites in
+the same isolated environment. Its scoped receipt cannot satisfy Full checks or
+GitHub CI, even when all three suites pass.
 
 Only one agent holds the build lease for a shared directory: Gradle workers can
 write common outputs even when checking different modules. Do not run concurrent

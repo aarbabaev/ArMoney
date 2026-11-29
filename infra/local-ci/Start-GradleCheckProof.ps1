@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{40}$')][string]$Revision,
     [Parameter(Mandatory)][ValidatePattern('^armoney-gradle-check-proof-[a-f0-9]{32}$')][string]$Project,
     [Parameter(Mandatory)][string]$OutputDirectory,
+    [ValidateSet('Full','AuthMigration')][string]$Mode = 'Full',
     [ValidateRange(1, 180)][int]$MaximumMinutes = 180
 )
 $ErrorActionPreference = 'Stop'
@@ -56,6 +57,8 @@ $proofReportsSaved = $false
 $proofPhase = 'PREFLIGHT'
 $proofLastDockerFailure = $null
 $proofOriginalDiagnostic = $null
+$proofOldMode = $env:GRADLE_CHECK_PROOF_MODE
+$env:GRADLE_CHECK_PROOF_MODE = $Mode
 $proofOldProject = $env:GRADLE_CHECK_PROOF_PROJECT
 $proofOldRevision = $env:GRADLE_CHECK_PROOF_REVISION
 $env:GRADLE_CHECK_PROOF_PROJECT = $Project
@@ -153,6 +156,7 @@ function Assert-ProofShape {
         $expected = @('dockerd', '--host=unix:///run/inner-docker/docker.sock', "--label=io.armoney.gradle-check-proof=$Project", '--storage-driver=overlay2')
         if (($Row.Config.Cmd | ConvertTo-Json -Compress) -ne ($expected | ConvertTo-Json -Compress)) { throw 'Proof daemon command rejected.' }
     } else {
+        if (@($Row.Config.Env | Where-Object { $_ -ceq "GRADLE_CHECK_PROOF_MODE=$Mode" }).Count -ne 1 -or @($Row.Config.Env | Where-Object { $_ -like 'GRADLE_CHECK_PROOF_MODE=*' }).Count -ne 1) { throw 'Proof runner mode differs.' }
         if (-not $proofDaemon -or $hostConfig.NetworkMode -ne "container:$proofDaemon") { throw 'Proof runner network target rejected.' }
         if (($Row.Config.Entrypoint | ConvertTo-Json -Compress) -ne (@('/bin/bash') | ConvertTo-Json -Compress)) { throw 'Proof runner entrypoint rejected.' }
     }
@@ -197,6 +201,10 @@ function Capture-ProofInventory {
             $proofResources[$row.Name] = @{ kind=$kind; id=$row.Id; created=$row.CreatedAt }
         }
     }
+}
+function Test-ProofSummary {
+    param($summary)
+    $proofExpectedStatus=if($Mode -eq 'Full'){'manual_check_passed'}else{'auth_migration_passed_scoped'}; $proofExpectedPurpose=if($Mode -eq 'Full'){'full-gradle-check'}else{'auth-migration-regressions'}; $proofRequiredAuth=@('LoginProofEligibilityIntegrationSpec','MigrationSourcePromotionIntegrationSpec','MigrationUserReleaseRecoveryIntegrationSpec') | ForEach-Object { 'com.arman.bank.authservice.infrastructure.'+$_ } | Sort-Object; $proofScopeMatches=($Mode -eq 'Full' -or (($summary.required_suites | Sort-Object | ConvertTo-Json -Compress) -eq ($proofRequiredAuth | ConvertTo-Json -Compress))); return ($proofScopeMatches -and $summary.mode -eq $Mode -and $summary.purpose -eq $proofExpectedPurpose -and $summary.fullCheckVerified -is [bool] -and $summary.fullCheckVerified -eq ($Mode -eq 'Full') -and $summary.scopedVerified -is [bool] -and $summary.scopedVerified -eq ($Mode -eq 'AuthMigration') -and $summary.status -eq $proofExpectedStatus -and $summary.gradle_exit_code -eq 0 -and $summary.integration_skipped -eq 0 -and $summary.skipped -eq 0 -and $summary.failures -eq 0 -and $summary.errors -eq 0 -and $summary.missing_integration_suites -eq 0 -and $summary.missing_nonempty_required_suites -eq 0 -and $summary.tests -gt 0 -and $summary.source_revision -eq $Revision -and $summary.source_archive_sha256 -eq $proofSourceArchiveSha -and $summary.githubCiGreen -eq $false)
 }
 function Invoke-ProofCleanup {
     Set-ProofPhase 'CLEANUP'
@@ -329,7 +337,8 @@ try {
         initial_empty=$true; expires_at=[DateTimeOffset]::new($proofDeadline).ToUnixTimeSeconds(); github_ci_green=$false
     }
     $proofCustodyPath = Join-Path $proofOutput 'custody.json'
-    $proofCustody['purpose']='full-gradle-check'
+    $proofCustody['mode']=$Mode
+    $proofCustody['purpose']=if($Mode -eq 'Full'){'full-gradle-check'}else{'auth-migration-regressions'}
     $proofCustody | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $proofCustodyPath
     Invoke-ProofDocker -Arguments @('cp', $proofCustodyPath, "${proofRunner}:/work/gradle-check-proof-custody.json") | Out-Null
     Invoke-ProofDocker -Arguments @('exec', $proofDaemon, 'chmod', '600', '/work/gradle-check-proof-custody.json') | Out-Null
@@ -352,13 +361,14 @@ finally {
     $proofSummaryValid=$false
     $summaryPath=Join-Path $proofOutput 'reports/summary.json'
     if (Test-Path -LiteralPath $summaryPath) {
-        try { $summary=Get-Content -Raw -LiteralPath $summaryPath | ConvertFrom-Json; $proofSummaryValid=($summary.status -eq 'manual_check_passed' -and $summary.gradle_exit_code -eq 0 -and $summary.integration_skipped -eq 0 -and $summary.source_revision -eq $Revision -and $summary.source_archive_sha256 -eq $proofSourceArchiveSha -and $summary.githubCiGreen -eq $false) } catch { }
+        try { $summary=Get-Content -Raw -LiteralPath $summaryPath | ConvertFrom-Json; $proofSummaryValid=Test-ProofSummary $summary } catch { }
     }
     if (Test-Path -LiteralPath $proofOutput -PathType Container) {
-        @{ project=$Project; revision=$Revision; originalFailure=[bool]$proofFailure; failureMetadata=$proofOriginalDiagnostic; lastPhase=$proofPhase; lastDockerFailure=$proofLastDockerFailure; composeSha256=$proofComposeSha; reportsSaved=$proofReportsSaved; runnerExitCode=$proofRunnerExitCode; cleanupErrors=@($proofCleanupErrors); daemonContainer=$proofDaemon; runnerContainer=$proofRunner; resources=$proofResources; execution_kind='manual-owned-dind'; source_archive_sha256=$proofSourceArchiveSha; verified=($null -eq $proofFailure -and $proofReportsSaved -and $proofCleanupErrors.Count -eq 0 -and $proofRunnerExitCode -eq 0 -and $proofSummaryValid); githubCiGreen=$false } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $proofOutput 'cleanup-receipt.json')
+        @{ project=$Project; revision=$Revision; originalFailure=[bool]$proofFailure; failureMetadata=$proofOriginalDiagnostic; lastPhase=$proofPhase; lastDockerFailure=$proofLastDockerFailure; composeSha256=$proofComposeSha; reportsSaved=$proofReportsSaved; runnerExitCode=$proofRunnerExitCode; cleanupErrors=@($proofCleanupErrors); daemonContainer=$proofDaemon; runnerContainer=$proofRunner; resources=$proofResources; execution_kind='manual-owned-dind'; source_archive_sha256=$proofSourceArchiveSha; mode=$Mode; fullCheckVerified=($Mode -eq 'Full' -and $proofReportsSaved -and $proofRunnerExitCode -eq 0 -and $proofSummaryValid -and $null -eq $proofFailure -and $proofCleanupErrors.Count -eq 0); scopedVerified=($Mode -eq 'AuthMigration' -and $proofReportsSaved -and $proofRunnerExitCode -eq 0 -and $proofSummaryValid -and $null -eq $proofFailure -and $proofCleanupErrors.Count -eq 0); verified=($Mode -eq 'Full' -and $null -eq $proofFailure -and $proofReportsSaved -and $proofCleanupErrors.Count -eq 0 -and $proofRunnerExitCode -eq 0 -and $proofSummaryValid); githubCiGreen=$false } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $proofOutput 'cleanup-receipt.json')
     }
     if ($proofMutexOwned -and $proofMutex) { $proofMutex.ReleaseMutex() }
     if ($proofMutex) { $proofMutex.Dispose() }
+    $env:GRADLE_CHECK_PROOF_MODE = $proofOldMode
     $env:GRADLE_CHECK_PROOF_PROJECT = $proofOldProject
     $env:GRADLE_CHECK_PROOF_REVISION = $proofOldRevision
 }
