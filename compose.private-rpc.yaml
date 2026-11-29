@@ -1,0 +1,161 @@
+# Explicit full private-RPC overlay; requires compose.sso.yaml and compose.assistant.yaml.
+# Apply last. Does not activate verification, migration, login-proof or provider features.
+x-private-rpc-environment: &private-rpc-environment
+  INTERNAL_GRPC_ENABLED: "true"
+  INTERNAL_RPC_TRANSPORT: grpc
+  INTERNAL_GRPC_PORT: "9090"
+  INTERNAL_GRPC_BIND_ADDRESS: 0.0.0.0
+  RPC_TLS_TRUSTSTORE_LOCATION: /run/armoney-rpc/truststore.p12
+  RPC_TLS_TRUSTSTORE_PASSWORD: ${RPC_TLS_TRUSTSTORE_PASSWORD:?Use the external private-RPC passwords.env}
+  RPC_TLS_KEYSTORE_LOCATION: /run/armoney-rpc/keystore.p12
+  RPC_TLS_KEYSTORE_PASSWORD: ${RPC_TLS_KEYSTORE_PASSWORD:?Use the external private-RPC passwords.env}
+# Java uses its absent-only key-password fallback. Never add KEY_PASSWORD here:
+# Auth inventories duplicate KEY/PASSWORD values. Only the .NET service sets it.
+services:
+  app-gateway:
+    environment:
+      <<: *private-rpc-environment
+      AUTH_GRPC_TARGET: auth-service:9090
+      USER_GRPC_TARGET: user-service:9090
+      WALLET_GRPC_TARGET: wallet-service:9090
+      PAYMENT_GRPC_TARGET: payment-service:9090
+      ASSISTANT_GRPC_TARGET: ai-assistant-service:9090
+    volumes:
+      - type: bind
+        source: ${RPC_TLS_DIR:?Set the canonical external private-RPC directory}/app-gateway/keystore.p12
+        target: /run/armoney-rpc/keystore.p12
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${RPC_TLS_DIR:?Set the canonical external private-RPC directory}/app-gateway/truststore.p12
+        target: /run/armoney-rpc/truststore.p12
+        read_only: true
+        bind:
+          create_host_path: false
+  auth-service:
+    environment:
+      <<: *private-rpc-environment
+      USER_GRPC_TARGET: user-service:9090
+      USER_PRIMARY_GRPC_TARGET: user-service:9090
+      SSO_GRPC_TARGET: sso-service:9090
+    volumes:
+      - type: bind
+        source: ${RPC_TLS_DIR:?Set the canonical external private-RPC directory}/auth-service/keystore.p12
+        target: /run/armoney-rpc/keystore.p12
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${RPC_TLS_DIR:?Set the canonical external private-RPC directory}/auth-service/truststore.p12
+        target: /run/armoney-rpc/truststore.p12
+        read_only: true
+        bind:
+          create_host_path: false
+  user-service:
+    environment:
+      <<: *private-rpc-environment
+      AUTH_PRIMARY_GRPC_TARGET: auth-service:9090
+    volumes:
+      - type: bind
+        source: ${RPC_TLS_DIR:?Set the canonical external private-RPC directory}/user-service/keystore.p12
+        target: /run/armoney-rpc/keystore.p12
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${RPC_TLS_DIR:?Set the canonical external private-RPC directory}/user-service/truststore.p12
+        target: /run/armoney-rpc/truststore.p12
+        read_only: true
+        bind:
+          create_host_path: false
+  wallet-service:
+    environment:
+      <<: *private-rpc-environment
+      LEDGER_GRPC_TARGET: ledger-service:9090
+    volumes:
+      - type: bind
+        source: ${RPC_TLS_DIR:?Set the canonical external private-RPC directory}/wallet-service/keystore.p12
+        target: /run/armoney-rpc/keystore.p12
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${RPC_TLS_DIR:?Set the canonical external private-RPC directory}/wallet-service/truststore.p12
+        target: /run/armoney-rpc/truststore.p12
+        read_only: true
+        bind:
+          create_host_path: false
+  payment-service:
+    environment:
+      <<: *private-rpc-environment
+      AUTH_GRPC_TARGET: auth-service:9090
+      USER_GRPC_TARGET: user-service:9090
+      WALLET_GRPC_TARGET: wallet-service:9090
+      LEDGER_GRPC_TARGET: ledger-service:9090
+    volumes:
+      - type: bind
+        source: ${RPC_TLS_DIR:?Set the canonical external private-RPC directory}/payment-service/keystore.p12
+        target: /run/armoney-rpc/keystore.p12
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${RPC_TLS_DIR:?Set the canonical external private-RPC directory}/payment-service/truststore.p12
+        target: /run/armoney-rpc/truststore.p12
+        read_only: true
+        bind:
+          create_host_path: false
+  ledger-service:
+    environment:
+      <<: *private-rpc-environment
+    volumes:
+      - type: bind
+        source: ${RPC_TLS_DIR:?Set the canonical external private-RPC directory}/ledger-service/keystore.p12
+        target: /run/armoney-rpc/keystore.p12
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${RPC_TLS_DIR:?Set the canonical external private-RPC directory}/ledger-service/truststore.p12
+        target: /run/armoney-rpc/truststore.p12
+        read_only: true
+        bind:
+          create_host_path: false
+  sso-service:
+    environment:
+      <<: *private-rpc-environment
+      ARMONEY_SSO_RPC_ISSUER: https://${ARMONEY_HOST:-localhost}:8443/sso/realms/armoney
+      AUTH_TO_SSO_STATUS_KEY: ${AUTH_TO_SSO_STATUS_KEY:?Supply the existing independent Auth-to-SSO observation credential}
+      AUTH_PRIMARY_GRPC_TARGET: auth-service:9090
+    volumes:
+      - type: bind
+        source: ${RPC_TLS_DIR:?Set the canonical external private-RPC directory}/sso-service/keystore.p12
+        target: /run/armoney-rpc/keystore.p12
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${RPC_TLS_DIR:?Set the canonical external private-RPC directory}/sso-service/truststore.p12
+        target: /run/armoney-rpc/truststore.p12
+        read_only: true
+        bind:
+          create_host_path: false
+  ai-assistant-service:
+    environment:
+      <<: *private-rpc-environment
+      GATEWAY_GRPC_TARGET: app-gateway:9090
+      RPC_TLS_KEY_PASSWORD: ${RPC_TLS_KEYSTORE_PASSWORD:?Use the external private-RPC passwords.env}
+    volumes:
+      - type: bind
+        source: ${RPC_TLS_DIR:?Set the canonical external private-RPC directory}/ai-assistant-service/keystore.p12
+        target: /run/armoney-rpc/keystore.p12
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${RPC_TLS_DIR:?Set the canonical external private-RPC directory}/ai-assistant-service/truststore.p12
+        target: /run/armoney-rpc/truststore.p12
+        read_only: true
+        bind:
+          create_host_path: false

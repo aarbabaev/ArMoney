@@ -1,10 +1,12 @@
 # Local Kafka operations
 
-This optional infrastructure is defined in source for #31. It does not connect
-payment/ledger services, implement the Saga, or establish a deployed/verified
-cluster. Runtime acceptance evidence belongs to the exact integrated revision.
-The [Saga contract](kafka-saga-contract.md) defines the proposed business messages;
-#32 implements producers, consumers and PostgreSQL outbox/inbox recovery.
+The optional broker infrastructure is defined in `compose.kafka.yaml`. The #32
+candidate implements service-owned producers, consumers and PostgreSQL outbox/
+inbox recovery; `compose.payment-saga.yaml` optionally joins only Payment and
+Ledger to an already provisioned private cluster. Infrastructure deployment alone
+does not enable Saga admission. See [application runtime operations](payment-saga-runtime.md)
+and the [message/recovery contract](kafka-saga-contract.md). Exact-revision broker,
+application, failure and deployment evidence remain separate gates.
 
 ## Topology and pinned software
 
@@ -34,7 +36,7 @@ flowchart LR
     Brokers --> Quorum["Three dedicated controllers: TLS 9093"]
     Brokers --> Logs["Three broker data volumes"]
     Quorum --> Metadata["Three controller metadata volumes"]
-    Future["Future payment and ledger adapters: not connected"] -.-> Brokers
+    Adapters["Optional Payment and Ledger application adapters"] -.->|"Explicit application overlay; separate acceptance gate"| Brokers
 ```
 
 There are no host-published ports, external networks or banking database mounts.
@@ -386,13 +388,19 @@ deletion of unresolved or acknowledged-but-unreconciled work. These are
 persistence tests, not proof of financial posting or broker delivery. Financial
 atomicity needs #32's real concurrent-transfer/insufficient-funds/rollback suite.
 
-The existing `PostgresLedger.post` opens its own transaction and applies durable
-confirmation after commit. #32 must explicitly compose its financial mutation
-and message rows in the same transaction, then gate every result publication on
-the existing confirmation policy, including replay after restart. Calling an
-independently committing inbox helper before `post` would violate the contract.
-Payment acceptance and terminal notification/email transactions need equivalent
-composition. Real PostgreSQL tests require the orchestrator's build lease;
-full `gradlew check`, applicable Compose acceptance and independent review remain
-delivery gates. No stub broker success or mock financial effect can satisfy them.
+The #32 source candidate composes ledger posting, command inbox and original
+result outbox in one ledger-owned SQL transaction. Every result publication
+rechecks the configured durable confirmation policy, including replay after
+restart. An independently committed inbox before a financial post would violate
+this boundary. Payment admission and terminal-result handling similarly compose
+Saga state, inbox and notification intents locally; the integrated SMS intent
+and history-generation changes participate in that same transaction.
 
+Scoped PostgreSQL rollback/concurrency tests are recorded separately from actual
+broker/offset/process recovery and deployment. See [ADR 0061](adr/0061-durable-kafka-payment-saga.md)
+and [the acceptance guide](saga-acceptance.md). No local transaction or cached
+history projection establishes another service's financial outcome.
+
+Real PostgreSQL tests require the orchestrator's build lease. Full "gradlew check",
+applicable Compose acceptance and independent review remain delivery gates.
+No stub broker success or mock financial effect can satisfy them.

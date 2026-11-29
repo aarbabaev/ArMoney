@@ -1,0 +1,74 @@
+# Optional application wiring for an already provisioned Kafka cluster.
+# This file creates no Kafka services, storage volumes or published ports.
+x-saga-start: &saga-start
+  - |
+    set -eu
+    size=$$(wc -c < /run/kafka-secrets/password)
+    test "$$size" -ge 32 && test "$$size" -le 128
+    password=$$(cat /run/kafka-secrets/password)
+    test "$${#password}" -ge 32
+    case "$$password" in ''|*[!A-Za-z0-9_-]*) exit 1 ;; esac
+    export KAFKA_SSL_TRUSTSTORE_PASSWORD="$$password"
+    export KAFKA_SSL_KEYSTORE_PASSWORD="$$password"
+    export KAFKA_SSL_KEY_PASSWORD="$$password"
+    unset password
+    exec /opt/service/bin/start-service
+services:
+  payment-service:
+    user: '1000:1000'
+    entrypoint: [/bin/sh, -ec]
+    command: *saga-start
+    environment:
+      PAYMENT_KAFKA_SAGA_ENABLED: ${PAYMENT_KAFKA_SAGA_ENABLED:-false}
+      PAYMENT_SAGA_RECOVERY_FENCED: ${PAYMENT_SAGA_RECOVERY_FENCED:-false}
+      KAFKA_BOOTSTRAP_SERVERS: ${PAYMENT_SAGA_KAFKA_BOOTSTRAP_SERVERS:-kafka-broker-1:9092,kafka-broker-2:9092,kafka-broker-3:9092}
+      KAFKA_SSL_TRUSTSTORE_LOCATION: /run/kafka-secrets/truststore.p12
+      KAFKA_SSL_KEYSTORE_LOCATION: /run/kafka-secrets/keystore.p12
+    volumes:
+      - type: bind
+        source: ${KAFKA_SECRETS_DIR:?External Kafka credentials directory required}/payment/keystore.p12
+        target: /run/kafka-secrets/keystore.p12
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${KAFKA_SECRETS_DIR:?External Kafka credentials directory required}/payment/truststore.p12
+        target: /run/kafka-secrets/truststore.p12
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${KAFKA_SECRETS_DIR:?External Kafka credentials directory required}/payment/password
+        target: /run/kafka-secrets/password
+        read_only: true
+        bind: {create_host_path: false}
+    networks: [bank, saga-kafka]
+  ledger-service:
+    user: '1000:1000'
+    entrypoint: [/bin/sh, -ec]
+    command: *saga-start
+    environment:
+      LEDGER_KAFKA_ENABLED: ${LEDGER_KAFKA_ENABLED:-true}
+      LEDGER_RECOVERY_FENCED: ${LEDGER_RECOVERY_FENCED:-false}
+      KAFKA_BOOTSTRAP_SERVERS: ${PAYMENT_SAGA_KAFKA_BOOTSTRAP_SERVERS:-kafka-broker-1:9092,kafka-broker-2:9092,kafka-broker-3:9092}
+      KAFKA_SSL_TRUSTSTORE_LOCATION: /run/kafka-secrets/truststore.p12
+      KAFKA_SSL_KEYSTORE_LOCATION: /run/kafka-secrets/keystore.p12
+    volumes:
+      - type: bind
+        source: ${KAFKA_SECRETS_DIR:?External Kafka credentials directory required}/ledger/keystore.p12
+        target: /run/kafka-secrets/keystore.p12
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${KAFKA_SECRETS_DIR:?External Kafka credentials directory required}/ledger/truststore.p12
+        target: /run/kafka-secrets/truststore.p12
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${KAFKA_SECRETS_DIR:?External Kafka credentials directory required}/ledger/password
+        target: /run/kafka-secrets/password
+        read_only: true
+        bind: {create_host_path: false}
+    networks: [bank, saga-kafka]
+networks:
+  saga-kafka:
+    external: true
+    name: ${PAYMENT_SAGA_KAFKA_NETWORK:-armoney-kafka-local_kafka}

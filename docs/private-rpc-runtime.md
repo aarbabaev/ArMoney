@@ -1,0 +1,174 @@
+# Optional private RPC runtime
+
+`compose.private-rpc.yaml` selects the implemented private gRPC adapters. Base
+Compose remains HTTP unless this overlay is explicitly supplied. Public HTTP,
+standard OIDC, cookies, callback URLs and financial command ownership do not
+change. Ledger transfer commands remain governed by the Saga rollout; selecting
+gRPC does not execute the Saga as a blocking RPC chain or complete its deployment.
+
+The overlay configures the six Java services, Keycloak provider and C# assistant
+on container port 9090, without publishing that port. Every role mounts only its
+own keystore and truststore files read-only. No CA private key, external parent
+directory, secret directory or peer keystore is mounted. Existing Compose
+project, networks and persistent database volume names remain unchanged.
+
+## Required file order and configuration
+
+This full overlay requires both optional service definitions. It does not supply
+their database, provider or purpose credentials and does not activate verification,
+migration, login-proof, notice or ingestion features. Supply their existing
+independent credentials through the normal private environment file. In particular,
+the SSO listener requires the existing `AUTH_TO_SSO_STATUS_KEY`; generating TLS
+material does not generate or authorize that observation credential.
+
+Use this exact relative order, with any already authorized application overlays
+before the final private-RPC overlay:
+
+```sh
+docker compose --env-file /private/application.env \
+  --env-file /srv/armoney/private-rpc-2026-11/passwords.env \
+  -f compose.yaml -f compose.sso.yaml -f compose.assistant.yaml \
+  -f compose.private-rpc.yaml config --quiet
+```
+
+`config` renders configuration; it does not prove readiness or start services.
+Actual deployment remains the primary orchestrator's serialized operation. Do not
+add this full overlay without `compose.sso.yaml` and `compose.assistant.yaml`: those
+files define the images, databases and required assistant settings. Assistant
+operator ingestion remains a separately selected profile.
+
+Targets are fixed service DNS authorities on 9090: Auth, User, Wallet, Payment,
+Ledger, Assistant, Gateway and SSO. Auth/User migration primary targets remain
+`auth-service:9090` and `user-service:9090`. Existing primary HTTP origins must
+name those same hosts; their owning adapters reject mismatches rather than
+falling back or silently choosing another primary. A custom topology needs an
+explicitly reviewed override updating both origins and corresponding RPC targets.
+The provider RPC issuer uses exactly the existing SSO overlay's Auth issuer:
+`https://${ARMONEY_HOST:-localhost}:8443/sso/realms/armoney`. A custom issuer override
+must update both values identically, including scheme, path and port.
+
+## Generate external TLS material
+
+On Linux, with OpenSSL, JDK `keytool` and `realpath` installed, run as uid 1000 or
+root. The parent must already exist and be private to the provisioning operator;
+the destination must be a new canonical
+absolute directory outside the checkout, without symlink ancestors. Existing
+files/directories are never replaced. Failed generation retains its incomplete
+directory for owner inspection; choose a fresh destination after diagnosis.
+
+```sh
+bash infra/private-rpc/generate-local-credentials.sh /srv/armoney/private-rpc-2026-11
+```
+
+The offline generator creates one encrypted local CA (365 days), eight distinct
+role keys/certificates (90 days) with serverAuth and clientAuth EKUs, and DNS SANs
+matching each exact Compose service name. It deliberately adds no localhost,
+wildcard, public host or alternate-primary SANs. Each role receives a PKCS12
+keystore and a CA-only PKCS12 truststore. CA material stays under `ca/`, separate
+from every runtime mount; transfer it to protected offline custody.
+
+Directories are 0700 and files 0600. Root generation assigns initial ownership
+to uid/gid 1000. OpenSSL and keytool receive passwords through private files, not
+command-line password values. No secret is printed. Two fresh, independent
+technical passwords protect keystores and truststores. The external
+`passwords.env` contains only `RPC_TLS_DIR`, `RPC_TLS_KEYSTORE_PASSWORD` and
+`RPC_TLS_TRUSTSTORE_PASSWORD`; keep it private and never commit it or include it
+in build contexts, logs or support attachments. Compose environments remain
+visible to privileged Docker operators; this is local provisioning, not a secret
+manager or compromised-host isolation.
+
+All Java services omit `RPC_TLS_KEY_PASSWORD`, using the absent-only keystore
+password fallback. An explicitly blank key password is invalid. Auth must not
+receive an explicit duplicate key password: its existing secret inventory rejects
+duplicate `KEY`/`PASSWORD` values. C# currently requires an explicit equal key
+password, so the overlay supplies that variable only to `ai-assistant-service`.
+Never reuse either technical password as a business or purpose credential.
+
+## Provision the effective runtime file readers
+
+Generation is not permission provisioning for every image. Inspect the **effective
+merged Compose user and actual image UID/GID** for each role before deployment.
+Do not assume that a Dockerfile's user is still effective after other overlays.
+The Java `bank` system user's numeric ID is not pinned; .NET's `APP_UID` differs;
+Keycloak uses uid 1000. Saga overlays may explicitly select uid 1000 for Payment
+and Ledger. Verify the actual selected revision and configuration rather than
+copying these assumptions as evidence.
+
+As the host administrator, assign each role's two private runtime files to only
+that role's effective UID/GID, or provision an equivalently narrow private ACL.
+For example, after resolving the actual numeric values, apply `chown` to that
+role's `keystore.p12` and `truststore.p12` only and retain mode 0600. Do not chown
+the whole credential tree to an application identity, broaden directory traversal
+or grant world/group read access. Parent directories stay 0700; Docker binds the
+individual existing files into containers, so application users need no access to
+the external parent or CA directory. Verify this on the actual Docker host;
+Windows bind-mount ownership semantics are not established by Linux mode checks.
+The overlay does not change application users or silently create missing files.
+
+## Trust limits, expiry and rotation
+
+Clients verify the destination hostname and CA chain; listeners require a client
+certificate and their selected service/purpose credential. There is no plaintext,
+trust-all or HTTP fallback after dispatch. Core adapters share their existing
+service key. Purpose adapters retain their separate method credentials, mapped
+writers, opaque delegation and primary bindings; the assistant gets no global
+business key or customer bearer.
+
+The shared CA is **not certificate-SAN-to-service-role authorization**. A trusted
+certificate alone does not identify an independently authorized workload; the
+service/purpose keys remain part of the current trust boundary. This overlay does
+not add online certificate revocation, discovery, host failover or sticky callback
+routing. Assistant callbacks must reach the gateway holding the turn capability.
+
+Check each public certificate's expiry offline; the command below fails if fewer
+than 30 days remain:
+
+```sh
+openssl x509 -checkend 2592000 -noout \
+  -in /srv/armoney/private-rpc-2026-11/auth-service/certificate.crt
+```
+
+Repeat for every role and track the CA expiry separately. Generate a fresh tree
+before expiry; never overwrite live material. Existing channels load certificates
+at construction and do not hot-reload. Drain assistant turns and requests, retain
+durable command IDs, stop/recreate the affected application processes with the
+new individual mounts/environment, and recheck readiness and negative TLS cases.
+For a CA rollover, coordinate all peers or separately review overlapping trust
+stores; this generator produces one new CA and supplies no rolling-rotation
+protocol. Preserve the previous private tree for a controlled rollback until
+acceptance, then remove it through an owner-approved retention process. Never
+delete banking volumes or infer that a timed-out mutation rolled back.
+
+## Evidence required before deployment is Done
+
+Run the cheap offline guard/configuration checks:
+
+```sh
+python3 scripts/test-private-rpc-runtime-config.py
+```
+
+They use failing crypto stubs and real `docker compose config --format json`
+with synthetic environment values. They neither generate usable credentials nor
+contact a Docker daemon. Their success proves guards and rendered configuration,
+not actual certificate interoperability or deployed readiness.
+
+Before claiming completion, independently verify actual generated PKCS12 loading
+on Java and .NET, effective per-role file permissions, exact issuer/primary host
+matching, all selected owner readiness predicates and authenticated gRPC health.
+Test valid calls and missing/untrusted/wrong-host certificates, wrong/cross-purpose
+credentials, duplicate metadata, owner isolation, size/deadline/capacity limits,
+public HTTP status/body parity and cancellation. Run required shared checks and
+isolated Compose acceptance on the exact delivered revision. Financial duplicate,
+uncertain-result and recovery acceptance remains mandatory; the configuration
+overlay is not financial evidence. Record the deployed revision and evidence;
+pending/failed checks must remain explicit.
+
+## Scoped generator verification
+
+The external generator passed a network-isolated ephemeral proof for all eight
+roles: unique keys, exact DNS SANs and server/client EKUs, validity bounds,
+Java PKCS12 private-key and trusted-certificate loading, private filesystem
+permissions and unchanged files after an overwrite attempt. All generated key
+material was discarded with the helper. This is generator evidence only; .NET
+loading, effective deployed UID access, service interoperability and rollout
+remain required acceptance gates.
