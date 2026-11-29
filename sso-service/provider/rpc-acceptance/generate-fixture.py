@@ -191,7 +191,7 @@ def material(receipt):
         'built_sources': {role: value['source_sha256'] for role, value in receipts.items()},
         'environments': {name: name.lower().replace('_', '-') + '.env' for name in
             ('AUTH_DB', 'USER_DB', 'SSO_DB', 'SSO', 'USER', 'SMS', 'AUTH', 'AUTH_HISTORICAL', 'AUTH_MIGRATION', 'AUTH_MIGRATION_SECONDARY', 'AUTH_MIGRATION_PRIMARY_SECONDARY', 'CONTROLLER_MIGRATION', 'AUTH_SECONDARY', 'GATEWAY', 'CONTROLLER', 'DRIVER')},
-        'inject': {'sso-service': injected('sso-service'), 'user-service': injected('user-service'), 'auth-backend': injected('auth-backend',**{'http-trust.args':'auth-backend-http-trust.args'}), 'auth-secondary': injected('auth-secondary',**{'http-trust.args':'auth-secondary-http-trust.args'}),
+        'inject': {'sso-service': injected('sso-service',**{'ca.crt':'ca.crt'}), 'user-service': injected('user-service'), 'auth-backend': injected('auth-backend',**{'http-trust.args':'auth-backend-http-trust.args'}), 'auth-secondary': injected('auth-secondary',**{'http-trust.args':'auth-secondary-http-trust.args'}),
             'auth-service': injected('auth-service', **{'peer.properties': 'peer.properties'}),
             'rpc-probe': injected('rpc-probe', **{'probe.properties': 'probe.properties'}), 'app-gateway': {},
             'production-controller': injected('production-controller',**{'http-trust.args':'production-controller-http-trust.args'}), 'acceptance-edge': {'Caddyfile': 'Caddyfile', 'server.crt': 'edge.crt', 'server.key': 'edge.key'},

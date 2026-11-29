@@ -4,6 +4,8 @@ import importlib.util
 import io
 from pathlib import Path
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 SOURCE = Path(__file__).with_name('replicated-runtime-acceptance.py')
 spec = importlib.util.spec_from_file_location('replica_acceptance', SOURCE)
@@ -53,10 +55,19 @@ class Guards(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises((runner.Failed, ValueError)):
                 runner.canonical(value)
 
-    def test_full_phase_cannot_claim_unimplemented_runtime_cases(self):
+    def test_full_phase_requires_all_eight_actual_cases_and_managed_capability(self):
+        marker=copy.deepcopy(self.marker);marker['capabilities']['managed_sso']=True
+        result={'managed_sso_verified':True,'cancelled':False,'cases':{case:'PASS' for case in runner.CASES}}
+        self.assertTrue(runner.full_complete(marker,result))
+        self.assertFalse(runner.full_complete(self.marker,result))
+        for case in runner.CASES:
+            for status in ('PASS_SCOPED','NOT_RUN','FAILED'):
+                changed=copy.deepcopy(result);changed['cases'][case]=status
+                with self.subTest(case=case,status=status):self.assertFalse(runner.full_complete(marker,changed))
+        for key,value in (('managed_sso_verified',False),('managed_sso_verified','true'),('cancelled',True)):
+            with self.subTest(key=key,value=value):self.assertFalse(runner.full_complete(marker,dict(result,**{key:value})))
         source = SOURCE.read_text()
         self.assertIn("'verified': False", source)
-        self.assertIn("raise Failed('Managed purpose-isolation proof is unavailable; full acceptance remains non-PASS')", source)
         self.assertNotIn('UPDATE accounts', source)
         self.assertNotIn('UPDATE payments', source)
 
@@ -95,6 +106,41 @@ class Guards(unittest.TestCase):
         self.assertIsNone(runner.http_body(404, b'Not Found'))
         with self.assertRaises(runner.Failed):
             runner.http_body(200, b'Not Found')
+
+    def test_managed_edge_matrix_checks_actual_status_and_owner_on_each_listener(self):
+        run=runner.Run.__new__(runner.Run);run.credentials={'sender':{'identity_id':'synthetic-owner','tokens':['private-synthetic-token']}}
+        observed=[];force_success=[False]
+        class Context:
+            def wrap_socket(self,sock,server_hostname):return (sock,server_hostname)
+        run.edge_context=Context()
+        class Connection:
+            def __init__(self,*args,**kwargs):pass
+            def request(self,method,path,headers):self.headers=headers
+            def getresponse(self):
+                target,sni=self.sock;port=target[1];host=self.headers['Host'].split(':')[0]
+                expected='replica.fixture.local' if port==443 else 'fixture.local'
+                status=200 if force_success[0] or sni==host==expected else 404
+                observed.append((port,sni,host,status))
+                return SimpleNamespace(status=status,read=lambda limit:b'{"id":"synthetic-owner"}' if status==200 else b'Not Found')
+            def close(self):pass
+        with patch.object(runner.http.client,'HTTPSConnection',Connection),patch.object(runner.socket,'create_connection',lambda address,timeout:address):
+            witnesses=run.managed_edge_origins()
+            self.assertEqual(len(witnesses),8)
+            self.assertEqual(sum(row['status']==200 for row in witnesses),2)
+            force_success[0]=True
+            with self.assertRaises(runner.Failed):run.managed_edge_origins()
+
+    def test_managed_marker_requires_real_auxiliary_roles_and_owning_databases(self):
+        marker=copy.deepcopy(self.marker);marker['capabilities']['managed_sso']=True
+        with self.assertRaises(runner.Failed):runner.marker_contract(marker,self.env)
+        for index,name in enumerate(sorted(runner.MANAGED_REQUIRED-set(marker['resources']['containers']))):
+            marker['resources']['containers'][name]=f'{index+100:064x}'
+            marker['images'][name]='sha256:'+'d'*64
+        runner.marker_contract(marker,self.env)
+        for name in runner.MANAGED_REQUIRED:
+            changed=copy.deepcopy(marker);changed['resources']['containers'].pop(name)
+            changed['images'].pop(name)
+            with self.subTest(name=name),self.assertRaises(runner.Failed):runner.marker_contract(changed,self.env)
 
     def test_available_scope_requires_every_available_case_and_keeps_purpose_gap(self):
         cases = {name: 'PASS_SCOPED' for name in runner.CASES}

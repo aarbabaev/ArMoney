@@ -51,13 +51,13 @@ cd /run/armoney-rpc || exit 1
 IFS= read -r version || exit 1
 [ "$version" = ARMONEY_PRIVATE_V1 ] || exit 1
 IFS= read -r count || exit 1
-case "$count" in 1|2|3) ;; *) exit 1 ;; esac
-n1= n2= n3= d1= d2= d3=
+case "$count" in 1|2|3|4) ;; *) exit 1 ;; esac
+n1= n2= n3= n4= d1= d2= d3= d4=
 i=1
 while [ "$i" -le "$count" ]; do
   IFS= read -r name || exit 1
-  case "$name" in key.p12|trust.p12|ready) ;; *) exit 1 ;; esac
-  [ "$name" != "$n1" ] && [ "$name" != "$n2" ] && [ "$name" != "$n3" ] || exit 1
+  case "$name" in key.p12|trust.p12|ca.crt|ready) ;; *) exit 1 ;; esac
+  [ "$name" != "$n1" ] && [ "$name" != "$n2" ] && [ "$name" != "$n3" ] && [ "$name" != "$n4" ] || exit 1
   IFS= read -r size || exit 1
   case "$size" in ''|*[!0-9]*|0[0-9]*) exit 1 ;; esac
   [ "${#size}" -le 5 ] && [ "$size" -le 16384 ] || exit 1
@@ -71,14 +71,14 @@ while [ "$i" -le "$count" ]; do
     case "$group" in \\0[0-3][0-7][0-7]) ;; *) exit 1 ;; esac
     rest=$tail
   done
-  case "$i" in 1) n1=$name; d1=$data ;; 2) n2=$name; d2=$data ;; 3) n3=$name; d3=$data ;; esac
+  case "$i" in 1) n1=$name; d1=$data ;; 2) n2=$name; d2=$data ;; 3) n3=$name; d3=$data ;; 4) n4=$name; d4=$data ;; esac
   i=$((i + 1))
 done
 IFS= read -r end || exit 1
 [ "$end" = END ] || exit 1
 extra=
 if IFS= read -r extra || [ -n "$extra" ]; then exit 1; fi
-for name in "$n1" "$n2" "$n3"; do
+for name in "$n1" "$n2" "$n3" "$n4"; do
   [ -z "$name" ] && continue
   [ ! -e "./$name" ] && [ ! -L "./$name" ] || exit 1
 done
@@ -90,14 +90,16 @@ write_file() {
 [ "$n1" = ready ] || write_file "$n1" "$d1" || exit 1
 [ "$n2" = ready ] || write_file "$n2" "$d2" || exit 1
 [ "$n3" = ready ] || write_file "$n3" "$d3" || exit 1
+[ "$n4" = ready ] || write_file "$n4" "$d4" || exit 1
 [ "$n1" != ready ] || write_file "$n1" "$d1" || exit 1
 [ "$n2" != ready ] || write_file "$n2" "$d2" || exit 1
 [ "$n3" != ready ] || write_file "$n3" "$d3" || exit 1
+[ "$n4" != ready ] || write_file "$n4" "$d4" || exit 1
 """
 
 
 def keycloak_payload(entries):
-    require(type(entries) is dict and 1<=len(entries)<=3 and set(entries)<= {'key.p12','trust.p12','ready'})
+    require(type(entries) is dict and 1<=len(entries)<=4 and set(entries)<= {'key.p12','trust.p12','ca.crt','ready'})
     frames=[b'ARMONEY_PRIVATE_V1',str(len(entries)).encode('ascii')]
     for name,body in entries.items():
         require(type(body) is bytes and len(body)<=16384)
@@ -246,7 +248,7 @@ def manual_guard(source):
     return module.admit(path, os.environ, ROOT, source)
 
 INJECT_OPERATIONS={'payload_validate','source_read','target_admission','tar_import','builtin_import','start_waiting_services'}
-INJECT_ITEMS={'configuration','ready','provisioner','production_core','concurrency','runtime_cases','migration_prefinal','migration_complete','migration_witness','login_notice_witness'}
+INJECT_ITEMS={'configuration','ready','provisioner','production_core','concurrency','runtime_cases','migration_prefinal','migration_complete','migration_witness','login_notice_witness','provider_email_witness'}
 STDERR_CATEGORIES={'permission_denied','readonly_filesystem','executable_missing','container_not_running','container_missing','invalid_archive','unclassified'}
 
 
@@ -556,7 +558,7 @@ class Runner:
         items={'provision.py':'provisioner','test_production_provider_acceptance.py':'production_core',
             'test_production_provider_concurrency.py':'concurrency','runtime-cases.py':'runtime_cases',
             'test_production_provider_prefinal_migration.py':'migration_prefinal','test_production_provider_complete_migration.py':'migration_complete',
-            'migration-witness.py':'migration_witness','login-notice-witness.py':'login_notice_witness'}
+            'migration-witness.py':'migration_witness','login-notice-witness.py':'login_notice_witness','provider-email-witness.py':'provider_email_witness'}
         require(destination in items)
         self.injection_operation('tools','source_read',items[destination])
         self.inject_bytes('tools', {destination: source.read_bytes()},item=items[destination])
@@ -672,6 +674,7 @@ class Runner:
             self.source(fixture/module,module)
         self.source(ROOT/'sso-service/provider/rpc-acceptance/migration-witness.py','migration-witness.py')
         self.source(ROOT/'sso-service/provider/rpc-acceptance/login-notice-witness.py','login-notice-witness.py')
+        self.source(ROOT/'sso-service/provider/rpc-acceptance/provider-email-witness.py','provider-email-witness.py')
         for service in ('user-service', 'auth-backend'):
             self.release(service)
         self.ready('http://sms-sandbox:8080/health/ready')

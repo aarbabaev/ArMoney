@@ -1,0 +1,209 @@
+"""Synthetic orchestration regressions; no runtime, identity or financial PASS."""
+import copy
+import importlib.util
+from pathlib import Path
+import json
+import os
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+import uuid
+
+spec = importlib.util.spec_from_file_location('managed_witness', Path(__file__).with_name('replica-managed-witness.py'))
+W = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(W)
+
+
+class Witness(unittest.TestCase):
+    def setUp(self):
+        self.events = []
+        self.run = SimpleNamespace(
+            inventory=lambda: self.events.append('inventory'),
+            marker={'resources': {'containers': {'auth-service': 'a'*64, 'auth-b': 'b'*64}}},
+            docker=lambda *args, **kw: self.events.append(args),
+            wait=lambda action, seconds: action(),
+            snapshots=lambda: {'gateway': {'auth': {'eligible': True}}})
+        self.live = SimpleNamespace(
+            prepare_purpose=lambda deadline: self.record('positive', {'state': 'purpose_reads_verified'}),
+            purpose_outage=lambda deadline: self.record('outage', {'state': 'pinned_outage_verified'}))
+
+    def record(self, event, value):
+        self.events.append(event)
+        return value
+
+    def test_positive_reads_then_only_primary_stopped_and_restored(self):
+        receipt = W.purpose_isolation(self.run, self.live, time.monotonic()+120)
+        stops = [event for event in self.events if isinstance(event, tuple) and event[0] == 'stop']
+        self.assertEqual(stops, [('stop', '--time', '35', 'a'*64)])
+        self.assertLess(self.events.index('positive'), self.events.index(stops[0]))
+        self.assertLess(self.events.index(stops[0]), self.events.index('outage'))
+        self.assertEqual(self.events[-1], ('start', 'a'*64))
+        self.assertFalse(receipt['whole_migration_completion_claimed'])
+
+    def test_primary_restored_on_outage_failure_or_cancellation(self):
+        for failure in (W.Rejected(), TimeoutError(), KeyboardInterrupt()):
+            self.events.clear()
+            def unavailable(deadline):
+                raise failure
+            self.live.purpose_outage = unavailable
+            with self.subTest(failure=type(failure).__name__), self.assertRaises(type(failure)):
+                W.purpose_isolation(self.run, self.live, time.monotonic()+120)
+            self.assertEqual(self.events[-1], ('start', 'a'*64))
+
+    def test_failed_positive_or_expired_deadline_never_injects_outage(self):
+        for result in (None, {'state': 'not_found'}, {'state': 'purpose_reads_verified', 'extra': True}):
+            self.events.clear()
+            self.live.prepare_purpose = lambda deadline: result
+            with self.assertRaises(W.Rejected):
+                W.purpose_isolation(self.run, self.live, time.monotonic()+120)
+            self.assertFalse(any(isinstance(event, tuple) for event in self.events))
+        with self.assertRaises(W.Rejected):
+            W.purpose_isolation(self.run, self.live, time.monotonic()-1)
+
+    def test_stop_uncertainty_still_restores_primary(self):
+        def docker(*args, **kw):
+            self.events.append(args)
+            if args[0] == 'stop':
+                raise TimeoutError()
+        self.run.docker = docker
+        with self.assertRaises(TimeoutError):
+            W.purpose_isolation(self.run, self.live, time.monotonic()+120)
+        self.assertEqual(self.events[-1], ('start', 'a'*64))
+        self.assertNotIn('outage', self.events)
+
+    def identities(self):
+        return {role: {'identity_id': str(uuid.UUID(int=index+1)), 'phone_number': '+97150123456'+str(index),
+                      'tokens': [letter*43 for letter in ('st' if index == 0 else 'r')]}
+                for index, role in enumerate(('sender', 'recipient'))}
+
+    def wallet_run(self, identities, preexisting=False, balance=0):
+        state = set()
+        owners = {value['tokens'][0]: value['identity_id'] for value in identities.values()}
+        def http(gateway, method, path, token, body=None):
+            self.events.append((gateway, method, path))
+            if path == '/v1/auth/me':
+                owner = next(value['identity_id'] for value in identities.values() if token in value['tokens'])
+                return 200, {'id': owner}
+            if path == '/v1/users/me': return 200, {}
+            if path.endswith('/balance'): return 200, {'balance_minor': balance, 'currency': 'AED'}
+            if method == 'POST': state.add(token); return 202, {}
+            wallets = [] if token not in state and not preexisting else [{
+                'id': str(uuid.UUID(int=10+len(state))), 'owner_id': owners[token], 'currency': 'AED',
+                'status': 'ACTIVE', 'provisioning_status': 'READY'}]
+            return 200, {'wallets': wallets}
+        self.run.http = http
+        return self.run
+
+    def test_sessions_are_checked_on_both_auth_and_gateways_before_fresh_wallets(self):
+        identities = self.identities()
+        run = self.wallet_run(identities)
+        auth_calls = []
+        def auth(run, service, token, deadline):
+            auth_calls.append((service, token))
+            return next(value['identity_id'] for value in identities.values() if token in value['tokens'])
+        with patch.object(W, 'auth_identity', auth):
+            result = W.prepare_wallets(run, identities, time.monotonic()+120)
+        self.assertEqual(len(auth_calls), 6)
+        self.assertEqual({service for service, token in auth_calls}, {'auth-service', 'auth-b'})
+        self.assertEqual(set(result), {'sender', 'recipient'})
+        self.assertNotEqual(result['sender']['wallet_id'], result['recipient']['wallet_id'])
+
+    def test_existing_wallet_or_nonzero_balance_is_not_a_fresh_fixture(self):
+        for existing, balance in ((True, 0), (False, 1), (False, False)):
+            identities = self.identities()
+            run = self.wallet_run(identities, existing, balance)
+            def auth(run, service, token, deadline):
+                return next(value['identity_id'] for value in identities.values() if token in value['tokens'])
+            with self.subTest(existing=existing, balance=balance), patch.object(W, 'auth_identity', auth), self.assertRaises(W.Rejected):
+                W.prepare_wallets(run, identities, time.monotonic()+120)
+
+    def test_historical_context_discards_actual_bearer_before_serialization(self):
+        target={'origin':'https://fixture.local:8443','email':'historical@example.test',
+                'password':'synthetic-password','username':'+971501234568'}
+        wire=SimpleNamespace(data=target)
+        core=SimpleNamespace(configuration=lambda raw:target,read_private=lambda path:b'{}',
+            Wire=lambda config:wire,ControlPacer=lambda deadline:object())
+        retained=SimpleNamespace(fields={'original_owner':str(uuid.UUID(int=1)),'original_profile':str(uuid.UUID(int=2)),
+            'original_session':'private-actual-bearer','legacy_login':target['email'],'legacy_password':target['password'],
+            'phone_number':target['username']})
+        migration=SimpleNamespace(provision_historical=lambda *args:retained)
+        profile={'version':1,'profile':'replica','source_revision':'a'*40,'source_archive_sha256':'b'*64,
+            'roles':{'auth_primary':'auth-service','auth_secondary':'auth-b','peer':'sso-auth-peer'},
+            'origins':{'financial':'https://replica.fixture.local:8443','sso':'https://fixture.local:8443'},
+            'acceptance':{'sender':'s','recipient':'r','migration':'m'}}
+        env={'CI':'true','ARMONEY_DISPOSABLE_CI':'true','ARMONEY_REPLICA_ACCEPTANCE_ISOLATED':'true',
+             'DOCKER_HOST':'unix:///run/inner-docker/docker.sock'}
+        with patch.object(W,'drivers',return_value=(core,migration)),patch.dict(os.environ,env):
+            context=W.prepare_phase(profile,'historical')
+        self.assertNotIn('original_session',context)
+        self.assertNotIn('private-actual-bearer',json.dumps(context))
+
+    def test_foreign_auth_target_or_expired_identity_validation_never_opens_transport(self):
+        for service,deadline in (('sso-auth-peer',time.monotonic()+60),('auth-service',time.monotonic()-1)):
+            with self.subTest(service=service),patch.object(W.urllib.request,'build_opener') as opener,self.assertRaises(W.Rejected):
+                W.auth_identity(self.run,service,'s'*43,deadline)
+            opener.assert_not_called()
+
+    def test_provider_mailbox_cursor_is_bounded_and_message_cache_is_private(self):
+        ports=W.ProviderEmailPorts.__new__(W.ProviderEmailPorts)
+        ports.config={'recipient':'target@example.test'};ports.deadline=time.monotonic()+30;ports.messages=[]
+        raw=b'To: target@example.test\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nhttps://fixture.local:8443/sso/realms/armoney/login-actions/action-token?key=synthetic\r\n'
+        cursors=[]
+        def fetch(cursor):cursors.append(cursor);return raw if cursor<4 else b''
+        ports.mailbox_fetch=fetch
+        for count in range(1,5):self.assertEqual(len(ports.mailbox_messages('target@example.test')),count)
+        self.assertEqual(len(ports.mailbox_messages('target@example.test')),4)
+        self.assertEqual(cursors,[0,1,2,3,4])
+        self.assertNotIn('action-token',repr(ports))
+        with self.assertRaises(W.Rejected):ports.mailbox_messages('foreign@example.test')
+
+    def test_provider_mailbox_readiness_rejects_auth_failure_and_existing_message(self):
+        ports=W.ProviderEmailPorts.__new__(W.ProviderEmailPorts);ports.deadline=time.monotonic()+30
+        ports.mailbox_fetch=lambda cursor:b'existing-message'
+        with self.assertRaises(W.Rejected):ports.await_empty_receiver()
+        failure=W.urllib.error.HTTPError('https://synthetic.invalid',403,'sanitized',{},None)
+        calls=[]
+        def denied(cursor):calls.append(cursor);raise failure
+        ports.mailbox_fetch=denied
+        with self.assertRaises(W.urllib.error.HTTPError):ports.await_empty_receiver()
+        self.assertEqual(calls,[0])
+
+    def test_provider_actions_are_stock_and_readback_never_sets_email_verified(self):
+        calls=[]
+        def call(method,path,expected,body=None,**kwargs):
+            calls.append((method,path,body))
+            return {'id':str(uuid.UUID(int=1)),'email':'target@example.test','emailVerified':True} if method=='GET' else None
+        ports=W.ProviderEmailPorts.__new__(W.ProviderEmailPorts)
+        ports.deadline=time.monotonic()+30;ports.admin=SimpleNamespace(call=call)
+        ports.provision=SimpleNamespace(REALM='/sso/admin/realms/armoney');ports.subject=str(uuid.UUID(int=1))
+        ports.token='private-admin-token';ports.config={'recipient':'target@example.test'}
+        ports.trigger_verify_email();self.assertTrue(ports.provider_email_verified())
+        self.assertEqual(calls[0],('PUT','/sso/admin/realms/armoney/users/'+ports.subject+'/execute-actions-email',['VERIFY_EMAIL']))
+        self.assertEqual(calls[1][0],'GET')
+        self.assertNotIn('emailVerified',json.dumps(calls))
+        ports.subject=str(uuid.UUID(int=2))
+        with self.assertRaises(W.Rejected):ports.provider_email_verified()
+
+    def test_failed_provider_email_preflight_cannot_start_auth_migration_attempt(self):
+        target={'origin':'https://fixture.local:8443','email':'target@example.test'}
+        core=SimpleNamespace(configuration=lambda raw:target,read_private=lambda path:b'{}',
+            Wire=lambda data:SimpleNamespace(data=data),ControlPacer=lambda deadline:object())
+        started=[];migration=SimpleNamespace(witness_until_decision=lambda *args:started.append(True))
+        profile={'version':1,'profile':'replica','source_revision':'a'*40,'source_archive_sha256':'b'*64,
+            'roles':{'auth_primary':'auth-service','auth_secondary':'auth-b','peer':'sso-auth-peer'},
+            'origins':{'financial':'https://replica.fixture.local:8443','sso':'https://fixture.local:8443'},
+            'acceptance':{'sender':'s','recipient':'r','migration':'m'},'provision':'private-provision','provider_email':'private-mailbox'}
+        original={'original_owner':str(uuid.UUID(int=1)),'original_profile':str(uuid.UUID(int=2)),
+                  'legacy_login':'target@example.test','phone_number':'+971501234568'}
+        env={'CI':'true','ARMONEY_DISPOSABLE_CI':'true','ARMONEY_REPLICA_ACCEPTANCE_ISOLATED':'true',
+             'DOCKER_HOST':'unix:///run/inner-docker/docker.sock'}
+        with patch.object(W,'drivers',return_value=(core,migration)),patch.dict(os.environ,env),\
+             patch.object(W.PreparationPorts,'migration_control',return_value={'state':'bound'}),\
+             patch.object(W,'initialize_migration_provider',side_effect=W.Rejected()),self.assertRaises(W.Rejected):
+            W.prepare_phase(profile,'migration',original)
+        self.assertEqual(started,[])
+
+
+if __name__ == '__main__':
+    unittest.main()

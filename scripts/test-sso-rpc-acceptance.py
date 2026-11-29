@@ -228,12 +228,23 @@ class KeycloakImporterTests(unittest.TestCase):
     def test_actual_builtin_shell_roundtrips_all_bytes_and_empty_file_with_0600(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory);root.chmod(0o700)
-            values={'key.p12':bytes(range(256)),'trust.p12':b'','ready':b'public-ready\n'}
+            values={'ready':b'public-ready\n','key.p12':bytes(range(256)),'trust.p12':b'','ca.crt':b'PUBLIC CA\n'}
             result=self.receiver(root,R.keycloak_payload(values))
             self.assertEqual((result.returncode,result.stdout),(0,b''))
             for name,body in values.items():
                 path=root/name;self.assertEqual(path.read_bytes(),body)
                 self.assertEqual(stat.S_IMODE(path.stat().st_mode),0o600)
+    def test_original_three_frame_protocol_remains_accepted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            values={'key.p12':b'x','trust.p12':b'y','ready':b''}
+            self.assertEqual(self.receiver(Path(directory),R.keycloak_payload(values)).returncode,0)
+    def test_ca_is_runtime_only_and_provider_helper_is_explicit(self):
+        compose=(ROOT/'compose.sso-rpc-acceptance.yaml').read_text()
+        prepare=compose.split('  sso-prepare:',1)[1].split('  sso-service:',1)[0]
+        runtime=compose.split('  sso-service:',1)[1].split('  user-service:',1)[0]
+        self.assertNotIn('KC_TRUSTSTORE_PATHS',prepare)
+        self.assertIn('KC_TRUSTSTORE_PATHS: /run/armoney-rpc/ca.crt',runtime)
+        self.assertIn("/provider-email-witness.py','provider-email-witness.py'",inspect.getsource(R.Runner.execute))
     def test_existing_file_and_symlink_are_never_overwritten(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory);target=root/'key.p12';target.write_bytes(b'original')

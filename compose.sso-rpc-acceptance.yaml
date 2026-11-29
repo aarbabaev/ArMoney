@@ -46,6 +46,7 @@ services:
     image: ${RPC_ACCEPTANCE_SSO_IMAGE:?Supply actual production provider image}
     command: [start, --optimized]
     env_file: ["${RPC_ACCEPTANCE_SSO_ENV:?Supply private provider configuration}"]
+    environment: {KC_TRUSTSTORE_PATHS: /run/armoney-rpc/ca.crt}
     tmpfs: ["/tmp:rw,nosuid,nodev,mode=1777,size=256m", "/opt/keycloak/data:rw,nosuid,nodev,uid=1000,gid=0,mode=0700,size=256m", "/run/armoney-rpc:rw,nosuid,nodev,uid=1000,gid=1000,mode=0700,size=16m"]
     depends_on: {sso-db: {condition: service_healthy}}
   user-service:

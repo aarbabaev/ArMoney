@@ -2,6 +2,8 @@
 The root-admitted tools container owns sandbox.smtp.mailtrap.io on its private network.
 Certificates must contain that exact SAN and chain to the Auth JVM fixture truststore.
 Production Main's MailtrapSmtp/worker/configuration remain unchanged.
+Optional provider_only mode has one fixed recipient and a validating private
+mailbox callback. Its ACKs never enter login notice counts or prove issue #37.
 """
 import base64
 from email.parser import BytesParser
@@ -21,10 +23,17 @@ def require(value):
 
 
 class SmtpSink:
-    def __init__(self, certificate, private_key, username, password, recipient, deadline, *, bind='0.0.0.0', port=2525):
+    def __init__(self, certificate, private_key, username, password, recipient, deadline, *, bind='0.0.0.0', port=2525,
+                 provider_recipient=None, provider_mailbox=None, provider_only=False):
         require(type(username) is str and type(password) is str and username and password and username!=password)
         require(type(recipient) is str and re.fullmatch(r'[a-z0-9._+\-]+@[a-z0-9.\-]+\.(test|invalid)',recipient))
         require(time.monotonic()<deadline)
+        require(type(provider_only) is bool)
+        require((not provider_only and provider_recipient is None and provider_mailbox is None) or
+            (type(provider_recipient) is str and (provider_recipient==recipient if provider_only else provider_recipient!=recipient)
+             and re.fullmatch(r'[a-z0-9._+\-]+@[a-z0-9.\-]+\.(test|invalid)',provider_recipient)
+             and callable(provider_mailbox)))
+        self.provider_recipient=provider_recipient;self.provider_mailbox=provider_mailbox;self.provider_accepted=0
         self.context=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);self.context.minimum_version=ssl.TLSVersion.TLSv1_2
         self.context.load_cert_chain(certificate,private_key)
         self.username=username;self.password=password;self.recipient=recipient;self.deadline=deadline
@@ -82,8 +91,11 @@ class SmtpSink:
                     authenticated=True;send('235 Authentication successful')
                 elif verb==b'MAIL':require(secure and authenticated and not envelope);envelope=True;send('250 Sender accepted')
                 elif verb==b'RCPT':
-                    require(envelope and not recipient and command[8:].decode('ascii')=='<'+self.recipient+'>')
-                    recipient=True;send('250 Recipient accepted')
+                    require(envelope and not recipient)
+                    address=command[8:].decode('ascii')
+                    require(address=='<'+self.recipient+'>' or
+                        (self.provider_recipient is not None and address=='<'+self.provider_recipient+'>'))
+                    recipient=address[1:-1];send('250 Recipient accepted')
                 elif verb==b'DATA':
                     require(recipient);send('354 End with dot');chunks=[];size=0
                     while True:
@@ -91,6 +103,12 @@ class SmtpSink:
                         if raw==b'.':break
                         raw=raw[1:] if raw.startswith(b'..') else raw;size+=len(raw)+2;require(size<=65536);chunks.append(raw)
                     message=BytesParser(policy=policy.default).parsebytes(b'\r\n'.join(chunks)+b'\r\n')
+                    if recipient==self.provider_recipient:
+                        require(message.get_all('To')==[self.provider_recipient] and not message.get_all('Cc') and not message.get_all('Bcc'))
+                        require(self.provider_accepted<4)
+                        # The trusted callback validates exact fixture issuer/action URL before ACK.
+                        self.provider_mailbox(message);self.provider_accepted+=1
+                        send('250 Message accepted');envelope=False;recipient=False;continue
                     require(message['To']==self.recipient and message.is_multipart())
                     require(message['Subject']=='ArMoney successful sign-in')
                     text=message.get_body(preferencelist=('plain',));html=message.get_body(preferencelist=('html',))

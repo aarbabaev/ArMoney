@@ -9,6 +9,7 @@ import concurrent.futures
 import hashlib
 import hmac
 import http.client
+import importlib.util
 import json
 import math
 import os
@@ -30,6 +31,7 @@ PRIMARY = ('app-gateway', 'auth-service', 'user-service', 'wallet-service',
            'payment-service', 'ledger-service', 'ai-assistant-service')
 SECONDARY = ('gateway-g2', 'auth-b', 'user-b', 'wallet-b', 'payment-b', 'ledger-b', 'assistant-b')
 REQUIRED = set(PRIMARY + SECONDARY + ('edge', 'sso-service', 'redis-quota', 'ledger-db', 'payment-db'))
+MANAGED_REQUIRED = {'auth-db','user-db','sso-db','sso-auth-peer','production-controller','sms-sandbox','rpc-probe','provider-email-receiver'}
 DATABASES = {'auth-service': 'auth-db', 'auth-b': 'auth-db', 'user-service': 'user-db', 'user-b': 'user-db',
              'wallet-service': 'wallet-db', 'wallet-b': 'wallet-db', 'payment-service': 'payment-db',
              'payment-b': 'payment-db', 'ledger-service': 'ledger-db', 'ledger-b': 'ledger-db'}
@@ -75,6 +77,14 @@ def scoped_complete(phase, cases):
     if phase == 'financial':
         return cases['financial-failover'] == 'PASS_SCOPED' and all(cases[name] == 'NOT_RUN' for name in CASES[1:])
     return False
+
+
+def full_complete(marker, result):
+    return (marker['capabilities'].get('managed_sso') is True
+            and result.get('managed_sso_verified') is True
+            and result.get('cancelled') is False
+            and type(result.get('cases')) is dict and set(result['cases']) == set(CASES)
+            and all(value == 'PASS' for value in result['cases'].values()))
 
 
 def owning_database_contract(service, configured, actual, containers):
@@ -147,6 +157,9 @@ def marker_contract(marker, env):
     need(all(re.fullmatch('sha256:[a-f0-9]{64}', value) for value in marker['images'].values()))
     need(set(marker['capabilities']) == {'legacy_public_financial', 'managed_sso'})
     need(marker['capabilities']['legacy_public_financial'] is True)
+    need(type(marker['capabilities']['managed_sso']) is bool)
+    if marker['capabilities']['managed_sso']:
+        need(MANAGED_REQUIRED <= set(marker['resources']['containers']))
     quota = marker['quota_bootstrap']
     need(set(quota) == {'gate_sha256', 'init_sha256', 'boot_id', 'not_before_us', 'status'})
     need(quota['status'] == 'initialized_quarantined')
@@ -214,6 +227,7 @@ class Quota:
 
 
 class Run:
+    load_private = staticmethod(load)
     def __init__(self, marker, model, credentials, metrics=None, edge=None):
         self.marker, self.model, self.credentials = marker, model, credentials
         self.started = time.monotonic()
@@ -243,6 +257,26 @@ class Run:
         need(result.returncode == 0)
         return result.stdout
 
+    def managed_edge_origins(self):
+        """Actual TLS SNI/HTTP Host matrix on the two fixed private listeners."""
+        need(self.edge_context is not None)
+        results=[]
+        for port,origin in ((443,'replica.fixture.local'),(8443,'fixture.local')):
+            for sni in ('replica.fixture.local','fixture.local'):
+                for authority in ('replica.fixture.local','fixture.local'):
+                    connection=http.client.HTTPSConnection(sni,8443,context=self.edge_context,timeout=20)
+                    try:
+                        connection.sock=self.edge_context.wrap_socket(socket.create_connection(('edge',port),timeout=20),server_hostname=sni)
+                        connection.request('GET','/v1/auth/me',headers={'Host':authority+':8443',
+                            'Authorization':'Bearer '+self.credentials['sender']['tokens'][0]})
+                        response=connection.getresponse();raw=response.read(65537);need(len(raw)<=65536)
+                        expected=200 if sni==authority==origin else 404
+                        need(response.status==expected)
+                        if expected==200:need(http_body(response.status,raw)['id']==self.credentials['sender']['identity_id'])
+                        results.append({'private_port':port,'sni':sni,'authority':authority,'status':response.status})
+                    finally:connection.close()
+        return results
+
     def docker(self, *args, data=None, timeout=30):
         return self.command(['docker', '--host', HOST, *args], data, timeout)
 
@@ -253,7 +287,7 @@ class Run:
         for service, identity in self.marker['resources']['containers'].items():
             row = json.loads(self.docker('inspect', identity))[0]
             need(row['Id'] == identity and row['Image'] == self.marker['images'][service])
-            if service in set(PRIMARY + SECONDARY + ('sso-service', 'replica-proof-probe')) and row['Image'] not in self.source_images:
+            if service in set(PRIMARY + SECONDARY + ('sso-service', 'replica-proof-probe','sso-auth-peer','production-controller','sms-sandbox','rpc-probe')) and row['Image'] not in self.source_images:
                 image = json.loads(self.docker('image', 'inspect', row['Image']))[0]
                 labels = image['Config'].get('Labels') or {}
                 need(labels.get('io.armoney.replica.source-revision') == self.marker['source_revision'])
@@ -987,6 +1021,7 @@ def main():
     parser.add_argument('--metrics', type=Path)
     parser.add_argument('--faults', type=Path)
     parser.add_argument('--edge', type=Path)
+    parser.add_argument('--managed', type=Path)
     parser.add_argument('--mode', choices=('available', 'financial', 'full'))
     parser.add_argument('--phase', choices=('preflight', 'financial', 'eligibility', 'public-quota', 'drain-origin', 'redis-faults', 'redis-capacity', 'legacy-complete', 'full'), default='full')
     args = parser.parse_args()
@@ -1013,37 +1048,53 @@ def main():
     need(not args.output.exists() and not args.output.is_symlink())
     need(args.phase == 'preflight' or args.metrics is not None)
     need(args.phase not in ('financial', 'legacy-complete', 'full') or args.edge is not None)
+    need((args.managed is not None) is (args.phase=='full'))
+    need(args.phase!='full' or marker['capabilities']['managed_sso'] is True)
+    if args.phase!='full':need(marker['capabilities']['managed_sso'] is False)
     run = Run(marker, load(args.model), load(args.sessions), None if args.metrics is None else load(args.metrics),
               None if args.edge is None else load(args.edge))
     try:
         need(run.command(['git', 'rev-parse', 'HEAD']).strip() == marker['source_revision'])
         need(not run.command(['git', 'status', '--porcelain', '--untracked-files=all']).strip())
         run.inventory()
+        if args.phase=='full':
+            spec=importlib.util.spec_from_file_location('replica_managed_witness',ROOT/'scripts/replica-managed-witness.py')
+            managed=importlib.util.module_from_spec(spec);spec.loader.exec_module(managed)
+            deadline=time.monotonic()+1200
+            live=managed.ReplicaLive(load(args.managed),run,deadline)
+            run.credentials=managed.prepare_wallets(run,live.sessions(deadline),deadline)
+            run.sessions()
+            result['managed_edge_origin_witnesses']=run.managed_edge_origins()
+            # Real historical purpose records expire normally; test them first.
+            result['purpose_witnesses']=managed.purpose_isolation(run,live,deadline)
+            result['cases']['purpose-isolation']='PASS'
+            result['managed_sso_verified']=True
+        passed='PASS' if args.phase=='full' else 'PASS_SCOPED'
         if args.phase in ('eligibility', 'legacy-complete', 'full'):
             result['eligibility_witnesses'] = run.eligibility()
-            result['cases']['replica-eligibility'] = 'PASS_SCOPED'
+            result['cases']['replica-eligibility'] = passed
         if args.phase in ('financial', 'legacy-complete', 'full'):
             result['edge_closure_witnesses'] = run.edge_closure()
             result['financial_witnesses'] = run.financial()
-            result['cases']['financial-failover'] = 'PASS_SCOPED'
+            result['cases']['financial-failover'] = passed
         if args.phase in ('public-quota', 'legacy-complete', 'full'):
             need(args.quota is not None)
             auth, assistant = run.public_quotas(load(args.quota))
             result['auth_quota_witnesses'], result['assistant_quota_witnesses'] = auth, assistant
-            result['cases']['shared-auth-quota'] = 'PASS_SCOPED'
-            result['cases']['assistant-owner-quota'] = 'PASS_SCOPED'
+            result['cases']['shared-auth-quota'] = passed
+            result['cases']['assistant-owner-quota'] = passed
         if args.phase in ('drain-origin', 'legacy-complete', 'full'):
             need(args.quota is not None and args.faults is not None)
             result['drain_origin_witnesses'] = run.drain_origin(load(args.faults), load(args.quota))
-            result['cases']['drain-and-origin'] = 'PASS_SCOPED'
+            result['cases']['drain-and-origin'] = passed
         if args.phase in ('redis-faults', 'legacy-complete', 'full'):
             need(args.quota is not None and args.faults is not None)
             result['redis_fault_witnesses'] = run.redis_faults(load(args.faults), load(args.quota))
-            result['cases']['redis-uncertainty'] = 'PASS_SCOPED'
+            result['cases']['redis-uncertainty'] = passed
         if args.phase in ('redis-capacity', 'legacy-complete', 'full'):
             need(args.quota is not None)
             result['capacity_witnesses'] = run.capacity(load(args.quota))
-            result['cases']['redis-owner-capacity'] = 'PASS_SCOPED'
+            result['cases']['redis-owner-capacity'] = passed
         # Managed purpose isolation remains separate from every available scoped case.
         result['requested_phase'] = args.phase
         result['http_sample_count'] = len(run.samples)
@@ -1057,7 +1108,9 @@ def main():
         result['elapsed_seconds'] = time.monotonic() - run.started
         result['source_archive_sha256'] = run.archive_sha256
         if args.phase == 'full':
-            raise Failed('Managed purpose-isolation proof is unavailable; full acceptance remains non-PASS')
+            need(full_complete(marker,result))
+            run.inventory()
+            result.update(verified=True,full_verified=True,scope='same_topology_managed_replicas_all_eight_runtime_cases')
         if args.phase in ('legacy-complete', 'financial'):
             need(scoped_complete(args.phase, result['cases']))
             result['scoped_verified'] = True

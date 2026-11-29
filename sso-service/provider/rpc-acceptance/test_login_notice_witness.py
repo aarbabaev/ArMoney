@@ -17,6 +17,13 @@ N=importlib.util.module_from_spec(spec);spec.loader.exec_module(N)
 OPENSSL=shutil.which('openssl') or (r'C:\Program Files\Git\usr\bin\openssl.exe' if Path(r'C:\Program Files\Git\usr\bin\openssl.exe').is_file() else None)
 
 class EvidenceTests(unittest.TestCase):
+    def test_provider_only_requires_one_fixed_recipient_and_callback(self):
+        arguments=('unused','unused','synthetic-user','synthetic-password','fixture@example.test',time.monotonic()+2)
+        for options in ({'provider_only':True},
+                {'provider_only':True,'provider_recipient':'other@example.test','provider_mailbox':lambda message:None},
+                {'provider_only':True,'provider_recipient':'fixture@example.test'},
+                {'provider_recipient':'fixture@example.test','provider_mailbox':lambda message:None}):
+            with self.subTest(options=list(options)),self.assertRaises(RuntimeError):N.SmtpSink(*arguments,**options)
     def test_closed_count_schema_rejects_untrusted_missing_extra_and_boolean_counts(self):
         good={'intent_count':2,'sent_count':1,'pending_count':0,'trusted_event_count':2}
         self.assertEqual(N.evidence(good),good)
@@ -64,6 +71,64 @@ class ProtocolTests(unittest.TestCase):
                 self.assertEqual(client.send_message(message),{})
             self.assertEqual(sink.snapshot(),{'accepted':1,'failed':False})
             self.assertNotIn('synthetic-password',repr(sink))
+    def test_provider_mailbox_ack_cannot_satisfy_login_notice_count(self):
+        spec=importlib.util.spec_from_file_location('provider_mailbox',HERE/'provider-email-witness.py')
+        provider=importlib.util.module_from_spec(spec);spec.loader.exec_module(provider)
+        mailbox=provider.Mailbox('migration@example.test')
+        with N.SmtpSink(str(self.cert),str(self.key),'synthetic-user','synthetic-password','fixture@example.test',
+                time.monotonic()+12,bind='127.0.0.1',port=0,provider_recipient='migration@example.test',provider_mailbox=mailbox.accept) as sink:
+            with self.client(sink.port) as client:
+                client.starttls(context=ssl.create_default_context(cafile=str(self.cert)));client.login('synthetic-user','synthetic-password')
+                message=EmailMessage();message['From']='bank@example.test';message['To']='migration@example.test'
+                message.set_content('https://fixture.local:8443/sso/realms/armoney/login-actions/action-token?key=synthetic-test')
+                self.assertEqual(client.send_message(message),{})
+            self.assertEqual(sink.snapshot(),{'accepted':0,'failed':False})
+            self.assertEqual(sink.provider_accepted,1)
+            self.assertEqual(len(mailbox.messages('migration@example.test')),1)
+    def test_provider_callback_rejects_login_content_wrong_purpose(self):
+        spec=importlib.util.spec_from_file_location('provider_mailbox_wrong',HERE/'provider-email-witness.py')
+        provider=importlib.util.module_from_spec(spec);spec.loader.exec_module(provider)
+        mailbox=provider.Mailbox('migration@example.test')
+        with N.SmtpSink(str(self.cert),str(self.key),'synthetic-user','synthetic-password','fixture@example.test',
+                time.monotonic()+12,bind='127.0.0.1',port=0,provider_recipient='migration@example.test',provider_mailbox=mailbox.accept) as sink:
+            with self.client(sink.port) as client:
+                client.starttls(context=ssl.create_default_context(cafile=str(self.cert)));client.login('synthetic-user','synthetic-password')
+                message=EmailMessage();message['From']='bank@example.test';message['To']='migration@example.test';message.set_content('ArMoney successful sign-in')
+                with self.assertRaises(smtplib.SMTPServerDisconnected):client.send_message(message)
+            self.assertEqual(sink.snapshot(),{'accepted':0,'failed':True})
+            self.assertEqual(sink.provider_accepted,0)
+            self.assertEqual(mailbox.messages('migration@example.test'),[])
+    def test_provider_only_actual_tls_startup_and_stock_message_zero_login_ack(self):
+        spec=importlib.util.spec_from_file_location('provider_only_positive',HERE/'provider-email-witness.py')
+        provider=importlib.util.module_from_spec(spec);spec.loader.exec_module(provider)
+        mailbox=provider.Mailbox('migration@example.test')
+        with N.SmtpSink(str(self.cert),str(self.key),'synthetic-user','synthetic-password','migration@example.test',
+                time.monotonic()+12,bind='127.0.0.1',port=0,provider_recipient='migration@example.test',
+                provider_mailbox=mailbox.accept,provider_only=True) as sink:
+            with self.client(sink.port) as client:
+                client.starttls(context=ssl.create_default_context(cafile=str(self.cert)));client.login('synthetic-user','synthetic-password')
+                message=EmailMessage();message['From']='bank@example.test';message['To']='migration@example.test'
+                message.set_content('https://fixture.local:8443/sso/realms/armoney/login-actions/action-token?key=synthetic-test')
+                self.assertEqual(client.send_message(message),{})
+            self.assertEqual(sink.snapshot(),{'accepted':0,'failed':False})
+            self.assertEqual(sink.provider_accepted,1)
+            self.assertEqual(len(mailbox.messages('migration@example.test')),1)
+    def test_provider_only_actual_tls_rejects_login_notice_purpose(self):
+        spec=importlib.util.spec_from_file_location('provider_only_negative',HERE/'provider-email-witness.py')
+        provider=importlib.util.module_from_spec(spec);spec.loader.exec_module(provider)
+        mailbox=provider.Mailbox('migration@example.test')
+        with N.SmtpSink(str(self.cert),str(self.key),'synthetic-user','synthetic-password','migration@example.test',
+                time.monotonic()+12,bind='127.0.0.1',port=0,provider_recipient='migration@example.test',
+                provider_mailbox=mailbox.accept,provider_only=True) as sink:
+            with self.client(sink.port) as client:
+                client.starttls(context=ssl.create_default_context(cafile=str(self.cert)));client.login('synthetic-user','synthetic-password')
+                message=EmailMessage();message['From']='bank@example.test';message['To']='migration@example.test';message['Subject']='ArMoney successful sign-in'
+                message.set_content('ArMoney successful sign-in at 2030-01-01T00:00:00Z (UTC).')
+                message.add_alternative('<html>ArMoney successful sign-in at 2030-01-01T00:00:00Z (UTC).</html>',subtype='html')
+                with self.assertRaises(smtplib.SMTPServerDisconnected):client.send_message(message)
+            self.assertEqual(sink.snapshot(),{'accepted':0,'failed':True})
+            self.assertEqual(sink.provider_accepted,0)
+            self.assertEqual(mailbox.messages('migration@example.test'),[])
     def test_plaintext_auth_is_rejected_before_credential_or_delivery(self):
         with self.sink() as sink:
             with socket.create_connection(('127.0.0.1',sink.port),timeout=3) as client:

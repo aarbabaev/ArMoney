@@ -218,6 +218,18 @@ existing production-provider fixture's v2 capability contract and is never
 included in normal service artifacts or production edge routes. Its response
 contains bounded counters and binding assertions, not personal data or tokens.
 
+Before starting the bounded historical Auth attempt, the provider-email
+preflight starts with an unverified provider account, requests stock
+`VERIFY_EMAIL` delivery and follows the signed link through the fixed fixture
+issuer. Read-only provider state must then show the same subject and email as
+verified. Administrator updates never set that flag. The normal fixture keeps
+provider mail separate from login-notice acknowledgements; Full uses a private,
+authenticated TLS mailbox with one immutable recipient and bounded RAM storage.
+Keycloak's runtime-only `KC_TRUSTSTORE_PATHS` points to the injected public PEM
+CA with its default hostname verification policy. Preparation mode does not
+reference a certificate that has not yet been injected. Source and loopback
+checks do not establish actual Keycloak delivery or verification.
+
 ## Explicit remaining cases
 
 The staged historical witness stops at DECISION and does not establish complete

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Root-owned disposable replica proof. Legacy Auth capability only; no SSO claim.
+"""Root-owned disposable replica proof with explicit legacy and managed modes.
 
 Financial assertions and guarded clearing SQL belong exclusively to the independent
 replicated-runtime acceptance module. Missing full cases always remain non-PASS.
@@ -308,6 +308,42 @@ def build_images(directory, revision, archive_sha, nonce, source_context):
         need(labels.get('io.armoney.replica.source-revision') == revision and labels.get('io.armoney.replica.source-archive-sha256') == archive_sha)
     return images,probe_provenance(images['probe'],directory,nonce)
 
+def build_managed_images(directory, revision, archive_sha, nonce, images):
+    """Real test controller and typed peer; never embed fixtures into AuthMain."""
+    command(['bash','./gradlew','--no-daemon','--console=plain','--max-workers=1',
+             ':sms-sandbox:installDist',':auth-service:compileTestJava'],timeout=3600)
+    command(['bash','./gradlew','-p','sso-service/provider/rpc-acceptance','--no-daemon',
+             '--console=plain','--max-workers=1','check','installDist'],timeout=1800)
+    source(revision)
+    contexts={}
+    sms=directory/'managed-sms-image';sms.mkdir()
+    copy_tree(ROOT/'sms-sandbox/build/install/sms-sandbox',sms/'service')
+    shutil.copyfile(ROOT/'infra/runtime/java-security.properties',sms/'java-security.properties')
+    (sms/'Dockerfile').write_text('FROM '+PINS['jre']+'\nWORKDIR /opt/service\nCOPY --chown=1000:1000 service/ ./\nRUN mv bin/sms-sandbox bin/start-service\nCOPY java-security.properties ./\nENV JAVA_TOOL_OPTIONS="-Djava.security.properties=/opt/service/java-security.properties"\nUSER 1000:1000\nENTRYPOINT ["/opt/service/bin/start-service"]\n')
+    contexts['SMS']=(sms,None,True)
+    controller=directory/'managed-controller-image'
+    classes=controller/'classes/com/arman/bank/authservice/infrastructure';classes.mkdir(parents=True)
+    built=ROOT/'auth-service/build/classes/java/test/com/arman/bank/authservice/infrastructure'
+    families=('Main','Controller','Delivery','Evidence','Policy','Transport','Migration')
+    for family in families:need((built/('ProductionProviderAcceptance'+family+'.class')).is_file())
+    for path in built.glob('ProductionProviderAcceptance*.class'):
+        if re.fullmatch(r'ProductionProviderAcceptance(Main|Controller|Delivery|Evidence|Policy|Transport|Migration)(\$[^/]+)?\.class',path.name):
+            need(not path.is_symlink() and path.stat().st_nlink==1);shutil.copyfile(path,classes/path.name)
+    copy_tree(ROOT/'auth-service/build/install/auth-service/lib',controller/'lib')
+    shutil.copyfile(ROOT/'infra/runtime/java-security.properties',controller/'java-security.properties')
+    (controller/'Dockerfile').write_text('FROM '+PINS['jre']+'\nWORKDIR /opt/acceptance\nCOPY --chown=1000:1000 classes/ ./classes/\nCOPY --chown=1000:1000 lib/ ./lib/\nCOPY java-security.properties ./\nUSER 1000:1000\nENTRYPOINT ["java","-Djava.security.properties=/opt/acceptance/java-security.properties","-cp","/opt/acceptance/classes:/opt/acceptance/lib/*","com.arman.bank.authservice.infrastructure.ProductionProviderAcceptanceMain"]\n')
+    contexts['CONTROLLER']=(controller,None,True)
+    contexts['DRIVER']=(ROOT,ROOT/'sso-service/provider/rpc-acceptance/Dockerfile',False)
+    mapped={'AUTH':images['auth-service'],'USER':images['user-service'],'GATEWAY':images['app-gateway'],'SSO':images['sso']}
+    for role,(context,file,offline) in contexts.items():
+        source(revision);tag='armoney-replica-proof/managed-'+role.lower()+':'+nonce
+        args=['build','--pull=false','--label','io.armoney.replica.source-revision='+revision,
+              '--label','io.armoney.replica.source-archive-sha256='+archive_sha,'--tag',tag]
+        if offline:args+=['--network=none']
+        if file:args+=['--file',str(file)]
+        docker(*args,str(context),timeout=1800);mapped[role]=image(tag)['Id']
+    return mapped
+
 class OwnedRuntime:
     def __init__(self, project, nonce, path, revision, daemon):
         self.project, self.nonce, self.path, self.revision, self.daemon = project, nonce, path, revision, daemon
@@ -416,6 +452,45 @@ class OwnedRuntime:
         need(set(self.ids)==set(self.model['services']))
         return {'containers':dict(self.ids),'volumes':dict(self.volumes),'networks':dict(self.networks)}
 
+    def configure_managed_phases(self, phases):
+        need(not hasattr(self,'managed_phases'))
+        names=('historical','managed_sender','managed_recipient','migration_delivery','decision_primary')
+        need(set(phases)==set(names))
+        need(set(phases['historical'])=={'auth-service','auth-b'})
+        for phase in names[1:-1]:need(set(phases[phase])=={'auth-service','auth-b','production-controller'})
+        need(set(phases['decision_primary'])=={'auth-service'})
+        self.managed_phases=json.loads(json.dumps(phases));self.managed_phase='historical';self.phase_evidence=[]
+        self.managed_sealed=False
+
+    def transition_managed_phase(self, phase):
+        """Exact fenced pre-seal replacements, preserving images, mounts and DBs."""
+        need(not self.managed_sealed)
+        order=('historical','managed_sender','managed_recipient','migration_delivery','decision_primary')
+        need(phase in order and order.index(phase)==order.index(self.managed_phase)+1)
+        self.inventory();before_volumes=dict(self.volumes);before_networks=dict(self.networks)
+        expected=self.managed_phases[phase];roles=tuple(expected)
+        retired={role:self.ids[role] for role in roles}
+        self.dc('stop','--timeout','35',*roles,timeout=90)
+        self.dc('rm','--force',*roles,timeout=60)
+        actual=set(docker('ps','-aq','--filter','label=com.docker.compose.project='+self.project).split())
+        need(not set(retired.values())&actual)
+        for role in roles:
+            self.ids.pop(role)
+            self.model['services'][role]['environment']=expected[role]
+        validate_database_scopes(self.model)
+        self.path.write_text(json.dumps(self.model));self.hash=hashlib.sha256(self.path.read_bytes()).hexdigest()
+        self.dc('create',*roles);self.inventory()
+        need(self.volumes==before_volumes and self.networks==before_networks)
+        replacements={role:self.ids[role] for role in roles}
+        need(not set(retired.values())&set(replacements.values()))
+        self.dc('start',*roles)
+        self.phase_evidence.append({'phase':phase,'model_sha256':self.hash,'retired_ids':retired,'replacement_ids':replacements})
+        self.managed_phase=phase
+
+    def seal_managed(self):
+        need(self.managed_phase=='decision_primary' and len(self.phase_evidence)==4 and not self.managed_sealed)
+        self.inventory();self.managed_sealed=True
+
     def add_fault_helpers(self, image_id):
         self.inventory();need(hashlib.sha256(self.path.read_bytes()).hexdigest()==self.hash)
         for role,target in (('fault-gateway','app-gateway'),('fault-assistant','ai-assistant-service')):
@@ -470,11 +545,16 @@ def quota_extension(directory):
     private(admin/'password',admin_password)
     return path, copied
 
-def prepare_model(directory,revision,images,pinned,nonce,kafka_network):
+def prepare_model(directory,revision,images,pinned,nonce,kafka_network,managed_images=None,archive_sha=None):
     # Render complete selected source model privately before applying the frozen renderer.
     rpc=directory/'rpc'; quota=directory/'quota'
     private_step('GENERATE_RPC')
-    command(['bash','infra/replicated-runtime/generate-rpc-credentials.sh',str(rpc)],timeout=240)
+    if managed_images is None:
+        command(['bash','infra/replicated-runtime/generate-rpc-credentials.sh',str(rpc)],timeout=240)
+    else:
+        config=private(directory/'replica-pki.properties',''.join(key+'='+secrets.token_hex(32)+'\n' for key in ('ca_password','store_password','trust_password')))
+        command([str(Path(os.environ['JAVA_HOME'])/'bin/java'),'-cp',str(ROOT/'sso-service/provider/rpc-acceptance/build/install/armoney-sso-rpc-acceptance/lib/*'),
+                 'com.arman.bank.sso.acceptance.ReplicaFixtureKeyStores',str(config),str(rpc)],timeout=250)
     private_step('GENERATE_QUOTA')
     command(['bash','infra/replicated-runtime/generate-quota-credentials.sh',str(quota)],timeout=240)
     private_step('SELECT_INPUTS')
@@ -507,12 +587,17 @@ def prepare_model(directory,revision,images,pinned,nonce,kafka_network):
     for role in JAVA:
         environment=model['services'][role]['environment']; environment['EMAIL_DELIVERY_ENABLED']='false'; environment['TRANSACTION_SMS_ENABLED']='false'
         if role in ('app-gateway','wallet-service'):environment['INTERNAL_METRICS_KEY']=env['INTERNAL_METRICS_KEY']
-        if role=='auth-service':
+        if role=='auth-service' and managed_images is None:
             for key in tuple(environment):
                 if key.startswith(('SSO_','REGISTRATION_','LOGIN_PROOF_')): environment.pop(key)
     assistant=model['services']['ai-assistant-service']['environment']
     assistant.pop('INTERNAL_AUTH_KEY',None); assistant.pop('OPENAI_API_KEY',None)
     assistant['ASSISTANT_FIXTURE_MODE']='synthetic-provider-only'
+    profile=None
+    if managed_images is not None:
+        profile=module(ROOT/'sso-service/provider/rpc-acceptance/replica-managed-profile.py','replica_managed_profile').build_profile(
+            model,directory,managed_images,revision,archive_sha,rpc)
+        model=profile.model
     base=private(directory/'base.json',model)
     rendered=directory/'replicated.json'
     private_step('RENDER_REPLICAS')
@@ -520,6 +605,21 @@ def prepare_model(directory,revision,images,pinned,nonce,kafka_network):
     command([sys.executable,'-B','scripts/render-replicated-runtime.py','--input',str(base),'--output',str(rendered),'--credentials',str(rpc),
              '--quota-credentials',str(quota),'--pair-keys',str(pair_path),'--source-revision',revision,'--edge-variant','Caddyfile'])
     model=json.loads(rendered.read_text())
+    if profile is not None:
+        need(model['services']['provider-email-receiver']['image']==PINS['python'])
+        model['services']['provider-email-receiver']['image']=pinned['python']
+        # The frozen renderer clones normal service plumbing. Apply only phase
+        # selection on top of those exact expected complete replica environments.
+        model['services']['edge']['volumes']=[v for v in model['services']['edge']['volumes'] if v['target']!='/etc/caddy/Caddyfile']
+        model['services']['edge']['volumes'].append(bind(profile.edge['config'],'/etc/caddy/Caddyfile'))
+        for role in ('auth-service','auth-b'):
+            for phase in profile.phase_environments.values():
+                if role in phase:
+                    # Preserve all actual service dependencies/pools added by rendering.
+                    phase[role]={**model['services'][role]['environment'],**phase[role]}
+        # The initial admitted phase is explicitly historical on both Auth nodes.
+        for role,environment in profile.phase_environments['historical'].items():
+            model['services'][role]['environment']=environment
     private_step('EXTEND_QUOTA');acl,observer=quota_extension(directory)
     model['services']['redis-quota']['image']=pinned['redis']
     for mount in model['services']['redis-quota']['volumes']:
@@ -550,9 +650,23 @@ def prepare_model(directory,revision,images,pinned,nonce,kafka_network):
     for kind in ('networks','volumes'):
         for key,value in model.get(kind,{}).items():
             if not value.get('external'): value['name']=project+'_'+key
-    return model,env,observer
+    if profile is not None:
+        # Bind file readers only; the CA private directory is never a runtime mount.
+        readers=directory/'runtime-readers';readers.mkdir(mode=0o700)
+        root_inputs={str(profile.inputs['ca_file']),str(profile.inputs['provider_email'])}
+        for row in model['services'].values():
+            if row.get('user')=='1000:1000':
+                for mount in row.get('volumes',[]):
+                    path=Path(mount.get('source',''))
+                    if mount.get('type')=='bind' and directory in path.parents and path.is_file():
+                        if str(path) in root_inputs:
+                            copied=readers/path.name
+                            if not copied.exists():shutil.copyfile(path,copied);copied.chmod(0o600);os.chown(copied,1000,1000)
+                            mount['source']=str(copied)
+                        else:os.chown(path,1000,1000)
+    return model,env,observer,profile
 
-def tool(runtime, image_id, args, mounts, networks=('bank',), environment=None, timeout=180, allow_failure=False):
+def tool(runtime, image_id, args, mounts, networks=('bank',), environment=None, timeout=180, allow_failure=False, barrier=None):
     """Create, inspect and only then start a bounded one-shot owned helper."""
     runtime.inventory()
     name=runtime.project+'-tool-'+uuid.uuid4().hex
@@ -576,7 +690,18 @@ def tool(runtime, image_id, args, mounts, networks=('bank',), environment=None, 
         actual=[m for m in row['Mounts'] if m['Type']!='tmpfs']; need(len(actual)==len(mounts))
         for mount in actual: need(mount['Type']=='bind' and (Path(mount['Source']),mount['Destination'],not mount['RW']) in [(Path(a),b,c) for a,b,c in mounts])
         # Docker wait/start can return a nonzero child code; keep raw diagnostics private.
-        result=subprocess.run(['docker','--host',HOST,'start','-a',identity],capture_output=True,text=True,timeout=timeout)
+        if barrier is None:
+            result=subprocess.run(['docker','--host',HOST,'start','-a',identity],capture_output=True,text=True,timeout=timeout)
+        else:
+            began=time.monotonic()
+            with subprocess.Popen(['docker','--host',HOST,'start','-a',identity],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True) as child:
+                try:
+                    barrier(child,began+timeout)
+                    stdout,stderr=child.communicate(timeout=max(.1,timeout-(time.monotonic()-began)))
+                    result=subprocess.CompletedProcess(child.args,child.returncode,stdout,stderr)
+                except BaseException:
+                    child.kill();child.communicate(timeout=10)
+                    raise
         state=json.loads(docker('inspect',identity))[0]['State']
         need(not state['Running'])
         if not allow_failure: need(result.returncode==0 and state['ExitCode']==0)
@@ -625,6 +750,67 @@ def public_setup(sessions):
     need(set(result)=={'sender','recipient'})
     Path(sessions).write_text(json.dumps(result));Path(sessions).chmod(0o600)
 
+def managed_mounts(profile):
+    inputs=profile.inputs
+    paths=[*inputs['acceptance'].values(),inputs['provision'],inputs['control_key'],inputs['ca_file'],inputs['provider_email'],str(Path(inputs['provision']).parent/'profile.json')]
+    return [(ROOT,str(ROOT),True)]+[(Path(path),str(path),True) for path in dict.fromkeys(paths)]
+
+def managed_ready(runtime,probe,role,environment,mounts):
+    need(role in ('auth-service','auth-b','production-controller','sso-service','sso-auth-peer','sms-sandbox'))
+    path='/sso/realms/master' if role=='sso-service' else '/health/ready' if role=='sms-sandbox' else '/ready'
+    # Actual AuthMain and controller expose /ready; peer readiness is gRPC-only.
+    need(role!='sso-auth-peer')
+    port=8092 if role=='production-controller' else 8080
+    script=("import time,urllib.request\nu=urllib.request.build_opener(urllib.request.ProxyHandler({}))\nend=time.monotonic()+150\nwhile True:\n try:\n  r=u.open("+repr('http://'+role+':'+str(port)+path)+",timeout=2);ok=r.status==200;r.close()\n  if ok:break\n except Exception:pass\n if time.monotonic()>end:raise SystemExit(1)\n time.sleep(.5)\n")
+    if role=='production-controller':
+        script="import socket,time\nend=time.monotonic()+150\nwhile True:\n try:\n  s=socket.create_connection(('production-controller',8092),timeout=2);s.close();break\n except OSError:\n  if time.monotonic()>end:raise SystemExit(1)\n  time.sleep(.5)\n"
+    tool(runtime,probe,('python3','-B','-c',script),mounts,environment=environment,timeout=170)
+
+def prepare_managed_authority(runtime,profile,images,directory,helper_env):
+    """Same DBs, real historical APIs/registration OTPs/DECISION; no funding."""
+    mounts=managed_mounts(profile);profile_path=Path(profile.inputs['provision']).parent/'profile.json'
+    def phase(name,original=None,barrier=None):
+        args=['python3','-B',str(ROOT/'scripts/replica-managed-witness.py'),'--profile',str(profile_path),'--phase',name]
+        current=list(mounts)
+        if original is not None:args+=['--original',str(original)];current.append((original,str(original),True))
+        callback=None
+        if barrier is not None:
+            args+=['--barrier',str(barrier)];current.append((barrier,str(barrier),False))
+            def callback(child,deadline):
+                request=barrier/'request.json'
+                while not request.exists():
+                    need(child.poll() is None and time.monotonic()<deadline);time.sleep(.1)
+                need(json.loads(private_input(request).read_text())=={'phase':'decision_primary','delivery':'closed'})
+                runtime.transition_managed_phase('decision_primary')
+                managed_ready(runtime,images['probe'],'auth-service',helper_env,mounts)
+                private(barrier/'ack.json',{'phase':'decision_primary','ready':True})
+        _,raw=tool(runtime,images['probe'],args,current,environment=helper_env,timeout=360,barrier=callback)
+        need(len(raw)<=131072);return json.loads(raw)
+    historical=private(directory/'historical-context.json',phase('historical'))
+    need('original_session' not in json.loads(historical.read_text()))
+    # Provider realm provisioning creates no banking grants or bank sessions.
+    # The actual provisioner runs inside the admitted network helper.
+    script=('import importlib.util,json; s=importlib.util.spec_from_file_location("provision",'+repr(str(ROOT/'scripts/provision-production-provider-fixture.py'))+');m=importlib.util.module_from_spec(s);s.loader.exec_module(m);c=m.configuration(open('+repr(profile.inputs['provision'])+',"rb").read());r=m.Provisioner(m.Transport()).run(c);assert r["status"]=="configured"')
+    tool(runtime,images['probe'],('python3','-B','-c',script),mounts,environment=helper_env,timeout=180)
+    runtime.transition_managed_phase('managed_sender')
+    for role in ('auth-service','auth-b','production-controller'):managed_ready(runtime,images['probe'],role,helper_env,mounts)
+    runtime.dc('start','rpc-probe')
+    runtime.inventory()
+    code=docker('wait',runtime.ids['rpc-probe'],timeout=60).strip();need(code=='0')
+    state=json.loads(docker('inspect',runtime.ids['rpc-probe']))[0]['State']
+    need(not state['Running'] and state['ExitCode']==0)
+    need(phase('enroll_sender')=={'state':'genuine_registration_complete'})
+    runtime.transition_managed_phase('managed_recipient')
+    for role in ('auth-service','auth-b','production-controller'):managed_ready(runtime,images['probe'],role,helper_env,mounts)
+    need(phase('enroll_recipient')=={'state':'genuine_registration_complete'})
+    runtime.transition_managed_phase('migration_delivery')
+    for role in ('auth-service','auth-b','production-controller'):managed_ready(runtime,images['probe'],role,helper_env,mounts)
+    barrier=directory/'decision-barrier';barrier.mkdir(mode=0o700)
+    purpose=directory/'purpose-context.json';private_input(purpose)
+    purpose.write_text(json.dumps(phase('migration',historical,barrier)))
+    runtime.seal_managed()
+    return purpose
+
 def quota_time(path):
     qa=module(ROOT/'scripts/replicated-runtime-acceptance.py','replica_quota_observer')
     config=qa.load(Path(path));connection=qa.Quota(config)
@@ -641,12 +827,15 @@ def acceptance_receipt(value,mode,revision,archive_sha):
     need(mode in ('full','available','financial') and type(value) is dict)
     need(value.get('schema_version')==1 and type(value['schema_version']) is int and value.get('mode')==mode)
     need(value.get('source_revision')==revision and value.get('source_archive_sha256')==archive_sha and value.get('cancelled') is False)
-    need(value.get('whole_issue_34_verified') is False and value.get('managed_sso_verified') is False)
+    need(value.get('whole_issue_34_verified') is False)
     required=list(CASES if mode=='full' else CASES[:-1] if mode=='available' else ('financial-failover',))
     need(value.get('required_cases')==required)
     if mode=='full':
-        need(complete_report(value) and value.get('full_verified') is True)
-        return {'result':'passed','verified':True,'full_verified':True,'scoped_verified':False,'legacy_scope_verified':False,'required_cases':required,'scope':value.get('scope')}
+        need(complete_report(value) and value.get('full_verified') is True and value.get('managed_sso_verified') is True)
+        need(value.get('scope')=='same_topology_managed_replicas_all_eight_runtime_cases')
+        need(value.get('scoped_verified') is False and value.get('legacy_scope_verified') is False)
+        return {'result':'passed','verified':True,'full_verified':True,'managed_sso_verified':True,'scoped_verified':False,'legacy_scope_verified':False,'required_cases':required,'scope':value['scope']}
+    need(value.get('managed_sso_verified') is False)
     need(value.get('verified') is False and value.get('full_verified') is False and value.get('scoped_verified') is True)
     need(value.get('legacy_scope_verified') is (mode=='available'))
     need(value.get('scope')==('available_legacy_financial_and_admission' if mode=='available' else 'legacy_public_financial_replicas'))
@@ -693,6 +882,7 @@ def main():
         context=directory/'source';context.mkdir();safe_extract(archive,context)
         stage='BUILD_NORMAL_IMAGES'
         images,package_provenance=build_images(directory,revision,report['source_archive_sha256'],nonce,context)
+        managed_images=build_managed_images(directory,revision,report['source_archive_sha256'],nonce,images) if mode=='full' else None
         report['artifact_attestation']={'version':1,'source_revision':revision,'source_archive_sha256':report['source_archive_sha256'],'roles':images}
         report['probe_package_provenance']=package_provenance
         report['normal_publish_fixture_absent']=True
@@ -710,7 +900,7 @@ def main():
             for file in ('keystore.p12','truststore.p12','password'):
                 shutil.copyfile(kafka.secrets/principal/file,target/file);(target/file).chmod(0o600);os.chown(target/file,1000,1000)
         stage='PRIVATE_RENDER'
-        model,env,observer=prepare_model(directory,revision,images,pinned,nonce,kafka.project+'_kafka')
+        model,env,observer,profile=prepare_model(directory,revision,images,pinned,nonce,kafka.project+'_kafka',managed_images,report['source_archive_sha256'])
         project_path=directory/'runtime.json'
         marker_path=private(directory/'marker.json',{})
         sessions=private(directory/'sessions.json',{})
@@ -719,6 +909,12 @@ def main():
         metrics_json=private(directory/'metrics.json',{'key':env['INTERNAL_METRICS_KEY']})
         edge_ca=private(directory/'edge-root.crt','')
         edge_json=private(directory/'edge.json',edge_contract(edge_ca))
+        managed_json=None
+        if profile is not None:
+            private(directory/'purpose-context.json',{})
+            managed_json=private(directory/'managed-probe.json',{'sender':profile.inputs['acceptance']['sender'],
+                'recipient':profile.inputs['acceptance']['recipient'],'control_key':profile.inputs['control_key'],
+                'purpose':str(directory/'purpose-context.json')})
         admin=directory/'admin'
         faults_json=private(directory/'faults.json',{'admin':{'host':'redis-quota','port':6379,'ca':str(admin/'ca.crt'),'cert':str(admin/'certificate.crt'),
             'key':str(admin/'key.pem'),'username':'replica-proof-admin','password_file':str(admin/'password')},'gateways_helper':'fault-gateway','assistant_helper':'fault-assistant'})
@@ -733,9 +929,14 @@ def main():
                           bind(output,str(output),False),bind(Path('/run/inner-docker/docker.sock'),HOST.removeprefix('unix://'),False)]+
                          [bind(observer/file,str(observer/file)) for file in ('ca.crt','certificate.crt','key.pem','password')]+
                          [bind(admin/file,str(admin/file)) for file in ('ca.crt','certificate.crt','key.pem','password')]}
+        if profile is not None:
+            probe['command']+=['--managed',str(managed_json)]
+            probe['volumes'] += [bind(managed_json,str(managed_json)),bind(directory/'purpose-context.json',str(directory/'purpose-context.json'))]
+            probe['volumes'] += [bind(a,b) for a,b,readonly in managed_mounts(profile) if a!=ROOT]
         model['services']['replica-proof-probe']=probe
         private(project_path,model)
         runtime=OwnedRuntime(project,nonce,project_path,revision,daemon)
+        if profile is not None:runtime.configure_managed_phases(profile.phase_environments)
         stage='CREATE_RUNTIME'
         runtime.dc('create');resources=runtime.resources()
         report['custody']={'project':project,'daemon_id':daemon,'resources':resources,'kafka_project':kafka.project}
@@ -743,7 +944,7 @@ def main():
         sso=json.loads(docker('inspect',runtime.ids['sso-service']))[0]
         need(sso['State']['Status']=='created');report['sso_state']='created'
         stage='DATABASES_AND_QUOTA'
-        dbs=[name for name in model['services'] if name.endswith('-db') and name!='sso-db']
+        dbs=[name for name in model['services'] if name.endswith('-db') and (name!='sso-db' or profile is not None)]
         runtime.dc('start',*dbs,'redis-quota')
         deadline=time.monotonic()+180
         while True:
@@ -773,19 +974,37 @@ def main():
         for args in (('operator','migrate'),('operator','stage','/policies/demo.json'),('operator','activate','demo-main-112b01d-ft-v1')):
             tool(runtime,images['normal-assistant'],('dotnet','/app/Assistant.dll',*args),[(corpus/file,'/policies/'+file,True) for file in ('demo.json','demo.md')],networks=('assistant-data',),environment=operator_env)
         stage='CADDY_VALIDATE'
-        tool(runtime,pinned['edge'],('caddy','validate','--config','/etc/caddy/Caddyfile'),[(ROOT/'infra/replicated-runtime/Caddyfile','/etc/caddy/Caddyfile',True)],environment=private(directory/'edge.env','ARMONEY_HOST=replica.fixture.local\n'))
+        caddy_mounts=[(ROOT/'infra/replicated-runtime/Caddyfile','/etc/caddy/Caddyfile',True)] if profile is None else [
+            (Path(profile.edge['config']),'/etc/caddy/Caddyfile',True),(Path(profile.edge['certificate']),'/run/replica-managed/edge.crt',True),
+            (Path(profile.edge['private_key']),'/run/replica-managed/edge.key',True)]
+        tool(runtime,pinned['edge'],('caddy','validate','--config','/etc/caddy/Caddyfile'),caddy_mounts,environment=private(directory/'edge.env','ARMONEY_HOST=replica.fixture.local\n'))
         stage='START_LEGACY_REPLICAS'
-        apps=[name for name in model['services'] if name not in (*dbs,'sso-db','sso-service','redis-quota','replica-proof-probe')]
+        excluded=(*dbs,'sso-db','sso-service','redis-quota','replica-proof-probe','production-controller','rpc-probe')
+        apps=[name for name in model['services'] if name not in excluded]
+        if profile is not None:
+            runtime.dc('start','sso-service')
+            managed_ready(runtime,images['probe'],'sso-service',helper_env,managed_mounts(profile))
+            report['sso_state']='started'
         runtime.dc('start',*apps)
-        health=private(directory/'health.py',"import time,urllib.request\nend=time.monotonic()+180\nfor role in "+repr([name for name in apps if name!='edge'])+":\n while True:\n  try:\n   assert urllib.request.urlopen('http://'+role+':8080/health/ready',timeout=3).status==200\n   break\n  except Exception:\n   if time.monotonic()>end:raise SystemExit(1)\n   time.sleep(1)\n")
+        health=private(directory/'health.py',"import time,urllib.request\nend=time.monotonic()+180\nfor role in "+repr([name for name in apps if name not in ('edge','sso-auth-peer','provider-email-receiver')])+":\n while True:\n  try:\n   assert urllib.request.urlopen('http://'+role+':8080/health/ready',timeout=3).status==200\n   break\n  except Exception:\n   if time.monotonic()>end:raise SystemExit(1)\n   time.sleep(1)\n")
         tool(runtime,images['probe'],('python3','-B','/health.py'),[(health,'/health.py',True)],timeout=210)
         stage='PIN_EDGE_PUBLIC_CA'
-        copy_edge_public_ca(runtime,edge_ca)
+        if profile is None:copy_edge_public_ca(runtime,edge_ca)
+        else:
+            private_input(profile.edge['ca_file']);edge_ca.write_bytes(Path(profile.edge['ca_file']).read_bytes())
         stage='PREPARE_BOUND_NETWORK_FAULTS'
         runtime.add_fault_helpers(pinned['netadmin']);model=runtime.model
         runtime.dc('start','fault-gateway','fault-assistant')
         stage='REAL_PUBLIC_SESSIONS'
-        tool(runtime,images['probe'],('python3','-B',str(ROOT/'scripts/prepare-replica-process.py'),'--public-setup',str(sessions)),probe_mounts(directory)+[(sessions,str(sessions),False)],environment=helper_env,timeout=240)
+        if profile is None:
+            tool(runtime,images['probe'],('python3','-B',str(ROOT/'scripts/prepare-replica-process.py'),'--public-setup',str(sessions)),probe_mounts(directory)+[(sessions,str(sessions),False)],environment=helper_env,timeout=240)
+        else:
+            stage='GENUINE_MANAGED_AUTHORITY'
+            prepare_managed_authority(runtime,profile,images,directory,helper_env)
+            model=runtime.model
+            report['managed_phase_evidence']=runtime.phase_evidence
+            report['capabilities']['managed_sso']=True
+            report['sso_state']='genuine_authority_prepared'
         setup_minute=current_minute();deadline=time.monotonic()+75
         while current_minute()<=setup_minute:need(time.monotonic()<deadline);time.sleep(1)
         resources=runtime.resources()
@@ -833,7 +1052,7 @@ def main():
         result.write_text(json.dumps(report))
         print('Sanitized legacy replica proof report: '+str(result))
     need(report['result']==('passed' if mode=='full' else 'passed_scoped') and report['cleanup_verified'])
-    print(('PASS' if mode=='full' else 'PASS_SCOPED')+': '+mode+' replica evidence; managed SSO, whole issue and GitHub CI remain separate')
+    print(('PASS' if mode=='full' else 'PASS_SCOPED')+': '+mode+' replica runtime evidence; whole issue delivery and GitHub CI remain separate')
 
 if __name__=='__main__':
     try:

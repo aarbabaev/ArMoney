@@ -9,6 +9,38 @@ ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('migration_runtime',ROOT/'sso-service/provider/rpc-acceptance/runtime-cases.py')
 R=importlib.util.module_from_spec(spec);spec.loader.exec_module(R)
 class PortsTests(unittest.TestCase):
+ def test_stock_verification_ports_never_write_verified_flag(self):
+  from types import SimpleNamespace
+  subject='10000000-0000-0000-0000-000000000001'
+  target={'username':'+971501234568','email':'migration@fixture.test','password':'synthetic-password',
+      'first_name':'Synthetic','last_name':'Owner'}
+  calls=[];query_count=0
+  def call(method,path,expected,body=None,**kwargs):
+   nonlocal query_count
+   calls.append((method,path,expected,body,kwargs))
+   if path.endswith('/token'):return {'access_token':'private-synthetic-token'}
+   if '?username=' in path:
+    query_count+=1;return [] if query_count==1 else [{'id':subject}]
+   if method=='GET' and path.endswith(subject):return dict(target,id=subject,enabled=True,emailVerified=False)
+   return None
+  admin=Mock();admin.call.side_effect=call
+  provision=SimpleNamespace(BASE='/sso',REALM='/sso/admin/realms/armoney',
+      configuration=lambda raw:{'admin_username':'synthetic','admin_password':'private'},
+      Provisioner=lambda transport:admin,Transport=lambda:None,canonical_id=lambda value:value)
+  fake_spec=Mock();fake_spec.loader.exec_module=Mock()
+  mailbox=Mock();smtp={'smtp_username':'synthetic','smtp_password':'private-synthetic'}
+  with patch.object(R.importlib.util,'spec_from_file_location',return_value=fake_spec),\
+       patch.object(R.importlib.util,'module_from_spec',return_value=provision),\
+       patch.object(R.C,'read_private',return_value=b'{}'),patch.object(R.C,'Wire',return_value=Mock()):
+   ports=R.initialize_migration_provider(target,time.monotonic()+5,mailbox,smtp)
+   self.assertFalse(ports.provider_email_verified())
+   ports.trigger_verify_email()
+  writes=[item for item in calls if item[0] in ('POST','PUT')]
+  self.assertFalse(any(type(item[3]) is dict and item[3].get('emailVerified') is True for item in writes))
+  realm=[item for item in writes if item[1]=='/sso/admin/realms/armoney'][0][3]['smtpServer']
+  self.assertEqual((realm['host'],realm['starttls'],realm['ssl']),('sandbox.smtp.mailtrap.io','true','false'))
+  self.assertEqual(writes[-1][3],['VERIFY_EMAIL'])
+  self.assertTrue(writes[-1][1].endswith('/execute-actions-email'))
  def ports(self):
   wire=Mock();wire.data={'origin':'https://fixture.local:8443','username':'+971501234568'}
   return R.MigrationPorts(wire,time.monotonic()+10)

@@ -18,6 +18,66 @@ spec=importlib.util.spec_from_file_location('replica_builder',ROOT/'scripts/prep
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 
 class ReplicaBuilder(unittest.TestCase):
+    def test_full_receipt_requires_managed_all_eight_and_keeps_delivery_unverified(self):
+        value=dict(schema_version=1,mode='full',source_revision='a'*40,source_archive_sha256='b'*64,
+            cancelled=False,whole_issue_34_verified=False,managed_sso_verified=True,
+            required_cases=list(m.CASES),verified=True,full_verified=True,scoped_verified=False,legacy_scope_verified=False,
+            scope='same_topology_managed_replicas_all_eight_runtime_cases',cases={case:'PASS' for case in m.CASES})
+        self.assertTrue(m.acceptance_receipt(value,'full','a'*40,'b'*64)['full_verified'])
+        for key,changed in (('managed_sso_verified',False),('whole_issue_34_verified',True),('scope','separate_sso_stack'),('cancelled',True)):
+            with self.subTest(key=key),self.assertRaises(RuntimeError):
+                m.acceptance_receipt(dict(value,**{key:changed}),'full','a'*40,'b'*64)
+        for case in m.CASES:
+            invalid=copy.deepcopy(value);invalid['cases'][case]='PASS_SCOPED'
+            with self.subTest(case=case),self.assertRaises(RuntimeError):m.acceptance_receipt(invalid,'full','a'*40,'b'*64)
+
+    def phase_runtime(self,directory):
+        runtime=m.OwnedRuntime.__new__(m.OwnedRuntime)
+        runtime.path=directory/'model.json';runtime.model={'services':{
+            name:{'environment':{},'image':'sha256:'+'c'*64} for name in ('auth-service','auth-b','production-controller')}}
+        runtime.path.write_text(json.dumps(runtime.model));runtime.hash='initial'
+        runtime.ids={name:f'{index+1:064x}' for index,name in enumerate(runtime.model['services'])}
+        runtime.volumes={'owned':{'created_at':'initial'}};runtime.networks={'owned':'a'*64};runtime.project='synthetic'
+        runtime.inventory=lambda:None
+        phases={'historical':{name:{} for name in ('auth-service','auth-b')},
+                **{phase:{name:{'PHASE':phase} for name in runtime.model['services']}
+                   for phase in ('managed_sender','managed_recipient','migration_delivery')},
+                'decision_primary':{'auth-service':{'PHASE':'decision_primary'}}}
+        runtime.configure_managed_phases(phases)
+        def dc(*args,**kw):
+            if args[0]=='create':
+                for index,name in enumerate(args[1:]):runtime.ids[name]=f'{10+len(runtime.phase_evidence)*3+index:064x}'
+        runtime.dc=dc
+        return runtime
+
+    def test_preseal_phases_are_fenced_and_seal_forbids_more_replacements(self):
+        with tempfile.TemporaryDirectory() as temp:
+            runtime=self.phase_runtime(Path(temp))
+            with patch.object(m,'docker',return_value='',create=True),patch.object(m,'validate_database_scopes'):
+                with self.assertRaises(RuntimeError):runtime.transition_managed_phase('migration_delivery')
+                for phase in ('managed_sender','managed_recipient','migration_delivery','decision_primary'):
+                    runtime.transition_managed_phase(phase)
+                runtime.seal_managed()
+                self.assertEqual(len(runtime.phase_evidence),4)
+                self.assertEqual(set(runtime.phase_evidence[-1]['retired_ids']),{'auth-service'})
+                with self.assertRaises(RuntimeError):runtime.transition_managed_phase('managed_sender')
+            self.assertEqual(runtime.volumes,{'owned':{'created_at':'initial'}})
+
+    def test_phase_refuses_old_container_survival_and_changed_volume_identity(self):
+        with tempfile.TemporaryDirectory() as temp:
+            runtime=self.phase_runtime(Path(temp));old=runtime.ids['auth-service']
+            with patch.object(m,'docker',return_value=old,create=True),self.assertRaises(RuntimeError):
+                runtime.transition_managed_phase('managed_sender')
+            self.assertEqual(runtime.managed_phase,'historical')
+        with tempfile.TemporaryDirectory() as temp:
+            runtime=self.phase_runtime(Path(temp));dc=runtime.dc
+            def changed(*args,**kwargs):
+                dc(*args,**kwargs)
+                if args[0]=='create':runtime.volumes['foreign']={'created_at':'new'}
+            runtime.dc=changed
+            with patch.object(m,'docker',return_value='',create=True),patch.object(m,'validate_database_scopes'),self.assertRaises(RuntimeError):
+                runtime.transition_managed_phase('managed_sender')
+            self.assertEqual(runtime.managed_phase,'historical')
     def test_engine_network_ids_are_recorded_under_admitted_names(self):
         runtime=m.OwnedRuntime.__new__(m.OwnedRuntime)
         runtime.project='armoney-replicated-test-'+'a'*32;runtime.nonce='nonce';runtime.daemon='daemon'

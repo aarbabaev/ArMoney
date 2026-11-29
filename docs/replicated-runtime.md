@@ -174,16 +174,29 @@ adopts the persistent bank or Kafka stack. Financial funding is restricted to
 fresh admitted fixture resources and uses balanced clearing transfers through
 the production journal triggers.
 
-The default `-Mode Full` requires complete acceptance and currently always ends
-non-PASS because migration-purpose isolation is not implemented in this probe.
+The default `-Mode Full` is a source candidate for all eight groups in one
+managed-SSO replicated topology. It provisions real provider identities and
+public Auth sessions against the same owning databases used by the financial
+probe. Historical setup, verified delivery and DECISION preparation precede the
+final immutable model/resource seal; phase replacement is restricted to the
+expected Auth/controller containers and preserves database and PKI volumes.
+Fresh banking bearers are then obtained inside the probe and kept in memory.
+The purpose-bound positive reads and primary outage run first, before the
+remaining financial/admission groups, without extending business expiries.
+Full runtime acceptance remains unverified. Provider email verification must
+finish through a real signed verification link before the bounded Auth attempt;
+setting an administrator's verified-email flag is not equivalent evidence.
 `-Mode LegacyAvailable`
 runs seven implemented groups: financial recovery, replica eligibility, shared
 credential quota, owner Assistant quota, Redis owner capacity, Redis uncertainty
 and drain/origin isolation. `-Mode Financial` requests only the financial group.
 These explicit scoped modes retain `passed_scoped` evidence with full and
-managed-SSO verification false. They cannot close #34. The migration-purpose
-case remains `NOT_RUN` until genuine historical migration context and its pinned
-primary outage are exercised; a native managed registration is not that context.
+managed-SSO verification false. They cannot close #34. Full requires actual PASS
+results for all eight groups, genuine historical context, final custody and
+cleanup. A native managed registration alone is not migration-purpose evidence.
+Even a successful Full receipt verifies the runtime contract only: whole-issue
+completion stays false until independent review, CI, merge and deployment gates
+have passed.
 
 The probe verifies the public edge identity at
 `https://replica.fixture.local:8443` while connecting privately to `edge:443`,
@@ -193,6 +206,14 @@ deduplicated Payment inbox application; it does not mean one physical Kafka
 delivery. Image provenance, live resource custody, selected case results and
 cleanup receipts must all pass independently. Source review and offline guards
 do not establish that these runtime cases have executed successfully.
+
+Full uses the separate disposable `Caddyfile.acceptance-managed` and a coherent
+20-role fixture PKI. The same edge serves the unchanged financial origin on
+private port 443 and the fixed `https://fixture.local:8443` provider fixture on
+private port 8443. One dual-SAN leaf and explicit SNI/Host boundary checks bind
+both sites; only the fixture site exposes authenticated test controllers. CA
+private material is never mounted. The normal renderer, its fifteen-role PKI
+and production edge variants do not select this fixture profile.
 
 The disposable probe installs Git from signature-checked default Alpine package
 repositories during image build only. Its base images are pinned, but the APK

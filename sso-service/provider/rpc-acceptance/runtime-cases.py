@@ -180,7 +180,7 @@ def peer_document(key,path,document,deadline):
         return C.parse_json(raw)
 
 
-def initialize_migration_provider(target,deadline):
+def initialize_migration_provider(target,deadline,mailbox,smtp):
     spec=importlib.util.spec_from_file_location('migration_admin',HERE/'provision.py')
     provision=importlib.util.module_from_spec(spec);spec.loader.exec_module(provision)
     config=provision.configuration(C.read_private('/run/armoney-rpc/provision.json'))
@@ -204,6 +204,27 @@ def initialize_migration_provider(target,deadline):
     C.require(time.monotonic()<deadline,'provider_setup_deadline')
 
 
+    admin.call('PUT',provision.REALM,204,{'smtpServer':{'host':'sandbox.smtp.mailtrap.io','port':'2525',
+        'starttls':'true','ssl':'false','auth':'true','user':smtp['smtp_username'],'password':smtp['smtp_password'],
+        'from':'bank@fixture.test','fromDisplayName':'ArMoney fixture'}},token=token,document=False)
+    browser=C.Wire(target);browser.deadline=deadline
+    class ProviderEmailPorts:
+        def provider_email_verified(self):
+            C.require(time.monotonic()<deadline,'provider_email_deadline')
+            row=admin.call('GET',provision.REALM+'/users/'+subject,200,token=token)
+            C.require(row.get('id')==subject and row.get('email')==target['email'],'provider_email_binding')
+            value=row.get('emailVerified');C.require(type(value) is bool,'provider_email_flag');return value
+        def trigger_verify_email(self):
+            C.require(time.monotonic()<deadline,'provider_email_deadline')
+            admin.call('PUT',provision.REALM+'/users/'+subject+'/execute-actions-email',204,
+                ['VERIFY_EMAIL'],token=token,document=False)
+        def mailbox_messages(self,recipient):return mailbox.messages(recipient)
+        def browser_request(self,method,url,fields):
+            C.require(method in ('GET','POST') and (method=='POST')==(fields is not None),'provider_email_method')
+            return browser.request(url,form=fields)
+    return ProviderEmailPorts()
+
+
 class NoticePorts:
     # Separate optional test-only namespace; baseline v2 capabilities remain unchanged.
     def __init__(self,wire,deadline):self.wire=wire;self.deadline=deadline
@@ -224,12 +245,17 @@ def execute_phased(data,key,original_deadline):
     notice=importlib.util.module_from_spec(spec);spec.loader.exec_module(notice)
     credentials=C.parse_json(C.read_private('/run/armoney-rpc/login-notice.json'))
     C.require(type(credentials) is dict and set(credentials)=={'smtp_username','smtp_password'},'notice_private_schema')
+    email_spec=importlib.util.spec_from_file_location('stock_provider_email',HERE/'provider-email-witness.py')
+    provider_email=importlib.util.module_from_spec(email_spec);email_spec.loader.exec_module(provider_email)
+    target=C.configuration(C.read_private('/run/armoney-rpc/migration.json'))
+    mailbox=provider_email.Mailbox(target['email'])
     with notice.SmtpSink('/run/armoney-rpc/smtp-sink.crt','/run/armoney-rpc/smtp-sink.key',
-            credentials['smtp_username'],credentials['smtp_password'],data['email'],deadline) as sink:
-        _execute_phased(data,key,deadline,notice,sink)
+            credentials['smtp_username'],credentials['smtp_password'],data['email'],deadline,
+            provider_recipient=target['email'],provider_mailbox=mailbox.accept) as sink:
+        _execute_phased(data,key,deadline,notice,sink,provider_email,mailbox,credentials)
 
 
-def _execute_phased(data,key,original_deadline,notice,sink):
+def _execute_phased(data,key,original_deadline,notice,sink,provider_email,mailbox,smtp):
     deadline=min(time.monotonic()+900,original_deadline)
     C.require(time.monotonic()<deadline,'original_fixture_deadline')
     target=C.configuration(C.read_private('/run/armoney-rpc/migration.json'))
@@ -257,7 +283,9 @@ def _execute_phased(data,key,original_deadline,notice,sink):
     binding={'owner_id':original.fields['original_owner'],'profile_id':original.fields['original_profile'],
         'email':credentials['email'],'phone':credentials['phone_number']}
     C.require(ports.migration_control('bind_migration_context',binding,deadline)=={'state':'bound'},'migration_binding')
-    initialize_migration_provider(target,deadline)
+    email_ports=initialize_migration_provider(target,deadline,mailbox,smtp)
+    C.require(provider_email.verify_provider_email(email_ports,target['email'],deadline)==
+        {'state':'stock_provider_email_verified'},'stock_provider_email_verified')
     queries=witness.witness_until_decision(original,target,ports,deadline)
     fields=queries.fields;query=fields['decision_query']
     document={name:query[name] for name in ('migration_id','stage_operation_id','command_id','payload_hash')}
