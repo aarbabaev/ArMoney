@@ -135,7 +135,7 @@ def private_failure(error):
     if globals().get('private_render_reason') is not None:result['reason']=private_render_reason
     return result
 
-RUNTIME_STEPS=('COMPOSE','CONTAINER_IDENTITY','RESOURCE_IDENTITY','ROW_IMAGE','ROW_NETWORK','ROW_ALIASES','ROW_USER','ROW_ENVIRONMENT','ROW_COMMAND','ROW_MOUNTS','ROW_BINDS','ROW_TMPFS','RESOURCE_GRAPH','FIXTURE_IMAGE_VOLUMES','CLEANUP_INVENTORY','CLEANUP_CONTAINERS','CLEANUP_RESOURCES')
+RUNTIME_STEPS=('COMPOSE','CONTAINER_IDENTITY','RESOURCE_IDENTITY','ROW_IMAGE','ROW_NETWORK','ROW_ALIASES','ROW_USER','ROW_ENVIRONMENT','ROW_COMMAND','ROW_MOUNTS','ROW_BINDS','ROW_TMPFS','RESOURCE_GRAPH','FIXTURE_IMAGE_VOLUMES','TOOL_ADMIT','TOOL_START','TOOL_EXIT','CLEANUP_INVENTORY','CLEANUP_CONTAINERS','CLEANUP_RESOURCES')
 runtime_step=None
 RUNTIME_ROLES=frozenset((*JAVA,'gateway-g2','auth-b','user-b','wallet-b','payment-b','ledger-b','ai-assistant-service','assistant-b','edge','sso-service','sso-auth-peer','production-controller','rpc-probe','provider-email-receiver','sms-sandbox','replica-proof-probe','redis-quota','fault-gateway','fault-assistant','auth-db','user-db','wallet-db','payment-db','ledger-db','assistant-db','sso-db'))
 runtime_role=None
@@ -148,7 +148,7 @@ def runtime_checkpoint(step,role=None):
 def runtime_failure(error):
     # Source locations only: no exception messages, source text, locals or arguments.
     names={'RuntimeError','KeyError','ValueError','TypeError','OSError','PermissionError','FileNotFoundError','TimeoutExpired','CalledProcessError','KeyboardInterrupt','AssertionError'}
-    functions={'need','main','dc','inventory','admit_row','resources','cleanup','checked_command','runtime_checkpoint','runtime_failure','admit_process','compose_process','argv','__init__','tool','add_fault_helpers','wait_probe_exit','prepare_model','cover_fixture_image_volumes','renderer_preflight'}
+    functions={'need','main','dc','inventory','admit_row','resources','cleanup','checked_command','runtime_checkpoint','runtime_failure','admit_process','compose_process','argv','__init__','tool','add_fault_helpers','wait_probe_exit','prepare_model','cover_fixture_image_volumes','renderer_preflight','tool_capabilities','admit_tool_capabilities','raise_tool_failure'}
     frames=[];tb=error.__traceback__
     while tb is not None:
         code=tb.tb_frame.f_code
@@ -158,11 +158,17 @@ def runtime_failure(error):
     command=last_command_failure or {}
     operation=command.get('operation','SOURCE_GUARD')
     exit_code=command.get('exit_code')
-    return {'step':runtime_step if runtime_step in RUNTIME_STEPS else 'OTHER','service':runtime_role if runtime_role in RUNTIME_ROLES else 'OTHER',
+    result={'step':runtime_step if runtime_step in RUNTIME_STEPS else 'OTHER','service':runtime_role if runtime_role in RUNTIME_ROLES else 'OTHER',
             'exception_type':type(error).__name__ if type(error).__name__ in names else 'OTHER',
             'operation':operation if operation in ('PYTHON','GIT','BASH','DOCKER','SOURCE_GUARD','OTHER') else 'OTHER',
             'exit_code':exit_code if type(exit_code) is int and -2147483648<=exit_code<=2147483647 else None,
             'trace':frames[-8:]}
+    tool_failure=getattr(error,'proof_tool_failure',None)
+    if type(tool_failure) is dict and set(tool_failure)=={'cli_exit_code','container_exit_code','category'} and tool_failure['category'] in TOOL_FAILURE_CATEGORIES:
+        result['tool_failure']={key:value if type(value) is int and -2147483648<=value<=2147483647 else None for key,value in tool_failure.items() if key!='category'}
+        result['tool_failure']['category']=tool_failure['category']
+        result['operation']='DOCKER';result['exit_code']=result['tool_failure']['cli_exit_code']
+    return result
 
 
 def argv(value):
@@ -728,12 +734,45 @@ def prepare_model(directory,revision,images,pinned,nonce,kafka_network,managed_i
                         else:os.chown(path,1000,1000)
     return model,env,observer,profile
 
+CADDY_VALIDATE_ARGS=('caddy','validate','--config','/etc/caddy/Caddyfile')
+TOOL_FAILURE_CATEGORIES=('EXEC_PERMISSION','FILE_PERMISSION','READ_ONLY','TLS_CERTIFICATE','CADDY_CONFIG','OTHER')
+
+def tool_capabilities(image_id,args):
+    if tuple(args)!=CADDY_VALIDATE_ARGS:return []
+    # The pinned official binary carries NET_BIND_SERVICE as a file capability;
+    # execution itself needs this bounding-set entry even for validate/version.
+    expected=image(PINS['edge'],digest=PINS['edge'])['Id']
+    need(image_id==expected)
+    return ['NET_BIND_SERVICE']
+
+def admit_tool_capabilities(actual,expected):
+    # Docker Engine may return the canonical CAP_ spelling. Admit only this
+    # single proven equivalence, never normalize arbitrary capability names.
+    actual=[] if actual is None else actual
+    need(type(actual) is list and expected in ([],['NET_BIND_SERVICE']))
+    need(actual==expected or (expected==['NET_BIND_SERVICE'] and actual==['CAP_NET_BIND_SERVICE']))
+
+
+def raise_tool_failure(cli_exit_code,container_exit_code,stderr):
+    text=stderr.lower() if type(stderr) is str else ''
+    patterns=(('EXEC_PERMISSION',('operation not permitted',)),('FILE_PERMISSION',('permission denied',)),
+              ('READ_ONLY',('read-only file system',)),('TLS_CERTIFICATE',('loading certificates','private key does not match','malformed certificate')),
+              ('CADDY_CONFIG',('unrecognized directive','parsing caddyfile','adapting config')))
+    category=next((name for name,markers in patterns if any(marker in text for marker in markers)),'OTHER')
+    error=RuntimeError('Replica one-off tool failed; private details withheld')
+    error.proof_tool_failure={'cli_exit_code':cli_exit_code,'container_exit_code':container_exit_code,'category':category}
+    raise error
+
+
 def tool(runtime, image_id, args, mounts, networks=('bank',), environment=None, timeout=180, allow_failure=False, barrier=None):
     """Create, inspect and only then start a bounded one-shot owned helper."""
     runtime.inventory()
+    runtime_checkpoint('TOOL_ADMIT')
+    caps=tool_capabilities(image_id,args)
     name=runtime.project+'-tool-'+uuid.uuid4().hex
     create=['create','--name',name,'--entrypoint','','--network',runtime.model['networks'][networks[0]]['name'],'--user','0:0','--read-only','--cap-drop=ALL',
             '--security-opt=no-new-privileges:true','--tmpfs','/tmp','--label',LABEL+'='+runtime.nonce]
+    for capability in caps:create+=['--cap-add',capability]
     for origin,target,readonly in mounts:
         need(Path(origin).exists() and not Path(origin).is_symlink())
         create+=['--mount','type=bind,source='+str(origin)+',target='+target+(',readonly' if readonly else '')]
@@ -747,11 +786,14 @@ def tool(runtime, image_id, args, mounts, networks=('bank',), environment=None, 
         need(row['Image']==image_id and row['Name']=='/'+name and row['Config']['Labels'].get(LABEL)==runtime.nonce)
         need(row['Config']['User']=='0:0' and row['Config']['Cmd']==list(args) and not hc['Privileged'] and hc['ReadonlyRootfs'])
         need(not row['Config'].get('Entrypoint'))
-        need(not any(hc.get(k) for k in ('PortBindings','PublishAllPorts','Devices','DeviceRequests','VolumesFrom','CapAdd','PidMode','UTSMode','UsernsMode')))
+        need(not any(hc.get(k) for k in ('PortBindings','PublishAllPorts','Devices','DeviceRequests','VolumesFrom','PidMode','UTSMode','UsernsMode')))
+        admit_tool_capabilities(hc.get('CapAdd'),caps)
+        need(hc.get('CapDrop')==['ALL'] and hc.get('SecurityOpt')==['no-new-privileges:true'])
         need(set(row['NetworkSettings']['Networks'])=={runtime.model['networks'][key]['name'] for key in networks})
         actual=[m for m in row['Mounts'] if m['Type']!='tmpfs']; need(len(actual)==len(mounts))
         for mount in actual: need(mount['Type']=='bind' and (Path(mount['Source']),mount['Destination'],not mount['RW']) in [(Path(a),b,c) for a,b,c in mounts])
         # Docker wait/start can return a nonzero child code; keep raw diagnostics private.
+        runtime_checkpoint('TOOL_START')
         if barrier is None:
             result=subprocess.run(['docker','--host',HOST,'start','-a',identity],capture_output=True,text=True,timeout=timeout)
         else:
@@ -765,8 +807,9 @@ def tool(runtime, image_id, args, mounts, networks=('bank',), environment=None, 
                     child.kill();child.communicate(timeout=10)
                     raise
         state=json.loads(docker('inspect',identity))[0]['State']
+        runtime_checkpoint('TOOL_EXIT')
         need(not state['Running'])
-        if not allow_failure: need(result.returncode==0 and state['ExitCode']==0)
+        if not allow_failure and (result.returncode!=0 or state['ExitCode']!=0):raise_tool_failure(result.returncode,state['ExitCode'],result.stderr)
         return state['ExitCode'],result.stdout
     finally:
         row=json.loads(docker('inspect',identity))[0]

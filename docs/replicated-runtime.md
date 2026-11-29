@@ -224,6 +224,12 @@ or Gradle cache cover. Unknown inherited volumes remain an error. These checks
 prevent unmodelled anonymous volumes without changing application images or
 persistent banking resources.
 
+The validation-only helper restores only `NET_BIND_SERVICE` for the exact
+`caddy validate --config /etc/caddy/Caddyfile` command on the verified pinned
+Caddy image. Its executable file capability requires this even for validation.
+The helper retains its read-only filesystem, dropped default capabilities and
+no-new-privileges setting; other one-off tools receive no added capabilities.
+
 The disposable probe installs Git from signature-checked default Alpine package
 repositories during image build only. Its base images are pinned, but the APK
 indexes are mutable; the proof records the installed package manifest, Git

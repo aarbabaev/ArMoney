@@ -18,6 +18,70 @@ spec=importlib.util.spec_from_file_location('replica_builder',ROOT/'scripts/prep
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 
 class ReplicaBuilder(unittest.TestCase):
+    def tool_harness(self,image_id,args,extra_caps=None,exit_code=0,container_code=0,stderr=''):
+        identity='b'*64;calls=[];created={}
+        runtime=SimpleNamespace(project='owned',nonce='nonce',jobs={},model={'networks':{'bank':{'name':'owned-bank'}}},inventory=lambda:m.runtime_checkpoint('ROW_TMPFS','sso-auth-peer'))
+        def docker(*values):
+            calls.append(values)
+            if values[0]=='create':
+                created['name']=values[values.index('--name')+1]
+                return identity
+            if values[0]=='inspect':
+                caps=extra_caps if extra_caps is not None else ['NET_BIND_SERVICE'] if tuple(args)==m.CADDY_VALIDATE_ARGS else []
+                return json.dumps([{'Id':identity,'Name':'/'+created['name'],'Image':image_id,'Config':{'User':'0:0','Cmd':list(args),'Entrypoint':None,'Labels':{m.LABEL:'nonce'}},'HostConfig':{'Privileged':False,'ReadonlyRootfs':True,'CapAdd':caps,'CapDrop':['ALL'],'SecurityOpt':['no-new-privileges:true']},'NetworkSettings':{'Networks':{'owned-bank':{}}},'Mounts':[],'State':{'Running':False,'ExitCode':container_code}}])
+            if values[:2]==('rm','-f'):return ''
+            raise AssertionError('unexpected tool operation')
+        result=subprocess.CompletedProcess([],exit_code,'public-output',stderr)
+        return runtime,calls,docker,result
+
+    def test_only_exact_pinned_caddy_validate_gets_the_single_file_capability(self):
+        identity='sha256:'+'a'*64
+        with patch.object(m,'image',return_value={'Id':identity},create=True) as inspect:
+            self.assertEqual(m.tool_capabilities(identity,m.CADDY_VALIDATE_ARGS),['NET_BIND_SERVICE'])
+            inspect.assert_called_once_with(m.PINS['edge'],digest=m.PINS['edge'])
+            with self.assertRaises(RuntimeError):m.tool_capabilities('sha256:'+'c'*64,m.CADDY_VALIDATE_ARGS)
+        for args in [('caddy','version'),('caddy','validate','--config','/other'),('python3','-B','helper.py')]:
+            with patch.object(m,'image',create=True) as inspect:
+                self.assertEqual(m.tool_capabilities(identity,args),[]);inspect.assert_not_called()
+        runtime,calls,docker,result=self.tool_harness(identity,m.CADDY_VALIDATE_ARGS)
+        with patch.object(m,'image',return_value={'Id':identity},create=True),patch.object(m,'docker',side_effect=docker,create=True),patch.object(m.subprocess,'run',return_value=result):
+            self.assertEqual(m.tool(runtime,identity,m.CADDY_VALIDATE_ARGS,[]),(0,'public-output'))
+        create=calls[0];self.assertEqual(create[create.index('--cap-add')+1],'NET_BIND_SERVICE')
+        self.assertIn('--cap-drop=ALL',create);self.assertIn('--read-only',create);self.assertIn('--security-opt=no-new-privileges:true',create)
+        self.assertEqual(create[create.index('--tmpfs')+1],'/tmp')
+        self.assertEqual(create[create.index('--user')+1],'0:0')
+        self.assertFalse(runtime.jobs)
+        for args,caps in [(m.CADDY_VALIDATE_ARGS,['NET_BIND_SERVICE','NET_ADMIN']),(('python3','-B','helper.py'),['NET_BIND_SERVICE']),(m.CADDY_VALIDATE_ARGS,[])]:
+            runtime,calls,docker,result=self.tool_harness(identity,args,extra_caps=caps)
+            with patch.object(m,'image',return_value={'Id':identity},create=True),patch.object(m,'docker',side_effect=docker,create=True),patch.object(m.subprocess,'run',return_value=result) as start,self.assertRaises(RuntimeError):m.tool(runtime,identity,args,[])
+            start.assert_not_called();self.assertFalse(runtime.jobs)
+
+    def test_engine_canonical_cap_prefix_is_exact_single_equivalence_only(self):
+        identity='sha256:'+'a'*64
+        for actual in (['NET_BIND_SERVICE'],['CAP_NET_BIND_SERVICE']):
+            runtime,calls,docker,result=self.tool_harness(identity,m.CADDY_VALIDATE_ARGS,extra_caps=actual)
+            with patch.object(m,'image',return_value={'Id':identity},create=True),patch.object(m,'docker',side_effect=docker,create=True),patch.object(m.subprocess,'run',return_value=result):
+                self.assertEqual(m.tool(runtime,identity,m.CADDY_VALIDATE_ARGS,[]),(0,'public-output'))
+        for actual in (['CAP_NET_ADMIN'],['CAP_NET_BIND_SERVICE','NET_BIND_SERVICE'],['CAP_NET_BIND_SERVICE','CAP_NET_BIND_SERVICE'],['CAP_NET_BIND_SERVICE','CAP_SYS_ADMIN'],['net_bind_service'],['CAP_CAP_NET_BIND_SERVICE'],{},'CAP_NET_BIND_SERVICE'):
+            with self.assertRaises(RuntimeError):m.admit_tool_capabilities(actual,['NET_BIND_SERVICE'])
+        for actual in (['NET_BIND_SERVICE'],['CAP_NET_BIND_SERVICE']):
+            with self.assertRaises(RuntimeError):m.admit_tool_capabilities(actual,[])
+        m.admit_tool_capabilities(None,[]);m.admit_tool_capabilities([],[])
+
+    def test_tool_nonzero_preserves_current_stage_actual_codes_and_closed_category(self):
+        identity='sha256:'+'a'*64;args=m.CADDY_VALIDATE_ARGS
+        runtime,calls,docker,result=self.tool_harness(identity,args,exit_code=255,container_code=126,stderr='PRIVATE_KEY_AND_TOKEN operation not permitted')
+        with patch.object(m,'image',return_value={'Id':identity},create=True),patch.object(m,'docker',side_effect=docker,create=True),patch.object(m.subprocess,'run',return_value=result):
+            try:m.tool(runtime,identity,args,[])
+            except RuntimeError as error:
+                diagnostic=m.runtime_failure(error)
+                self.assertEqual(diagnostic['step'],'TOOL_EXIT');self.assertEqual(diagnostic['service'],'OTHER')
+                self.assertEqual(diagnostic['operation'],'DOCKER');self.assertEqual(diagnostic['exit_code'],255)
+                self.assertEqual(diagnostic['tool_failure'],{'cli_exit_code':255,'container_exit_code':126,'category':'EXEC_PERMISSION'})
+                self.assertNotIn('PRIVATE_',json.dumps(diagnostic))
+            else:self.fail('nonzero tool promoted')
+        self.assertFalse(runtime.jobs)
+
     def test_exact_eight_controller_class_families_require_historical_and_reject_ninth(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory)
