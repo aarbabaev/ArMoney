@@ -46,7 +46,7 @@ orchestration improvements. Neither skill files nor roles activate workers.
 The skills support Java 21, PostgreSQL, jOOQ, Flyway and Spock, with focused
 frameworks, TDD and explicit domain boundaries. Gradle, Javalin, HikariCP,
 Testcontainers and ArchUnit provide build, HTTP, pooling and verification.
-Redis and Kubernetes remain outside current scope. Kafka is approved as a planned architecture direction (#30-33), not implemented infrastructure.
+Kubernetes remains outside current scope. Optional Kafka infrastructure/Saga adapters and Redis-backed history/admission candidates are implemented in integration source; activation, exact-head acceptance and deployment remain separate gates. See ARCHITECTURE.md for current readiness.
 Observability guidance covers safe diagnostics and useful failure evidence
 without introducing a separate monitoring stack.
 
