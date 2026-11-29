@@ -63,6 +63,7 @@ jobs:
           python3 -B scripts/test-ci-impact.py
           python3 -B scripts/test-affected-gradle.py
           python3 -B scripts/test-ci-bank-packaging.py
+          python3 -B scripts/test-history-cache-credentials.py
           python3 -B scripts/test-ci-workflow.py
           python3 -B scripts/test-local-ci-guards.py
           python3 -B scripts/test-web-ci-guards.py
@@ -211,6 +212,25 @@ jobs:
         run: |
           [[ "$SMS_TEST_PROJECT" =~ ^armoney-sms-test-[a-f0-9]{32}$ ]]
           docker compose -p "$SMS_TEST_PROJECT" -f compose.sms.yaml down --volumes
+      - name: Transaction SMS acceptance guard regressions
+        if: needs.impact.outputs.bank_smoke == 'true'
+        run: |
+          python3 -B scripts/transaction-sms-guardtests.py
+          python3 -B scripts/test-transaction-sms-ci-entrypoint.py
+          bash -n scripts/run-transaction-sms-ci.sh
+      - name: Preprovision reviewed transaction SMS fixture images
+        if: needs.impact.outputs.bank_smoke == 'true'
+        timeout-minutes: 20
+        run: |
+          docker pull postgres@sha256:ef257d85f76e48da1c64832459b59fcaba1a4dac97bf5d7450c77753542eee94
+          docker pull python@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e
+          docker pull eclipse-temurin@sha256:ccbad9e7cb84c27092b12c40a4143e5733e050db9c3784d84f632dcf423fb2ef
+      - name: Isolated real-Ledger transaction SMS acceptance
+        if: needs.impact.outputs.bank_smoke == 'true'
+        timeout-minutes: 70
+        env:
+          ARMONEY_SMS_ACCEPTANCE_ISOLATED: 'true'
+        run: bash scripts/run-transaction-sms-ci.sh
       - name: Build fixtures and run affected service acceptance
         if: needs.impact.outputs.bank_smoke == 'true'
         env:

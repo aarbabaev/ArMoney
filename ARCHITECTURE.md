@@ -33,6 +33,17 @@ and the [operations guide](docs/transaction-sms.md).
 > Kafka infrastructure and Saga application acceptance are separate gates;
 > source implementation does not assert the deployed application mode.
 
+The #40 candidate adds an optional, default-off Redis payment-history projection
+cache. Every eligible read first obtains the owning PostgreSQL generation;
+transactional V8 triggers invalidate both participants on inserts and terminal
+changes. Owner/query/generation-bound HMAC entries are signed plaintext, not
+financial authority or encrypted storage. Cache failures fall back to PostgreSQL
+without gating readiness or transfers. Private mTLS, scoped ACLs, bounded pooling,
+TTL and no persistence protect the rebuildable projection. Local module and
+benchmark checks passed; actual deployment and integrated runtime acceptance
+remain separate gates. See [ADR 0064](docs/adr/0064-optional-payment-history-cache.md)
+and [the operations guide](docs/payment-history-cache.md).
+
 The integration implements registration completion, durable code-intent
 confirmation and strict managed-session admission behind default-off configuration.
 The staged consumer described in [ADR 0042](docs/adr/0042-staged-proof-eligibility-consumption.md)

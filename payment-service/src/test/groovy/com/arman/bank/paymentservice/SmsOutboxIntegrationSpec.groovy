@@ -19,7 +19,7 @@ class SmsOutboxIntegrationSpec extends Specification {
     }
     def cleanupSpec() { db?.close();postgres?.stop() }
     def setup() {
-        db.transaction { it.execute('truncate payment_message_quarantine,payment_message_inbox,payment_message_outbox,payment_sagas,sms_outbox,email_outbox,notifications,payments') }
+        db.transaction { it.execute('truncate payment_message_quarantine,payment_message_inbox,payment_message_outbox,payment_sagas,sms_outbox,email_outbox,notifications,payments,payment_history_versions') }
         payments=new PostgresPayments(db);outbox=new PostgresSmsOutbox(db)
     }
     def pending() {

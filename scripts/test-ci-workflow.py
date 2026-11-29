@@ -128,6 +128,19 @@ class WorkflowGuards(unittest.TestCase):
         self.assertIn('--workdir /source/ai-assistant-service', source)
         self.assertIn('docker build -t armoney-assistant-ci -f ai-assistant-service/Dockerfile .', source)
 
+    def test_transaction_sms_runtime_follows_isolation_and_keeps_immutable_pins(self):
+        selected = steps(self.jobs['build'])
+        isolation = next(i for i, (_, step) in enumerate(selected) if 'bash scripts/check-local-ci.sh' in step)
+        runtime = next(i for i, (_, step) in enumerate(selected) if 'run: bash scripts/run-transaction-sms-ci.sh' in step)
+        self.assertLess(isolation, runtime)
+        self.assertIn("if: needs.impact.outputs.bank_smoke == 'true'", selected[runtime][1])
+        self.assertIn("ARMONEY_SMS_ACCEPTANCE_ISOLATED: 'true'", selected[runtime][1])
+        self.assertNotIn('continue-on-error:', selected[runtime][1])
+        pulls = next(step for _, step in selected if 'name: Preprovision reviewed transaction SMS fixture images' in step)
+        self.assertEqual(len(re.findall(r'docker pull [a-z-]+@sha256:[a-f0-9]{64}', pulls)), 3)
+        self.assertIn('python3 -B scripts/transaction-sms-guardtests.py', self.jobs['build'])
+        self.assertIn('python3 -B scripts/test-transaction-sms-ci-entrypoint.py', self.jobs['build'])
+
     def test_required_jobs_run_after_impact_failure_but_stop_on_workflow_cancellation(self):
         self.assertEqual(set(self.jobs), {'impact', *JOBS})
         expected = ("always() && !cancelled() && github.actor == 'aarbabaev' && "

@@ -10,15 +10,17 @@ class PaymentRecoveryFenceSpec extends Specification {
         given:
         def store=Mock(PaymentStore)
         def peers=Mock(PaymentPeers)
+        def history=Mock(PaymentHistory)
         def requester=UUID.randomUUID()
         def request=new PaymentRequest(UUID.randomUUID(),UUID.randomUUID(),'+971501234567','AED',125L)
-        def service=new PaymentService(store,peers,true)
+        def service=new PaymentService(store,peers,history,true)
         when:
         service.submit(requester,'new',request)
         then:
         1 * store.findKey(requester,'new',request) >> Optional.empty()
         0 * store.create(_,_,_,_)
         0 * peers._
+        0 * history._
         def failure=thrown(PaymentFailure)
         failure.status()==503
         failure.code()=='recovery_fenced'
@@ -27,10 +29,11 @@ class PaymentRecoveryFenceSpec extends Specification {
         given:
         def store=Mock(PaymentStore)
         def peers=Mock(PaymentPeers)
+        def history=Mock(PaymentHistory)
         def requester=UUID.randomUUID()
         def request=new PaymentRequest(UUID.randomUUID(),UUID.randomUUID(),'+971501234567','AED',125L)
         def p=new Payment(UUID.randomUUID(),requester,request,UUID.randomUUID(),UUID.randomUUID(),UUID.randomUUID(),request.hash(),'PENDING',null,Instant.now(),Instant.now())
-        def service=new PaymentService(store,peers,true)
+        def service=new PaymentService(store,peers,history,true)
         when:
         def found=service.submit(requester,'replay',request)
         then:
@@ -38,5 +41,6 @@ class PaymentRecoveryFenceSpec extends Specification {
         found==p
         0 * store.create(_,_,_,_)
         0 * peers._
+        0 * history._
     }
 }

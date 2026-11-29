@@ -20,7 +20,7 @@ class PaymentSagaIntegrationSpec extends Specification {
     def setupSpec() { pg=new PostgreSQLContainer('postgres:17.6-alpine');pg.start();db=new Database(pg.jdbcUrl,pg.username,pg.password) }
     def cleanupSpec() { db?.close();pg?.stop() }
     def setup() {
-        db.transaction { it.execute('truncate payment_message_quarantine,payment_message_inbox,payment_message_outbox,payment_sagas,sms_outbox,email_outbox,notifications,payments') }
+        db.transaction { it.execute('truncate payment_message_quarantine,payment_message_inbox,payment_message_outbox,payment_sagas,sms_outbox,email_outbox,notifications,payments,payment_history_versions') }
         payments=new PostgresPayments(db,true);sagas=new PostgresPaymentSaga(db)
     }
     long count(String table) { db.transaction { it.fetchOne('select count(*) from '+table).get(0,Long) } }
@@ -256,6 +256,9 @@ class PaymentSagaIntegrationSpec extends Specification {
         given:
         def p=accept()
         def bytes=result(p,'INSUFFICIENT_FUNDS')
+        def versions=new PostgresHistoryVersion(db)
+        assert versions.applyAsLong(alice)==1L
+        assert versions.applyAsLong(bob)==1L
         db.transaction {
             it.execute("CREATE FUNCTION fail_saga_sms() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''synthetic SMS capture failure''; END'")
             it.execute('CREATE TRIGGER reject_saga_sms BEFORE INSERT ON sms_outbox FOR EACH ROW EXECUTE FUNCTION fail_saga_sms()')
@@ -270,6 +273,8 @@ class PaymentSagaIntegrationSpec extends Specification {
         count('notifications')==0
         count('payment_message_inbox')==0
         count('payment_message_outbox')==1
+        versions.applyAsLong(alice)==1L
+        versions.applyAsLong(bob)==1L
         when:
         db.transaction { it.execute('DROP TRIGGER reject_saga_sms ON sms_outbox');it.execute('DROP FUNCTION fail_saga_sms()') }
         receive(p,bytes)
@@ -277,6 +282,8 @@ class PaymentSagaIntegrationSpec extends Specification {
         then:
         payments.visible(alice,p.id()).get().status()=='REJECTED'
         count('sms_outbox')==1
+        versions.applyAsLong(alice)==2L
+        versions.applyAsLong(bob)==2L
         count('email_outbox')==1
         count('notifications')==1
         count('payment_message_outbox')==2

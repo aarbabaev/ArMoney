@@ -23,6 +23,16 @@ public final class Main {
         OperationalMetricsHttp.configure(config, key, metrics, readiness, observations);
     }
 
+    static void observeHistoryCache(OperationalMetrics metrics, CachedPaymentHistory history) {
+        if (history == null) return;
+        var observed = history.observations();
+        metrics.observeCounter(OperationalMetrics.Counter.HISTORY_CACHE_READS, observed.get("reads"));
+        metrics.observeCounter(OperationalMetrics.Counter.HISTORY_CACHE_HITS, observed.get("hits"));
+        metrics.observeCounter(OperationalMetrics.Counter.HISTORY_CACHE_MISSES, observed.get("misses"));
+        metrics.observeCounter(OperationalMetrics.Counter.HISTORY_CACHE_FALLBACKS, observed.get("fallbacks"));
+        metrics.observeCounter(OperationalMetrics.Counter.HISTORY_CACHE_CORRUPTIONS, observed.get("corruptions"));
+    }
+
     public static void main(String[] args) throws Exception {
         var emailConfig = new EmailConfiguration(System.getenv());
         var smsConfig = new SmsConfiguration(System.getenv());
@@ -57,6 +67,7 @@ public final class Main {
         ServiceRuntime runtime = null;
         PaymentWorker worker = null;
         KafkaPaymentSaga sagaWorker = null;
+        RedisHistoryCache historyCache = null;
         try {
             db = new Database(ServiceRuntime.required("DB_URL"), ServiceRuntime.required("DB_USER"), ServiceRuntime.required("DB_PASSWORD"));
             var sagaStore = new PostgresPaymentSaga(db);
@@ -65,7 +76,14 @@ public final class Main {
             var store = new PostgresPayments(db, sagaConfig.admission);
             if (sagaConfig.configured && !sagaConfig.recoveryFenced)
                 sagaWorker = new KafkaPaymentSaga(sagaStore, lookup, sagaConfig);
-            var service = new PaymentService(store, peers, sagaConfig.recoveryFenced);
+            var cacheConfig = new HistoryCacheConfiguration(System.getenv());
+            PaymentHistory history = store;
+            if (cacheConfig.enabled) {
+                historyCache = new RedisHistoryCache(cacheConfig.createClient());
+                history = new CachedPaymentHistory(store, new PostgresHistoryVersion(db), historyCache,
+                    ServiceRuntime.required("INTERNAL_AUTH_KEY"));
+            }
+            var service = new PaymentService(store, peers, history, sagaConfig.recoveryFenced);
             var routes = new PaymentRoutes(service, ServiceRuntime.required("INTERNAL_AUTH_KEY"));
             var readinessDatabase = db;
             java.util.function.BooleanSupplier applicationReady = () -> !sagaConfig.recoveryFenced && readinessDatabase.ready();
@@ -74,7 +92,10 @@ public final class Main {
             var runningRpc = rpc;
             java.util.function.BooleanSupplier readiness = () -> applicationReady.getAsBoolean() && runningRpc.isReady();
             var metrics = new OperationalMetrics();
-            var observations = new PaymentMetrics(db, metrics);
+            var paymentMetrics = new PaymentMetrics(db, metrics);
+            Runnable observations = history instanceof CachedPaymentHistory cached
+                    ? () -> { paymentMetrics.run(); observeHistoryCache(metrics, cached); }
+                    : paymentMetrics;
             runtime = ServiceRuntime.start("payment-service", Integer.parseInt(System.getenv().getOrDefault("PORT", "8080")),
                     readiness, db, config -> {
                         routes.configure(config);
@@ -105,13 +126,14 @@ public final class Main {
             var closingWorker = worker;
             var closingSagaWorker = sagaWorker;
             var closingRuntime = runtime;
+            var closingHistoryCache = historyCache;
             Runtime.getRuntime().addShutdownHook(new Thread(() -> closeAll(runningRpc,
                 closingSmsWorker, closingSmsDelivery, closingEmailWorker, closingDelivery,
-                closingSagaWorker, closingWorker, closingContacts, peers, closingRuntime), "payment-shutdown"));
+                closingSagaWorker, closingWorker, closingContacts, closingHistoryCache, peers, closingRuntime), "payment-shutdown"));
         } catch (Exception e) {
             try {
                 closeAll(rpc, smsWorker, smsDelivery, emailWorker, delivery, sagaWorker, worker,
-                    contacts, peers, runtime != null ? runtime : db);
+                    contacts, historyCache, peers, runtime != null ? runtime : db);
             } catch (RuntimeException cleanupFailure) { e.addSuppressed(cleanupFailure); }
             throw e;
         }

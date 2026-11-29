@@ -1,6 +1,7 @@
 // Application conventions are configured in the root build.
 dependencies {
     implementation 'org.apache.kafka:kafka-clients:4.3.1'
+    implementation 'redis.clients:jedis:8.0.2'
     implementation 'org.eclipse.angus:jakarta.mail:2.0.5'
     implementation project(':rpc-contracts:auth')
     implementation project(':rpc-contracts:payment')

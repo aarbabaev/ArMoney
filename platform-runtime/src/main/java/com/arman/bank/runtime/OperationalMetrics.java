@@ -21,7 +21,12 @@ public final class OperationalMetrics {
 
     public enum Counter {
         RECOVERY_FAILURES("armoney_recovery_failures_total", "Failed recovery attempts."),
-        OUTBOX_FAILURES("armoney_outbox_failures_total", "Failed outbox delivery attempts.");
+        OUTBOX_FAILURES("armoney_outbox_failures_total", "Failed outbox delivery attempts."),
+        HISTORY_CACHE_READS("armoney_history_cache_reads_total", "Cache-eligible history reads with an authoritative generation."),
+        HISTORY_CACHE_HITS("armoney_history_cache_hits_total", "Authenticated history cache hits."),
+        HISTORY_CACHE_MISSES("armoney_history_cache_misses_total", "History cache misses."),
+        HISTORY_CACHE_FALLBACKS("armoney_history_cache_fallbacks_total", "History reads falling back to the owning database."),
+        HISTORY_CACHE_CORRUPTIONS("armoney_history_cache_corruptions_total", "Rejected history cache entries.");
 
         private final String name;
         private final String description;
@@ -42,6 +47,14 @@ public final class OperationalMetrics {
         if (counter == null) throw new IllegalArgumentException("Missing operational counter");
         counters.computeIfAbsent(counter, ignored -> new AtomicLong())
                 .updateAndGet(value -> value == Long.MAX_VALUE ? value : value + 1);
+    }
+
+    /** Observe a process-local cumulative source without decreasing its counter. */
+    public synchronized void observeCounter(Counter counter, long value) {
+        if (counter == null || value < 0)
+            throw new IllegalArgumentException("Invalid operational counter observation");
+        counters.computeIfAbsent(counter, ignored -> new AtomicLong())
+                .updateAndGet(previous -> Math.max(previous, value));
     }
 
     /** Drop a stale observation when its source is unavailable. */
