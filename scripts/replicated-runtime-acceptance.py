@@ -1,0 +1,1078 @@
+"""Disposable replica acceptance. Missing phases never become a full PASS.
+
+Runs inside the root-owned proof probe. Fixture sessions must originate from real
+Auth; validating them is mandatory before any isolated balanced funding.
+"""
+import argparse
+import base64
+import concurrent.futures
+import hashlib
+import hmac
+import http.client
+import json
+import math
+import os
+from pathlib import Path
+import re
+import signal
+import stat
+import socket
+import ssl
+import subprocess
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+HOST = 'unix:///run/inner-docker/docker.sock'
+ROOT = Path(__file__).resolve().parents[1]
+PRIMARY = ('app-gateway', 'auth-service', 'user-service', 'wallet-service',
+           'payment-service', 'ledger-service', 'ai-assistant-service')
+SECONDARY = ('gateway-g2', 'auth-b', 'user-b', 'wallet-b', 'payment-b', 'ledger-b', 'assistant-b')
+REQUIRED = set(PRIMARY + SECONDARY + ('edge', 'sso-service', 'redis-quota', 'ledger-db', 'payment-db'))
+DATABASES = {'auth-service': 'auth-db', 'auth-b': 'auth-db', 'user-service': 'user-db', 'user-b': 'user-db',
+             'wallet-service': 'wallet-db', 'wallet-b': 'wallet-db', 'payment-service': 'payment-db',
+             'payment-b': 'payment-db', 'ledger-service': 'ledger-db', 'ledger-b': 'ledger-db'}
+CASES = ('financial-failover', 'replica-eligibility', 'shared-auth-quota',
+         'assistant-owner-quota', 'redis-owner-capacity', 'redis-uncertainty',
+         'drain-and-origin', 'purpose-isolation')
+
+
+class Failed(Exception):
+    """Closed diagnostic; never attach subprocess output or HTTP bodies."""
+
+
+class QuotaRejected(Failed):
+    def __init__(self, code):
+        self.code = code
+        super().__init__('Quota command rejected; no automatic replay')
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, message, headers, newurl):
+        return None
+
+
+def edge_contract(config):
+    need(set(config) == {'origin', 'connect_host', 'connect_port', 'ca_file'})
+    need(config['origin'] == 'https://replica.fixture.local:8443')
+    need(config['connect_host'] == 'edge' and config['connect_port'] == 443)
+
+
+def http_body(status, raw):
+    try:
+        return json.loads(raw) if raw else None
+    except (ValueError, UnicodeError):
+        need(status >= 400)  # Caddy's closed-path response is deliberately plain text.
+        return None
+
+
+def scoped_complete(phase, cases):
+    if set(cases) != set(CASES) or any(value not in ('NOT_RUN', 'PASS_SCOPED') for value in cases.values()):
+        return False
+    if phase == 'legacy-complete':
+        return all(cases[name] == 'PASS_SCOPED' for name in CASES[:-1]) and cases['purpose-isolation'] == 'NOT_RUN'
+    if phase == 'financial':
+        return cases['financial-failover'] == 'PASS_SCOPED' and all(cases[name] == 'NOT_RUN' for name in CASES[1:])
+    return False
+
+
+def owning_database_contract(service, configured, actual, containers):
+    need(service in DATABASES and DATABASES[service] in containers)
+    need(configured['DB_URL'] == 'jdbc:postgresql://' + DATABASES[service] + ':5432/bank')
+    need(configured['DB_USER'] == 'bank' and actual['DB_URL'] == configured['DB_URL'] and actual['DB_USER'] == 'bank')
+    if service in ('user-service', 'user-b'):
+        need(not configured.get('USER_SHARD_IDS') and not actual.get('USER_SHARD_IDS'))
+    if service in ('payment-service', 'payment-b'):
+        need(configured.get('PAYMENT_KAFKA_SAGA_ENABLED') == 'true' and actual.get('PAYMENT_KAFKA_SAGA_ENABLED') == 'true')
+        need(configured.get('LEDGER_BASE_URL') == 'http://ledger-service:8080' and actual.get('LEDGER_BASE_URL') == configured['LEDGER_BASE_URL'])
+
+
+class EdgeConnection(http.client.HTTPSConnection):
+    """Fixed private TCP destination with the real public TLS/HTTP authority."""
+    def connect(self):
+        self.sock = self._context.wrap_socket(socket.create_connection(('edge', 443), timeout=self.timeout),
+                                               server_hostname='replica.fixture.local')
+
+
+def need(value):
+    if not value:
+        raise Failed('Replica acceptance assertion failed; private diagnostics withheld')
+
+
+def canonical(value):
+    need(isinstance(value, str))
+    need(str(uuid.UUID(value)) == value)
+    return value
+
+
+def private_file(path):
+    path = Path(path)
+    need(path.is_absolute() and str(path).startswith('/work/') and path == path.resolve(strict=True))
+    for parent in (path, *path.parents):
+        need(not parent.is_symlink())
+    info = path.stat()
+    need(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.geteuid())
+    need(stat.S_IMODE(info.st_mode) & 0o077 == 0 and info.st_size <= 4_194_304)
+    return path
+
+
+def load(path):
+    def unique(pairs):
+        out = {}
+        for key, value in pairs:
+            need(key not in out)
+            out[key] = value
+        return out
+    return json.loads(private_file(path).read_text(), object_pairs_hook=unique)
+
+
+def marker_contract(marker, env):
+    need(set(marker) == {'version', 'source_revision', 'project', 'docker_host', 'daemon_id',
+                         'model_sha256', 'images', 'resources', 'capabilities',
+                         'quota_bootstrap', 'setup_complete_redis_minute'})
+    need(marker['version'] == 1 and type(marker['version']) is int)
+    need(re.fullmatch('[a-f0-9]{40}', marker['source_revision']) is not None)
+    need(re.fullmatch('armoney-replicated-test-[a-f0-9]{32}', marker['project']) is not None)
+    need(marker['docker_host'] == HOST and env.get('DOCKER_HOST') == HOST)
+    need(not env.get('DOCKER_CONTEXT'))
+    need(all(env.get(key) == 'true' for key in ('CI', 'ARMONEY_DISPOSABLE_CI', 'ARMONEY_REPLICA_ACCEPTANCE_ISOLATED')))
+    need(isinstance(marker['daemon_id'], str) and 0 < len(marker['daemon_id']) <= 128)
+    need(re.fullmatch('[a-f0-9]{64}', marker['model_sha256']) is not None)
+    need(set(marker['resources']) == {'containers', 'volumes', 'networks'})
+    need(REQUIRED <= set(marker['resources']['containers']))
+    need(all(re.fullmatch('[a-f0-9]{64}', value) for value in marker['resources']['containers'].values()))
+    need(len(set(marker['resources']['containers'].values())) == len(marker['resources']['containers']))
+    need(set(marker['images']) == set(marker['resources']['containers']))
+    need(all(re.fullmatch('sha256:[a-f0-9]{64}', value) for value in marker['images'].values()))
+    need(set(marker['capabilities']) == {'legacy_public_financial', 'managed_sso'})
+    need(marker['capabilities']['legacy_public_financial'] is True)
+    quota = marker['quota_bootstrap']
+    need(set(quota) == {'gate_sha256', 'init_sha256', 'boot_id', 'not_before_us', 'status'})
+    need(quota['status'] == 'initialized_quarantined')
+    need(re.fullmatch('[a-f0-9]{32}', quota['boot_id']))
+    need(all(re.fullmatch('[a-f0-9]{64}', quota[key]) for key in ('gate_sha256', 'init_sha256')))
+    need(type(quota['not_before_us']) is int and 0 < quota['not_before_us'] < 4_102_444_800_000_000)
+    need(type(marker['setup_complete_redis_minute']) is int and marker['setup_complete_redis_minute'] > 0)
+    for name in marker['resources']['volumes']:
+        need(name.startswith(marker['project'] + '_'))
+    for name, identity in marker['resources']['networks'].items():
+        sibling = 'armoney-kafka-test-' + marker['project'].removeprefix('armoney-replicated-test-') + '_kafka'
+        need((name.startswith(marker['project'] + '_') or name == sibling) and re.fullmatch('[a-f0-9]{64}', identity))
+
+
+class Quota:
+    """Actual bounded RESP2 over verified TLS; no retries after uncertain commands."""
+    def __init__(self, config, admin=False):
+        need(set(config) == {'host', 'port', 'ca', 'cert', 'key', 'username', 'password_file'})
+        need(config['host'] == 'redis-quota' and config['port'] == 6379)
+        need(config['username'] == ('replica-proof-admin' if admin else 'replica-proof-observer'))
+        files = {key: private_file(config[key]) for key in ('ca', 'cert', 'key', 'password_file')}
+        context = ssl.create_default_context(cafile=str(files['ca']))
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
+        context.load_cert_chain(str(files['cert']), str(files['key']))
+        self.socket = context.wrap_socket(socket.create_connection(('redis-quota', 6379), timeout=2), server_hostname='redis-quota')
+        need(self.socket.version() == 'TLSv1.3')
+        self.stream = self.socket.makefile('rb')
+        need(self.command('AUTH', config['username'], files['password_file'].read_text().strip()) == 'OK')
+
+    def read(self, depth=0):
+        need(depth <= 3)
+        line = self.stream.readline(4097)
+        need(line.endswith(b'\r\n') and len(line) <= 4096)
+        kind, value = line[:1], line[1:-2]
+        if kind == b'+': return value.decode('ascii')
+        if kind == b'-':
+            code = value.split(b' ', 1)[0].decode('ascii')
+            need(re.fullmatch('[A-Z_]{1,64}', code))
+            raise QuotaRejected(code)
+        if kind == b':': return int(value)
+        if kind == b'$':
+            size = int(value)
+            if size == -1: return None
+            need(0 <= size <= 8192)
+            data = self.stream.read(size + 2)
+            need(len(data) == size + 2 and data.endswith(b'\r\n'))
+            return data[:-2].decode('ascii')
+        if kind == b'*':
+            size = int(value)
+            need(0 <= size <= 16)
+            return [self.read(depth + 1) for _ in range(size)]
+        raise Failed('Malformed quota reply')
+
+    def command(self, *values):
+        encoded = [str(value).encode('ascii') for value in values]
+        need(len(encoded) <= 16 and sum(map(len, encoded)) <= 32768)
+        payload = b'*' + str(len(encoded)).encode() + b'\r\n'
+        payload += b''.join(b'$' + str(len(value)).encode() + b'\r\n' + value + b'\r\n' for value in encoded)
+        self.socket.sendall(payload)
+        return self.read()
+
+    def close(self):
+        self.stream.close()
+        self.socket.close()
+
+
+class Run:
+    def __init__(self, marker, model, credentials, metrics=None, edge=None):
+        self.marker, self.model, self.credentials = marker, model, credentials
+        self.started = time.monotonic()
+        self.samples = []
+        self.source_images = set()
+        self.archive_sha256 = None
+        self.metrics_key = None
+        self.active_bootstrap = marker['quota_bootstrap']
+        self.edge_context = None
+        if edge is not None:
+            edge_contract(edge)
+            self.edge_context = ssl.create_default_context(cafile=str(private_file(edge['ca_file'])))
+            self.edge_context.minimum_version = ssl.TLSVersion.TLSv1_3
+            need(self.edge_context.check_hostname and self.edge_context.verify_mode == ssl.CERT_REQUIRED)
+        if metrics is not None:
+            need(set(metrics) == {'key'} and isinstance(metrics['key'], str))
+            need(32 <= len(metrics['key']) <= 256 and all(32 < ord(c) < 127 for c in metrics['key']))
+            self.metrics_key = metrics['key']
+            for service in ('app-gateway', 'gateway-g2', 'wallet-service', 'wallet-b'):
+                need(model['services'][service]['environment'].get('INTERNAL_METRICS_KEY') == self.metrics_key)
+            for service in model['services'].values():
+                need(all(value != self.metrics_key for key, value in service.get('environment', {}).items()
+                         if key.endswith('_KEY') and key != 'INTERNAL_METRICS_KEY'))
+
+    def command(self, args, data=None, timeout=30):
+        result = subprocess.run(args, input=data, text=True, capture_output=True, timeout=timeout)
+        need(result.returncode == 0)
+        return result.stdout
+
+    def docker(self, *args, data=None, timeout=30):
+        return self.command(['docker', '--host', HOST, *args], data, timeout)
+
+    def inventory(self):
+        need(self.docker('info', '--format', '{{.ID}}').strip() == self.marker['daemon_id'])
+        ids = self.docker('ps', '-aq', '--filter', 'label=com.docker.compose.project=' + self.marker['project']).split()
+        need(set(ids) == set(self.marker['resources']['containers'].values()))
+        for service, identity in self.marker['resources']['containers'].items():
+            row = json.loads(self.docker('inspect', identity))[0]
+            need(row['Id'] == identity and row['Image'] == self.marker['images'][service])
+            if service in set(PRIMARY + SECONDARY + ('sso-service', 'replica-proof-probe')) and row['Image'] not in self.source_images:
+                image = json.loads(self.docker('image', 'inspect', row['Image']))[0]
+                labels = image['Config'].get('Labels') or {}
+                need(labels.get('io.armoney.replica.source-revision') == self.marker['source_revision'])
+                archive = labels.get('io.armoney.replica.source-archive-sha256', '')
+                need(re.fullmatch('[a-f0-9]{64}', archive))
+                need(self.archive_sha256 is None or archive == self.archive_sha256)
+                self.archive_sha256 = archive
+                self.source_images.add(row['Image'])
+            need(row['Config']['Labels'].get('com.docker.compose.project') == self.marker['project'])
+            need(row['Config']['Labels'].get('com.docker.compose.service') == service)
+            if service in DATABASES:
+                configured = self.model['services'][service]['environment']
+                actual = dict(value.split('=', 1) for value in row['Config']['Env'])
+                owning_database_contract(service, configured, actual, self.marker['resources']['containers'])
+            need(not row['HostConfig'].get('Privileged') and not row['HostConfig'].get('PortBindings'))
+            need(not row['HostConfig'].get('Devices') and not row['HostConfig'].get('VolumesFrom'))
+            need(row['HostConfig'].get('NetworkMode') not in ('host', 'none'))
+            if service in ('fault-gateway', 'fault-assistant'):
+                target = 'app-gateway' if service == 'fault-gateway' else 'ai-assistant-service'
+                need(row['HostConfig']['NetworkMode'] == 'container:' + self.marker['resources']['containers'][target])
+                need(row['HostConfig'].get('CapAdd') == ['NET_ADMIN'] and row['HostConfig'].get('CapDrop') == ['ALL'])
+                need(row['HostConfig'].get('ReadonlyRootfs') is True and not row['HostConfig'].get('Binds'))
+                need(row['Config'].get('User') in ('0', '0:0'))
+                need(set(row['HostConfig'].get('Tmpfs', {})) == {'/var/lib/docker'})
+                need(row['Config']['Entrypoint'] == ['/bin/sh'] and row['Config']['Cmd'] == ['-ec', 'exec sleep 2100'])
+                need(all(mount['Type'] == 'tmpfs' and mount['Destination'] == '/var/lib/docker' for mount in row['Mounts']))
+                image = json.loads(self.docker('image', 'inspect', row['Image']))[0]
+                need('docker@sha256:3f3c01aaaebf7cce837356b688b7c059a4749f10bd7660dec7c58fc454a283f0' in image.get('RepoDigests', []))
+            else:
+                need(not row['HostConfig'].get('CapAdd'))
+            need(set(row['NetworkSettings']['Networks']) <= set(self.marker['resources']['networks']))
+            for mount in row['Mounts']:
+                if mount['Type'] == 'volume':
+                    need(mount['Name'] in self.marker['resources']['volumes'])
+                elif mount['Type'] == 'bind':
+                    configured = [v for v in self.model['services'][service].get('volumes', [])
+                                  if v['type'] == 'bind' and v['source'] == mount['Source'] and v['target'] == mount['Destination']]
+                    need(len(configured) == 1)
+                    if service == 'replica-proof-probe' and mount['RW']:
+                        need(mount['Source'] == mount['Destination'])
+                        need(mount['Source'] in ('/run/inner-docker/docker.sock', '/artifacts/replicas'))
+                        path = Path(mount['Source'])
+                        need(path == path.resolve(strict=True) and not path.is_symlink())
+                        info = path.stat()
+                        need(info.st_uid == os.geteuid())
+                        if mount['Source'].endswith('.sock'):
+                            need(stat.S_ISSOCK(info.st_mode))
+                        else:
+                            need(stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) & 0o077 == 0)
+                    else:
+                        need(not mount['RW'] and mount['Source'].startswith('/work/'))
+                        need(configured[0].get('read_only') is True)
+                else:
+                    need(mount['Type'] == 'tmpfs')
+        for name, expected in self.marker['resources']['networks'].items():
+            row = json.loads(self.docker('network', 'inspect', name))[0]
+            network_project = self.marker['project'] if name.startswith(self.marker['project'] + '_') else name.removesuffix('_kafka')
+            need(row['Id'] == expected and row['Labels'].get('com.docker.compose.project') == network_project)
+            need(row['Driver'] == 'bridge' and row['Scope'] == 'local')
+            if name == self.marker['project'] + '_bank':
+                need(row.get('Internal') is True)
+        for name, expected in self.marker['resources']['volumes'].items():
+            row = json.loads(self.docker('volume', 'inspect', name))[0]
+            need(row['Labels'].get('com.docker.compose.project') == self.marker['project'])
+            need(row['Driver'] == 'local' and row['Scope'] == 'local' and not row.get('Options'))
+            need(row['CreatedAt'] == expected['created_at'])
+
+    def sql(self, service, statement):
+        need(service in ('ledger-db', 'payment-db'))
+        self.inventory()  # Includes exact owning DB identity immediately before SQL.
+        env = self.model['services'][service]['environment']
+        need(env['POSTGRES_DB'] == 'bank' and env['POSTGRES_USER'] == 'bank')
+        return self.docker('exec', '-i', self.marker['resources']['containers'][service],
+                           'psql', '-X', '-qAt', '-U', 'bank', '-d', 'bank', '-v', 'ON_ERROR_STOP=1',
+                           data=statement).strip()
+
+    def http(self, gateway, method, path, token, body=None, key=None):
+        need(gateway in ('gateway-g1', 'gateway-g2', 'edge'))
+        headers = {'Content-Type': 'application/json'}
+        if token is not None:
+            headers['Authorization'] = 'Bearer ' + token
+        if key is not None:
+            headers['Idempotency-Key'] = key
+        if gateway == 'edge':
+            need(self.edge_context is not None)
+            need(path.startswith('/') and not path.startswith('//') and '\r' not in path and '\n' not in path)
+            headers['Host'] = 'replica.fixture.local:8443'
+            connection = EdgeConnection('replica.fixture.local', 8443, timeout=20, context=self.edge_context)
+            start = time.monotonic()
+            try:
+                connection.request(method, path, body=None if body is None else json.dumps(body).encode(), headers=headers)
+                response = connection.getresponse()
+                raw = response.read(65537)
+                need(len(raw) <= 65536)
+                return response.status, http_body(response.status, raw)
+            finally:
+                connection.close()
+                self.samples.append(time.monotonic() - start)
+        request = urllib.request.Request('http://' + gateway + ':8080' + path,
+                    data=None if body is None else json.dumps(body).encode(), headers=headers, method=method)
+        start = time.monotonic()
+        try:
+            response = urllib.request.build_opener(NoRedirect).open(request, timeout=20)
+        except urllib.error.HTTPError as error:
+            response = error
+        with response:
+            raw = response.read(65537)
+            need(len(raw) <= 65536)
+            result = response.status, http_body(response.status, raw)
+        self.samples.append(time.monotonic() - start)
+        return result
+
+    def sessions(self):
+        need(set(self.credentials) == {'sender', 'recipient'})
+        need(self.credentials['sender']['identity_id'] != self.credentials['recipient']['identity_id'])
+        need(self.credentials['sender']['wallet_id'] != self.credentials['recipient']['wallet_id'])
+        need(self.credentials['sender']['phone_number'] != self.credentials['recipient']['phone_number'])
+        for role in ('sender', 'recipient'):
+            fixture = self.credentials[role]
+            need(set(fixture) == {'identity_id', 'phone_number', 'wallet_id', 'tokens'})
+            canonical(fixture['identity_id']); canonical(fixture['wallet_id'])
+            need(re.fullmatch(r'\+9715[024568][0-9]{7}', fixture['phone_number']))
+            need(len(fixture['tokens']) == (2 if role == 'sender' else 1))
+            need(len(set(fixture['tokens'])) == len(fixture['tokens']))
+            for token in fixture['tokens']:
+                need(isinstance(token, str) and 16 <= len(token) <= 4096)
+                for gateway in ('gateway-g1', 'gateway-g2'):
+                    status, body = self.http(gateway, 'GET', '/v1/auth/me', token)
+                    need(status == 200 and body['id'] == fixture['identity_id'])
+
+    def financial(self):
+        need(self.edge_context is not None)
+        self.sessions()
+        sender, recipient = self.credentials['sender'], self.credentials['recipient']
+        tokens = sender['tokens']
+        status, body = self.http('gateway-g1', 'GET', '/v1/wallets', tokens[0])
+        need(status == 200)
+        wallet = next(w for w in body['wallets'] if w['id'] == sender['wallet_id'])
+        need(wallet['currency'] == 'AED' and wallet['status'] == 'ACTIVE' and wallet['provisioning_status'] == 'READY')
+        need(wallet['owner_id'] == sender['identity_id'])
+        account = canonical(wallet['ledger_account_id'])
+        for fixture in (sender, recipient):
+            code, balance = self.http('gateway-g1', 'GET', '/v1/wallets/' + canonical(fixture['wallet_id']) + '/balance', fixture['tokens'][0])
+            need(code == 200 and balance['currency'] == 'AED' and balance['balance_minor'] == 0)
+        # Sole financial fixture: explicit clearing counterpart, immutable production transfer/triggers.
+        clearing, clearing_wallet, funding = (str(uuid.uuid4()) for _ in range(3))
+        self.sql('ledger-db', f"BEGIN; INSERT INTO accounts(id,wallet_id,currency,account_kind) VALUES ('{clearing}','{clearing_wallet}','AED','CLEARING'); INSERT INTO transfers(payment_id,debit_account_id,credit_account_id,currency,amount_minor) VALUES ('{funding}','{clearing}','{account}','AED',10000); COMMIT;")
+        payload = {'source_wallet_id': sender['wallet_id'], 'recipient_id': recipient['identity_id'],
+                   'recipient_phone': recipient['phone_number'], 'currency': 'AED', 'amount_minor': 125}
+        key = uuid.uuid4().hex
+        def admit(index):
+            code, payment = self.http('edge', 'POST', '/v1/payments', tokens[index % 2], payload, key)
+            need(code in (200, 202))
+            return canonical(payment['id'])
+        self.inventory()
+        stopped = self.marker['resources']['containers']['payment-b']
+        ledgers = [self.marker['resources']['containers'][name] for name in ('ledger-service', 'ledger-b')]
+        # Authoritative handlers are stopped first: admission must remain durably
+        # pending, so stopping Payment B cannot accidentally test an already completed transfer.
+        try:
+            self.docker('stop', '--time', '35', *ledgers, timeout=60)
+            before_edge = self.snapshots(('gateway-g1', 'gateway-g2'))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                payments = list(pool.map(admit, range(4)))
+            after_edge = self.snapshots(('gateway-g1', 'gateway-g2'))
+            edge_deltas = {alias: sum(row['started_attempts'] - before_edge[alias][name]['started_attempts']
+                                     for name, row in rows.items() if name.startswith('payment/'))
+                           for alias, rows in after_edge.items()}
+            need(all(value > 0 for value in edge_deltas.values()) and sum(edge_deltas.values()) == 4)
+            payment_b_starts = sum(rows['payment/payment-b:9090']['started_attempts'] - before_edge[alias]['payment/payment-b:9090']['started_attempts']
+                                   for alias, rows in after_edge.items())
+            need(payment_b_starts > 0)
+            need(len(set(payments)) == 1)
+            payment = payments[0]
+            code, pending = self.http('gateway-g1', 'GET', '/v1/payments/' + payment, tokens[0])
+            need(code == 200 and pending['status'] == 'PENDING')
+            need(self.sql('payment-db', f"SELECT transport_mode FROM payments WHERE id='{payment}';") == 'KAFKA')
+            need(self.sql('ledger-db', f"SELECT count(*) FROM transfers WHERE payment_id='{payment}';") == '0')
+            self.inventory()
+            self.docker('stop', '--time', '35', stopped, timeout=45)
+            deadline = time.monotonic() + 180
+            while True:
+                code, replay = self.http('edge', 'POST', '/v1/payments', tokens[1], payload, key)
+                need(code in (200, 202, 503))
+                if code != 503:
+                    need(canonical(replay['id']) == payment)
+                    break
+                need(time.monotonic() < deadline)
+                time.sleep(0.25)
+            need(replay['status'] == 'PENDING')
+            self.inventory()
+            self.docker('start', *ledgers)
+            while True:
+                code, state = self.http('gateway-g2', 'GET', '/v1/payments/' + payment, tokens[1])
+                need(code in (200, 503))
+                if code == 200 and state['status'] == 'COMPLETED':
+                    break
+                need(code != 200 or state['status'] == 'PENDING')
+                need(time.monotonic() < deadline)
+                time.sleep(0.25)
+        finally:
+            self.inventory()
+            self.docker('start', stopped, *ledgers)
+        code, _ = self.http('gateway-g1', 'POST', '/v1/payments', tokens[0], dict(payload, amount_minor=126), key)
+        need(code == 409)
+        code, _ = self.http('gateway-g2', 'GET', '/v1/wallets/' + sender['wallet_id'] + '/balance', recipient['tokens'][0])
+        need(code == 404)
+        code, _ = self.http('gateway-g2', 'POST', '/v1/payments', recipient['tokens'][0], payload, key)
+        need(code == 404)
+        # Source IDs are canonical, generated or round-tripped; no arbitrary SQL fragments enter here.
+        need(self.sql('ledger-db', f"SELECT count(*) FROM transfers WHERE payment_id='{payment}';") == '1')
+        need(self.sql('ledger-db', f"SELECT count(*) FROM transfers WHERE payment_id='{payment}' AND currency='AED' AND amount_minor=125;") == '1')
+        need(self.sql('ledger-db', f"SELECT count(*)||':'||sum(amount_minor)::text FROM postings WHERE payment_id='{payment}' AND currency='AED';") == '2:0')
+        need(self.sql('ledger-db', 'SELECT coalesce(sum(amount_minor),0) FROM postings;') == '0')
+        need(self.sql('ledger-db', 'SELECT count(*) FROM accounts a WHERE a.balance_minor<>coalesce((SELECT sum(p.amount_minor) FROM postings p WHERE p.account_id=a.id),0);') == '0')
+        need(self.sql('payment-db', f"SELECT count(*) FROM notifications WHERE payment_id='{payment}';") == '2')
+        sender_id, recipient_id = canonical(sender['identity_id']), canonical(recipient['identity_id'])
+        need(self.sql('payment-db', f"SELECT count(*) FROM notifications WHERE payment_id='{payment}' AND amount_minor=125 AND ((owner_id='{sender_id}' AND type='PAYMENT_COMPLETED') OR (owner_id='{recipient_id}' AND type='PAYMENT_RECEIVED'));") == '2')
+        need(self.sql('ledger-db', f"SELECT count(*) FROM ledger_result_outbox WHERE payment_id='{payment}';") == '1')
+        outgoing = json.loads(self.sql('ledger-db', f"SELECT json_build_object('event_id',event_id,'hash',payload_hash,'event_text',convert_from(event_bytes,'UTF8')) FROM ledger_result_outbox WHERE payment_id='{payment}';"))
+        event_id = canonical(outgoing['event_id'])
+        envelope = json.loads(outgoing['event_text'])
+        need(re.fullmatch('[a-f0-9]{64}', outgoing['hash']))
+        need(hashlib.sha256(outgoing['event_text'].encode()).hexdigest() == outgoing['hash'])
+        need(envelope['event_id'] == event_id and envelope['payment_id'] == payment and envelope['message_type'] == 'TransferResult')
+        need(envelope['saga_id'] == payment and envelope['producer'] == 'ledger-service' and envelope['schema_version'] == 1)
+        need(envelope['payload']['requester_id'] == sender_id and envelope['payload']['outcome'] == 'POSTED')
+        need(envelope['payload']['currency'] == 'AED' and envelope['payload']['amount_minor'] == 125)
+        debit, credit = canonical(envelope['payload']['debit_account_id']), canonical(envelope['payload']['credit_account_id'])
+        need(self.sql('ledger-db', f"SELECT count(*) FROM transfers WHERE payment_id='{payment}' AND debit_account_id='{debit}' AND credit_account_id='{credit}';") == '1')
+        command_id = canonical(envelope['causation_id'])
+        correlation_id = canonical(envelope['correlation_id'])
+        need(self.sql('payment-db', f"SELECT count(*) FROM payment_sagas WHERE payment_id='{payment}' AND state='COMPLETED' AND result_event_id='{event_id}' AND command_event_id='{command_id}' AND correlation_id='{correlation_id}';") == '1')
+        need(self.sql('payment-db', f"SELECT count(*) FROM payment_message_inbox WHERE handler='payment-ledger-result-v1' AND payment_id='{payment}' AND event_id='{event_id}' AND payload_hash='{outgoing['hash']}' AND disposition='APPLIED';") == '1')
+        need(self.sql('payment-db', f"SELECT count(*) FROM payment_message_inbox WHERE payment_id='{payment}' AND disposition='APPLIED';") == '1')
+        need(self.sql('payment-db', f"SELECT count(*) FROM payment_message_outbox WHERE payment_id='{payment}' AND message_type='PostTransfer' AND event_id='{command_id}';") == '1')
+        # The same client key is a distinct legitimate command for the other owner.
+        reverse = {'source_wallet_id': recipient['wallet_id'], 'recipient_id': sender['identity_id'],
+                   'recipient_phone': sender['phone_number'], 'currency': 'AED', 'amount_minor': 1}
+        code, other = self.http('edge', 'POST', '/v1/payments', recipient['tokens'][0], reverse, key)
+        need(code in (200, 202))
+        other_id = canonical(other['id'])
+        need(other_id != payment)
+        def other_completed():
+            status, body = self.http('edge', 'GET', '/v1/payments/' + other_id, recipient['tokens'][0])
+            need(status == 200)
+            need(body['status'] in ('PENDING', 'COMPLETED'))
+            return body['status'] == 'COMPLETED'
+        self.wait(other_completed, 180)
+        need(self.sql('payment-db', f"SELECT count(*) FROM payments WHERE (id='{payment}' AND requester_id='{sender_id}') OR (id='{other_id}' AND requester_id='{recipient_id}');") == '2')
+        need(self.sql('ledger-db', f"SELECT count(*) FROM transfers WHERE payment_id='{other_id}' AND amount_minor=1 AND currency='AED';") == '1')
+        need(self.sql('ledger-db', f"SELECT count(*)||':'||sum(amount_minor)::text FROM postings WHERE payment_id='{other_id}';") == '2:0')
+        for fixture, expected_balance in ((sender, 9876), (recipient, 124)):
+            code, balance = self.http('edge', 'GET', '/v1/wallets/' + fixture['wallet_id'] + '/balance', fixture['tokens'][0])
+            need(code == 200 and balance['currency'] == 'AED' and balance['balance_minor'] == expected_balance)
+        code, rejection = self.http('gateway-g1', 'POST', '/v1/payments', tokens[0], dict(payload, amount_minor=20000), uuid.uuid4().hex)
+        need(code in (200, 202))
+        rejected_id = canonical(rejection['id'])
+        def declined():
+            status, body = self.http('gateway-g2', 'GET', '/v1/payments/' + rejected_id, tokens[1])
+            need(status == 200)
+            if body['status'] == 'PENDING': return False
+            need(body['status'] == 'REJECTED' and body['rejection_reason'] == 'INSUFFICIENT_FUNDS')
+            return True
+        self.wait(declined, 180)
+        need(self.sql('ledger-db', f"SELECT count(*) FROM transfers WHERE payment_id='{rejected_id}';") == '0')
+        need(self.sql('payment-db', f"SELECT count(*) FROM notifications WHERE payment_id='{rejected_id}';") == '1')
+        need(self.sql('payment-db', f"SELECT count(*) FROM notifications WHERE payment_id='{rejected_id}' AND owner_id='{sender_id}' AND type='PAYMENT_REJECTED';") == '1')
+        need(self.sql('ledger-db', 'SELECT coalesce(sum(amount_minor),0) FROM postings;') == '0')
+        need(self.sql('ledger-db', 'SELECT count(*) FROM accounts a WHERE a.balance_minor<>coalesce((SELECT sum(p.amount_minor) FROM postings p WHERE p.account_id=a.id),0);') == '0')
+        return {'two_public_gateways': True, 'two_real_auth_tokens_same_owner': True,
+                'real_edge_tls_ingress_both_gateway_dispatch_deltas': edge_deltas,
+                'edge_admission_no_extra_payment_client_dispatch': True,
+                'edge_uncertain_upstream_wire_retry': 'NOT_CLAIMED',
+                'stable_requester_key_payload_payment': True, 'one_balanced_transfer': True,
+                'all_account_projections_reconciled': True, 'kafka_result_event_confirmed': True,
+                'one_ledger_result_event_matches_applied_payment_inbox_and_saga': True,
+                'legitimate_other_owner_same_key_distinct_payment': True,
+                'payment_b_client_start_delta': payment_b_starts,
+                'payment_b_winning_admission_instance': 'NOT_CLAIMED',
+                'new_accounts_start_zero': True, 'foreign_wallet_rejected': True,
+                'insufficient_funds_no_posting_sender_notice_only': True,
+                'fault_window': 'both ledger handlers stopped before durable PENDING; Payment B stopped before ledger recovery'}
+
+    def edge_closure(self):
+        need(self.edge_context is not None)
+        sender = self.credentials['sender']
+        paths = ('/internal/rpc-pools', '/internal/metrics', '/v1/internal/rpc-pools',
+                 '/v1/internal/assistant/wallets', '/v1/internal/assistant/payments/page',
+                 '/v1/internal/assistant/wallets/' + canonical(sender['wallet_id']) + '/balance',
+                 '/v1/internal/identities/' + canonical(sender['identity_id']) + '/sms-contact')
+        for path in paths:
+            for token in (None, sender['tokens'][0]):
+                code, _ = self.http('edge', 'GET', path, token)
+                need(code in (401, 403, 404, 405))
+        return {'private_paths_checked': len(paths), 'ordinary_bearer_cannot_access_private_routes': True,
+                'metrics_not_exposed_at_edge': True}
+
+    def capacity(self, config):
+        self.inventory()
+        quota = self.quota(config)
+        try:
+            # Wait for a real Redis window boundary; never rewrite/reset counters.
+            seconds, micros = map(int, quota.command('TIME'))
+            delay = 60 - seconds % 60 + 0.1
+            time.sleep(delay)
+            sha = hashlib.sha1((ROOT / 'app-gateway/src/main/resources/quota/v1/gate.lua').read_bytes()).hexdigest()
+            key = os.urandom(32)  # Synthetic owner namespace, never an Auth credential.
+            owners = [base64.urlsafe_b64encode(hmac.new(key, ('synthetic-capacity-' + str(index)).encode(), hashlib.sha256).digest()).decode().rstrip('=') for index in range(4097)]
+            windows = set()
+            for index, owner in enumerate(owners):
+                reply = quota.command('EVALSHA', sha, 3, 'armoney:quota:v1:meta', 'armoney:quota:v1:state',
+                                      'armoney:quota:v1:owners', 'ASSISTANT', owner, sha)
+                need(isinstance(reply, list) and len(reply) == 3 and reply[0] == (1 if index < 4096 else 0))
+                windows.add(reply[2])
+            need(len(windows) == 1)
+            # A retained owner still has its slot, while a new owner is denied.
+            retained = quota.command('EVALSHA', sha, 3, 'armoney:quota:v1:meta', 'armoney:quota:v1:state',
+                                     'armoney:quota:v1:owners', 'ASSISTANT', owners[0], sha)
+            need(retained[0] == 1 and retained[2] in windows)
+            need(quota.command('HLEN', 'armoney:quota:v1:owners') == 4096)
+            return {'scope': 'actual_redis_tls_protocol_synthetic_owners_no_auth_claim',
+                    'new_owner_allows': 4096, 'new_owner_exhausted': 1,
+                    'existing_owner_retained': True, 'one_redis_authoritative_window': True}
+        finally:
+            quota.close()
+
+    def public_quotas(self, config):
+        self.sessions()
+        self.inventory()
+        quota = self.quota(config)
+        def fresh_window():
+            seconds, _ = map(int, quota.command('TIME'))
+            time.sleep(60 - seconds % 60 + 0.1)
+        try:
+            fresh_window()
+            credentials = {'email': 'replica-no-account-' + uuid.uuid4().hex + '@example.invalid',
+                           'password': uuid.uuid4().hex + '!Synthetic'}
+            auth_status = []
+            for index in range(60):
+                code, _ = self.http(('gateway-g1', 'gateway-g2')[index % 2], 'POST', '/v1/auth/login', None, credentials)
+                auth_status.append(code)
+            before_exhausted = self.snapshots(('gateway-g1', 'gateway-g2'))
+            for gateway in ('gateway-g1', 'gateway-g2'):
+                code, _ = self.http(gateway, 'POST', '/v1/auth/login', None, credentials)
+                auth_status.append(code)
+            after_exhausted = self.snapshots(('gateway-g1', 'gateway-g2'))
+            need(auth_status[:60] == [401] * 60 and auth_status[60:] == [429, 429])
+            need(all(after_exhausted[alias][key]['started_attempts'] == entry['started_attempts']
+                     for alias, rows in before_exhausted.items() for key, entry in rows.items() if key.startswith('auth/')))
+            need(quota.command('HGET', 'armoney:quota:v1:state', 'auth_count') == '60')
+            auth_witness = {'scope': 'two_public_gateways_shared_redis_credential_attempt_limit',
+                            'real_auth_denials': 60, 'shared_exhausted': 2,
+                            'exhausted_requests_auth_client_start_delta': 0,
+                            'auth_hash_starts_per_process': 'NOT_INSTRUMENTED_NOT_CLAIMED'}
+            fresh_window()
+            tokens = self.credentials['sender']['tokens']
+            replies = []
+            for index in range(11):
+                code, _ = self.http(('gateway-g1', 'gateway-g2')[index % 2], 'POST', '/v1/assistant/messages',
+                                    tokens[index % 2], {'message': 'Explain the AED minor-unit policy without account details.'})
+                replies.append(code)
+            need(replies[:10] == [200] * 10 and replies[10] == 429)
+            need(quota.command('HLEN', 'armoney:quota:v1:owners') == 1)
+            need(quota.command('HVALS', 'armoney:quota:v1:owners') == ['10'])
+            return auth_witness, {'scope': 'two_real_auth_tokens_same_owner_two_public_gateways',
+                                  'successful_turns': 10, 'shared_exhausted': 1,
+                                  'owner_slots': 1, 'carrier_or_financial_claim': False}
+        finally:
+            quota.close()
+
+    def quota(self, config):
+        quota = Quota(config)
+        try:
+            bootstrap = self.active_bootstrap
+            need(quota.command('HGET', 'armoney:quota:v1:meta', 'boot_id') == bootstrap['boot_id'])
+            need(quota.command('HGET', 'armoney:quota:v1:meta', 'not_before_us') == str(bootstrap['not_before_us']))
+            sha = hashlib.sha1((ROOT / 'app-gateway/src/main/resources/quota/v1/gate.lua').read_bytes()).hexdigest()
+            need(quota.command('HGET', 'armoney:quota:v1:meta', 'script_sha1') == sha)
+            seconds, micros = map(int, quota.command('TIME'))
+            need(seconds * 1_000_000 + micros >= bootstrap['not_before_us'])
+            need(seconds // 60 > self.marker['setup_complete_redis_minute'])
+            return quota
+        except Exception:
+            quota.close()
+            raise
+
+    def snapshots(self, aliases=('gateway-g1', 'gateway-g2', 'wallet-a', 'wallet-b')):
+        need(self.metrics_key is not None)
+        result = {}
+        for alias in aliases:
+            need(alias in ('gateway-g1', 'gateway-g2', 'wallet-a', 'wallet-b'))
+            request = urllib.request.Request('http://' + alias + ':8080/internal/rpc-pools',
+                                             headers={'X-Service-Key': self.metrics_key})
+            with urllib.request.urlopen(request, timeout=5) as response:
+                need(response.status == 200)
+                raw = response.read(32769)
+                need(len(raw) <= 32768)
+                body = json.loads(raw)
+            need(set(body) == {'pools'})
+            need(set(body['pools']) == ({'auth', 'user', 'wallet', 'payment'} if alias.startswith('gateway') else {'ledger'}))
+            rows = {}
+            for name, pool in body['pools'].items():
+                need(set(pool) == {'mode', 'endpoints'} and pool['mode'] == 'balanced')
+                need(1 <= len(pool['endpoints']) <= 8)
+                for endpoint in pool['endpoints']:
+                    need(set(endpoint) == {'authority', 'eligible', 'lastSuccessAgeMs', 'started_attempts', 'failed_attempts'})
+                    need(type(endpoint['eligible']) is bool)
+                    need(all(type(endpoint[k]) is int for k in ('lastSuccessAgeMs', 'started_attempts', 'failed_attempts')))
+                    need(endpoint['lastSuccessAgeMs'] >= -1 and 0 <= endpoint['failed_attempts'] <= endpoint['started_attempts'])
+                    expected = {'auth': ('auth-a:9090', 'auth-b:9090'), 'user': ('user-a:9090', 'user-b:9090'),
+                                'wallet': ('wallet-a:9090', 'wallet-b:9090'), 'payment': ('payment-a:9090', 'payment-b:9090'),
+                                'ledger': ('ledger-a:9090', 'ledger-b:9090')}[name]
+                    need(endpoint['authority'] in expected)
+                    key = name + '/' + endpoint['authority']
+                    need(key not in rows)
+                    rows[key] = endpoint
+                need({e['authority'] for e in pool['endpoints']} == set(expected))
+            result[alias] = rows
+        return result
+
+    @staticmethod
+    def wait(action, timeout=30):
+        deadline = time.monotonic() + timeout
+        while True:
+            value = action()
+            if value: return value
+            need(time.monotonic() < deadline)
+            time.sleep(0.2)
+
+    def reads(self, count=8):
+        sender = self.credentials['sender']
+        paths = ('/v1/auth/me', '/v1/users/me', '/v1/wallets', '/v1/payments',
+                 '/v1/wallets/' + canonical(sender['wallet_id']) + '/balance',
+                 '/v1/wallets/' + canonical(sender['wallet_id']) + '/balance')
+        for index in range(count):
+            for path in paths:
+                code, _ = self.http(('gateway-g1', 'gateway-g2')[index % 2], 'GET', path, sender['tokens'][index % 2])
+                need(code == 200)
+
+    def eligibility(self):
+        self.sessions()
+        self.wait(lambda: all(e['eligible'] for rows in self.snapshots().values() for e in rows.values()))
+        before = self.snapshots()
+        self.reads(16)
+        after = self.snapshots()
+        need(all(after[alias][key]['started_attempts'] > entry['started_attempts']
+                 for alias, rows in before.items() for key, entry in rows.items()))
+        stopped = [self.marker['resources']['containers'][service] for service in
+                   ('auth-b', 'user-b', 'wallet-b', 'payment-b', 'ledger-b')]
+        self.inventory()
+        self.docker('stop', '--time', '35', *stopped, timeout=60)
+        try:
+            def removed():
+                snapshots = self.snapshots(('gateway-g1', 'gateway-g2', 'wallet-a'))
+                return snapshots if all(not entry['eligible'] and entry['lastSuccessAgeMs'] >= 5000
+                    for rows in snapshots.values() for key, entry in rows.items() if '-b:' in key) else None
+            removed_snapshot = self.wait(removed, 30)
+            self.reads(8)
+            stable = self.snapshots(('gateway-g1', 'gateway-g2', 'wallet-a'))
+            need(all(stable[alias][key]['started_attempts'] == entry['started_attempts']
+                     for alias, rows in removed_snapshot.items() for key, entry in rows.items() if '-b:' in key))
+        finally:
+            self.inventory()
+            self.docker('start', *stopped)
+        self.wait(lambda: all(e['eligible'] for rows in self.snapshots().values() for e in rows.values()), 45)
+        before = self.snapshots()
+        self.reads(16)
+        after = self.snapshots()
+        need(all(after[alias][key]['started_attempts'] > entry['started_attempts']
+                 for alias, rows in before.items() for key, entry in rows.items()))
+        return {'both_up_business_client_starts': True, 'all_five_secondaries_removed': True,
+                'stale_health_age_at_least_5000ms': True, 'no_dispatch_to_ineligible_endpoints': True,
+                'business_dispatch_after_readmission': True, 'scope': 'client_start_observations_not_server_execution_or_hashing'}
+
+    def fault_config(self, config):
+        need(set(config) == {'admin', 'gateways_helper', 'assistant_helper'})
+        need(config['gateways_helper'] == 'fault-gateway' and config['assistant_helper'] == 'fault-assistant')
+        need({'fault-gateway', 'fault-assistant'} <= set(self.marker['resources']['containers']))
+        return config
+
+    def address(self, service, suffix):
+        row = json.loads(self.docker('inspect', self.marker['resources']['containers'][service]))[0]
+        address = row['NetworkSettings']['Networks'][self.marker['project'] + '_' + suffix]['IPAddress']
+        need(re.fullmatch(r'(?:[0-9]{1,3}\.){3}[0-9]{1,3}', address))
+        need(all(int(part) <= 255 for part in address.split('.')))
+        return address
+
+    def rule(self, helper, chain, address, port, operation):
+        self.inventory()
+        need(helper in ('fault-gateway', 'fault-assistant') and chain in ('INPUT', 'OUTPUT'))
+        need(port in (6379, 9090) and operation in ('install', 'counter', 'remove'))
+        identity = self.marker['resources']['containers'][helper]
+        tag = 'armoney-proof-' + self.marker['project'].removeprefix('armoney-replicated-test-')
+        spec = [chain, '-p', 'tcp', '-s' if chain == 'INPUT' else '-d', address,
+                '--sport' if chain == 'INPUT' else '--dport', str(port), '-m', 'comment', '--comment', tag, '-j', 'DROP']
+        if operation == 'counter':
+            rows = self.docker('exec', identity, 'iptables', '-w', '3', '-n', '-v', '-x', '-L', chain)
+            matches = [line for line in rows.splitlines() if tag in line]
+            need(len(matches) == 1)
+            return int(matches[0].split()[0])
+        self.docker('exec', identity, 'iptables', '-w', '3', '-I' if operation == 'install' else '-D', *spec)
+        if operation == 'remove':
+            rows = self.docker('exec', identity, 'iptables', '-w', '3', '-n', '-v', '-x', '-L', chain)
+            need(all(tag not in line for line in rows.splitlines()))
+
+    @staticmethod
+    def no_starts(before, after, prefix='auth/'):
+        return all(after[alias][key]['started_attempts'] == entry['started_attempts']
+                   for alias, rows in before.items() for key, entry in rows.items() if key.startswith(prefix))
+
+    def drain_origin(self, fault_config, quota_config):
+        self.fault_config(fault_config)
+        self.sessions()
+        quota = self.quota(quota_config)
+        try:
+            seconds, _ = map(int, quota.command('TIME'))
+            time.sleep(60 - seconds % 60 + 0.1)
+        finally:
+            quota.close()
+        sender = self.credentials['sender']
+        token = sender['tokens'][0]
+        code, expected = self.http('gateway-g2', 'GET', '/v1/wallets/' + sender['wallet_id'] + '/balance', token)
+        need(code == 200)
+        helper = fault_config['assistant_helper']
+        gateway = self.marker['resources']['containers']['app-gateway']
+        first = None
+        hold_seconds = []
+        for mode in ('drain', 'origin-loss'):
+            address = self.address('app-gateway', 'bank')
+            installed = False
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                try:
+                    # Set intent before install so a lost exec response still attempts exact removal.
+                    installed = True
+                    self.rule(helper, 'OUTPUT', address, 9090, 'install')
+                    turn_started = time.monotonic()
+                    future = pool.submit(self.http, 'gateway-g1', 'POST', '/v1/assistant/messages', token,
+                                         {'message': 'What is my AED wallet balance?'})
+                    self.wait(lambda: self.rule(helper, 'OUTPUT', address, 9090, 'counter') > 0, 8)
+                    before = self.snapshots(('gateway-g2',))
+                    self.docker('kill', '--signal', 'TERM' if mode == 'drain' else 'KILL', gateway)
+                    if mode == 'drain':
+                        def draining():
+                            request = urllib.request.Request('http://gateway-g1:8080/health/ready')
+                            try:
+                                with urllib.request.urlopen(request, timeout=1) as response:
+                                    return response.status == 503
+                            except urllib.error.HTTPError as error:
+                                return error.code == 503
+                        self.wait(draining, 5)
+                        need(json.loads(self.docker('inspect', gateway))[0]['State']['Running'])
+                        code, _ = self.http('gateway-g1', 'GET', '/v1/auth/me', token)
+                        need(code == 503)
+                    self.rule(helper, 'OUTPUT', address, 9090, 'remove')
+                    installed = False
+                    hold_seconds.append(time.monotonic() - turn_started)
+                    need(hold_seconds[-1] < 10)
+                    if mode == 'drain':
+                        code, body = future.result(timeout=15)
+                        need(code == 200)
+                        need(any(row == expected for row in body['facts']['wallets']))
+                        first = True
+                    else:
+                        try:
+                            code, _ = future.result(timeout=15)
+                            need(code >= 500)
+                        except (urllib.error.URLError, ConnectionError, TimeoutError):
+                            pass  # Unknown transport result, never accepted as success.
+                        need(self.no_starts(before, self.snapshots(('gateway-g2',)), prefix=''))
+                finally:
+                    if installed:
+                        self.rule(helper, 'OUTPUT', address, 9090, 'remove')
+                    self.inventory()
+                    self.docker('start', gateway)
+                    self.wait(lambda: all(e['eligible'] for e in self.snapshots(('gateway-g1',))['gateway-g1'].values()), 30)
+                    self.docker('restart', self.marker['resources']['containers'][fault_config['gateways_helper']])
+        code, body = self.http('gateway-g2', 'POST', '/v1/assistant/messages', sender['tokens'][1],
+                               {'message': 'What is my AED wallet balance?'})
+        need(code == 200 and any(row == expected for row in body['facts']['wallets']))
+        return {'drop_counter_callback_attempt_witness': True, 'drain_readiness_and_new_request_503': True,
+                'existing_turn_completed_with_real_grounded_balance': first,
+                'origin_loss_failed_closed_without_other_gateway_dispatch': True,
+                'fresh_other_pair_turn_succeeded': True, 'drain_timeout_ceiling_source_seconds': 35,
+                'callback_drop_hold_seconds': hold_seconds,
+                'physical_35_second_timeout_exhaustion': 'NOT_CLAIMED'}
+
+    def redis_faults(self, fault_config, quota_config):
+        self.fault_config(fault_config)
+        self.inventory()
+        admin_config = fault_config['admin']
+        admin = Quota(admin_config, admin=True)
+        observer = self.quota(quota_config)
+        script = (ROOT / 'app-gateway/src/main/resources/quota/v1/gate.lua').read_text()
+        sha = hashlib.sha1(script.encode()).hexdigest()
+        login = {'email': 'quota-fault-' + uuid.uuid4().hex + '@example.invalid',
+                 'password': uuid.uuid4().hex + '!Synthetic'}
+        witnesses = {}
+        def denied_without_dispatch():
+            before = self.snapshots(('gateway-g1', 'gateway-g2'))
+            for alias in ('gateway-g1', 'gateway-g2'):
+                code, _ = self.http(alias, 'POST', '/v1/auth/login', None, login)
+                need(code == 503)
+            need(self.no_starts(before, self.snapshots(('gateway-g1', 'gateway-g2'))))
+        try:
+            seconds, _ = map(int, observer.command('TIME'))
+            time.sleep(60 - seconds % 60 + 0.1)
+            # Explicit warmup before one uncertain operation; never retry that operation.
+            code, _ = self.http('gateway-g1', 'POST', '/v1/auth/login', None, login)
+            need(code == 401)
+            count = int(observer.command('HGET', 'armoney:quota:v1:state', 'auth_count'))
+            before = self.snapshots(('gateway-g1',))
+            address = self.address('redis-quota', 'quota-admission')
+            helper = fault_config['gateways_helper']
+            installed = False
+            try:
+                installed = True
+                self.rule(helper, 'INPUT', address, 6379, 'install')
+                code, _ = self.http('gateway-g1', 'POST', '/v1/auth/login', None, login)
+                need(code == 503)
+                need(self.rule(helper, 'INPUT', address, 6379, 'counter') > 0)
+                need(int(observer.command('HGET', 'armoney:quota:v1:state', 'auth_count')) == count + 1)
+                need(self.no_starts(before, self.snapshots(('gateway-g1',))))
+                time.sleep(0.5)
+                need(int(observer.command('HGET', 'armoney:quota:v1:state', 'auth_count')) == count + 1)
+                witnesses['lost_evalsha_reply_consumed_once_no_auth_dispatch_no_retry'] = True
+            finally:
+                if installed:
+                    self.rule(helper, 'INPUT', address, 6379, 'remove')
+            # Recovery is a new explicit request only after transport restoration.
+            def recovered():
+                code, _ = self.http('gateway-g1', 'POST', '/v1/auth/login', None, login)
+                need(code in (401, 503))
+                return code == 401
+            self.wait(recovered, 10)
+            old_memory = admin.command('CONFIG', 'GET', 'maxmemory')
+            need(len(old_memory) == 2 and old_memory[0] == 'maxmemory' and old_memory[1].isdigit())
+            try:
+                need(admin.command('CONFIG', 'SET', 'maxmemory', '1') == 'OK')
+                try:
+                    admin.command('EVALSHA', sha, 3, 'armoney:quota:v1:meta', 'armoney:quota:v1:state',
+                                  'armoney:quota:v1:owners', 'AUTH', '', sha)
+                    raise Failed('Native Redis OOM was not observed')
+                except QuotaRejected as error:
+                    need(error.code == 'OOM')
+                denied_without_dispatch()
+                witnesses['native_redis_oom_fail_closed'] = True
+                witnesses['mid_lua_partial_oom'] = 'NOT_CLAIMED'
+            finally:
+                need(admin.command('CONFIG', 'SET', 'maxmemory', old_memory[1]) == 'OK')
+            count = observer.command('HGET', 'armoney:quota:v1:state', 'auth_count')
+            need(admin.command('SCRIPT', 'FLUSH') == 'OK')
+            denied_without_dispatch()
+            need(observer.command('HGET', 'armoney:quota:v1:state', 'auth_count') == count)
+            need(admin.command('SCRIPT', 'LOAD', script) == sha)
+            need(observer.command('HGET', 'armoney:quota:v1:state', 'auth_count') == count)
+            self.wait(recovered, 10)
+            witnesses['noscript_no_reload_or_replay_by_request'] = True
+            # These are deliberately injected invalid states, not evidence of mid-Lua OOM.
+            admin.command('HSET', 'armoney:quota:v1:state', 'phase', 'ROTATING')
+            denied_without_dispatch()
+            witnesses['injected_partial_state_fail_closed'] = True
+            admin.command('DEL', 'armoney:quota:v1:state')
+            need(admin.command('SET', 'armoney:quota:v1:state', 'synthetic-wrong-type') == 'OK')
+            denied_without_dispatch()
+            witnesses['injected_wrong_type_fail_closed'] = True
+        finally:
+            observer.close()
+            admin.close()
+        # No live namespace reset or repair: restart owned nonpersistent Redis and initialize fresh DB0.
+        self.inventory()
+        redis_id = self.marker['resources']['containers']['redis-quota']
+        self.docker('restart', redis_id)
+        admin = None
+        deadline = time.monotonic() + 15
+        while admin is None:
+            try: admin = Quota(admin_config, admin=True)
+            except (OSError, Failed):
+                need(time.monotonic() < deadline)
+                time.sleep(0.2)
+        try:
+            need(admin.command('DBSIZE') == 0)
+            need(admin.command('SCRIPT', 'LOAD', script) == sha)
+            initializer = (ROOT / 'infra/replicated-runtime/initialize.lua').read_text()
+            init_sha = hashlib.sha1(initializer.encode()).hexdigest()
+            need(admin.command('SCRIPT', 'LOAD', initializer) == init_sha)
+            def initialize(_):
+                client = Quota(admin_config, admin=True)
+                try:
+                    try:
+                        return client.command('EVALSHA', init_sha, 3, 'armoney:quota:v1:meta',
+                            'armoney:quota:v1:state', 'armoney:quota:v1:owners', uuid.uuid4().hex, sha)
+                    except QuotaRejected as error:
+                        need(error.code == 'QUOTA_INIT_NOT_EMPTY')
+                        return 'EXISTING_STATE_REFUSED'
+                finally: client.close()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                outcomes = list(pool.map(initialize, range(2)))
+            winners = [value for value in outcomes if isinstance(value, list)]
+            need(len(winners) == 1 and outcomes.count('EXISTING_STATE_REFUSED') == 1)
+            winner = winners[0]
+            need(len(winner) == 4 and winner[0] == 'INITIALIZED' and winner[3] == sha)
+            not_before = int(winner[1])
+            need(admin.command('HGET', 'armoney:quota:v1:meta', 'boot_id') == winner[2])
+            denied_without_dispatch()  # Restart and next-minute quarantine are unavailable.
+            self.active_bootstrap = dict(self.marker['quota_bootstrap'], boot_id=winner[2], not_before_us=not_before)
+            while True:
+                seconds, micros = map(int, admin.command('TIME'))
+                if seconds * 1_000_000 + micros >= not_before: break
+                time.sleep(0.2)
+            witnesses['fresh_restart_concurrent_init_one_winner'] = True
+            witnesses['redis_authoritative_next_minute_quarantine'] = True
+        finally:
+            admin.close()
+        observer = self.quota(quota_config)
+        observer.close()
+        self.wait(recovered, 10)
+        return witnesses
+
+
+def main():
+    def cancel(signum, frame):
+        raise KeyboardInterrupt()
+    signal.signal(signal.SIGTERM, cancel)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--marker', required=True, type=Path)
+    parser.add_argument('--model', required=True, type=Path)
+    parser.add_argument('--sessions', required=True, type=Path)
+    parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--quota', type=Path)
+    parser.add_argument('--metrics', type=Path)
+    parser.add_argument('--faults', type=Path)
+    parser.add_argument('--edge', type=Path)
+    parser.add_argument('--mode', choices=('available', 'financial', 'full'))
+    parser.add_argument('--phase', choices=('preflight', 'financial', 'eligibility', 'public-quota', 'drain-origin', 'redis-faults', 'redis-capacity', 'legacy-complete', 'full'), default='full')
+    args = parser.parse_args()
+    if args.mode is not None:
+        need(args.phase == 'full')  # No ambiguous combination or silent downgrade.
+        args.phase = {'available': 'legacy-complete', 'financial': 'financial', 'full': 'full'}[args.mode]
+    marker = load(args.marker)
+    marker_contract(marker, os.environ)
+    model_path = private_file(args.model)
+    need(hashlib.sha256(model_path.read_bytes()).hexdigest() == marker['model_sha256'])
+    for key, relative in (('gate_sha256', 'app-gateway/src/main/resources/quota/v1/gate.lua'),
+                          ('init_sha256', 'infra/replicated-runtime/initialize.lua')):
+        need(hashlib.sha256((ROOT / relative).read_bytes()).hexdigest() == marker['quota_bootstrap'][key])
+    need(ROOT.as_posix().startswith('/work/') and os.environ.get('GITHUB_WORKSPACE') == str(ROOT))
+    required_cases = list(CASES[:-1]) if args.phase == 'legacy-complete' else (['financial-failover'] if args.phase == 'financial' else list(CASES))
+    result = {'schema_version': 1, 'source_revision': marker['source_revision'],
+              'scope': 'available_legacy_financial_and_admission' if args.phase == 'legacy-complete' else 'legacy_public_financial_replicas',
+              'cases': {case: 'NOT_RUN' for case in CASES}, 'verified': False, 'github_ci_green': False,
+              'managed_sso_verified': False, 'resources_cleaned_by_runner': False,
+              'cancelled': False, 'requested_phase': args.phase, 'mode': args.mode or args.phase,
+              'required_cases': required_cases, 'scoped_verified': False, 'legacy_scope_verified': False,
+              'full_verified': False, 'whole_issue_34_verified': False}
+    need(args.output.is_absolute() and args.output.parent.resolve().as_posix().startswith('/artifacts/'))
+    need(not args.output.exists() and not args.output.is_symlink())
+    need(args.phase == 'preflight' or args.metrics is not None)
+    need(args.phase not in ('financial', 'legacy-complete', 'full') or args.edge is not None)
+    run = Run(marker, load(args.model), load(args.sessions), None if args.metrics is None else load(args.metrics),
+              None if args.edge is None else load(args.edge))
+    try:
+        need(run.command(['git', 'rev-parse', 'HEAD']).strip() == marker['source_revision'])
+        need(not run.command(['git', 'status', '--porcelain', '--untracked-files=all']).strip())
+        run.inventory()
+        if args.phase in ('eligibility', 'legacy-complete', 'full'):
+            result['eligibility_witnesses'] = run.eligibility()
+            result['cases']['replica-eligibility'] = 'PASS_SCOPED'
+        if args.phase in ('financial', 'legacy-complete', 'full'):
+            result['edge_closure_witnesses'] = run.edge_closure()
+            result['financial_witnesses'] = run.financial()
+            result['cases']['financial-failover'] = 'PASS_SCOPED'
+        if args.phase in ('public-quota', 'legacy-complete', 'full'):
+            need(args.quota is not None)
+            auth, assistant = run.public_quotas(load(args.quota))
+            result['auth_quota_witnesses'], result['assistant_quota_witnesses'] = auth, assistant
+            result['cases']['shared-auth-quota'] = 'PASS_SCOPED'
+            result['cases']['assistant-owner-quota'] = 'PASS_SCOPED'
+        if args.phase in ('drain-origin', 'legacy-complete', 'full'):
+            need(args.quota is not None and args.faults is not None)
+            result['drain_origin_witnesses'] = run.drain_origin(load(args.faults), load(args.quota))
+            result['cases']['drain-and-origin'] = 'PASS_SCOPED'
+        if args.phase in ('redis-faults', 'legacy-complete', 'full'):
+            need(args.quota is not None and args.faults is not None)
+            result['redis_fault_witnesses'] = run.redis_faults(load(args.faults), load(args.quota))
+            result['cases']['redis-uncertainty'] = 'PASS_SCOPED'
+        if args.phase in ('redis-capacity', 'legacy-complete', 'full'):
+            need(args.quota is not None)
+            result['capacity_witnesses'] = run.capacity(load(args.quota))
+            result['cases']['redis-owner-capacity'] = 'PASS_SCOPED'
+        # Managed purpose isolation remains separate from every available scoped case.
+        result['requested_phase'] = args.phase
+        result['http_sample_count'] = len(run.samples)
+        if run.samples:
+            ordered = sorted(run.samples)
+            result['http_probe_latency_seconds'] = {str(percent): ordered[math.ceil(len(ordered) * percent / 100) - 1]
+                                                     for percent in (95, 99)}
+        result['performance_scope'] = 'fault_inclusive_probe_latency_not_production_SLA'
+        result['auth_hash_starts_per_process'] = 'NOT_INSTRUMENTED_NOT_CLAIMED'
+        result['global_postgres_permits'] = 'NOT_INSTRUMENTED_NOT_CLAIMED'
+        result['elapsed_seconds'] = time.monotonic() - run.started
+        result['source_archive_sha256'] = run.archive_sha256
+        if args.phase == 'full':
+            raise Failed('Managed purpose-isolation proof is unavailable; full acceptance remains non-PASS')
+        if args.phase in ('legacy-complete', 'financial'):
+            need(scoped_complete(args.phase, result['cases']))
+            result['scoped_verified'] = True
+            result['legacy_scope_verified'] = args.phase == 'legacy-complete'
+    except KeyboardInterrupt:
+        result['cancelled'] = True
+        raise
+    finally:
+        fd = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'w') as stream:
+            json.dump(result, stream)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (Exception, KeyboardInterrupt):
+        raise SystemExit('Replica acceptance non-PASS; sanitized report may be available') from None

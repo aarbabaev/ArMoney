@@ -1,0 +1,183 @@
+"""Offline replica-builder contracts. Never executes Docker or financial SQL."""
+import ast
+import copy
+import importlib.util
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+ROOT=Path(__file__).resolve().parents[1]
+spec=importlib.util.spec_from_file_location('replica_builder',ROOT/'scripts/prepare-replica-process.py')
+m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+
+class ReplicaBuilder(unittest.TestCase):
+    def test_manual_guard_requires_actual_inner_workspace_and_no_host_context(self):
+        root=Path('/work/synthetic');env={'CI':'true','ARMONEY_DISPOSABLE_CI':'true','ARMONEY_REPLICA_ACCEPTANCE_ISOLATED':'true','DOCKER_HOST':m.HOST,'GITHUB_WORKSPACE':'/work/synthetic','REPLICA_PROCESS_EXPECTED_ARCHIVE_SHA256':'a'*64}
+        original=Path.resolve
+        with patch.object(m,'ROOT',root),patch.object(Path,'resolve',lambda path:root if path.as_posix()=='/work/synthetic' else original(path)):
+            m.guard(env)
+            for change in ({'DOCKER_HOST':'unix:///var/run/docker.sock'},{'DOCKER_CONTEXT':'host'},{'CI':'false'},{'GITHUB_WORKSPACE':'/home/live'},{'REPLICA_PROCESS_EXPECTED_ARCHIVE_SHA256':'bad'}):
+                with self.subTest(change=change),self.assertRaises(RuntimeError):m.guard(dict(env,**change))
+
+    def test_missing_or_scoped_cases_never_promote_full_success(self):
+        value={'verified':True,'cases':{case:'PASS' for case in m.CASES}}
+        self.assertTrue(m.complete_report(value))
+        for case in m.CASES:
+            for status in ('NOT_RUN','PASS_SCOPED','FAILED'):
+                changed=copy.deepcopy(value);changed['cases'][case]=status
+                self.assertFalse(m.complete_report(changed))
+        self.assertFalse(m.complete_report({'verified':True,'cases':{}}))
+        self.assertFalse(m.complete_report(dict(value,verified='true')))
+
+    def test_reuses_definitions_without_executing_previous_acceptance(self):
+        with patch.object(m,'ROOT',ROOT):
+            functions=m.common_functions()
+        self.assertEqual(set(functions),{'command','docker','source','canonical_source','image','safe_extract','copy_tree'})
+        self.assertIn('core.autocrlf=false',functions['canonical_source'].__code__.co_consts)
+        self.assertNotIn('main',functions)
+
+    def test_private_marker_sessions_and_metrics_are_not_public_files(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path=Path(temp)/'sessions.json'
+            m.private(path,{'sender':{},'recipient':{}})
+            self.assertEqual(json.loads(path.read_text()),{'sender':{},'recipient':{}})
+            with self.assertRaises(RuntimeError):m.private(path,{'overwrite':True})
+
+    def test_actual_model_shape_denies_foreign_images_mounts_ports_namespaces_and_aliases(self):
+        runtime=m.OwnedRuntime.__new__(m.OwnedRuntime);runtime.project='armoney-replicated-test-'+'a'*32;runtime.nonce='a'*32
+        volume=runtime.project+'_ledger-db';network=runtime.project+'_bank';identity='b'*64;image='sha256:'+'c'*64
+        runtime.volumes={volume:{'created_at':'owned'}};runtime.model={'volumes':{'ledger-db':{'name':volume}},'networks':{'bank':{'name':network}}}
+        defaults={'Config':{'User':'','Cmd':['postgres'],'Entrypoint':['docker-entrypoint.sh']}}
+        row={'Id':identity,'Name':'/'+runtime.project+'-ledger-db-1','Image':image,'Config':{'User':'','Cmd':['postgres'],'Entrypoint':['docker-entrypoint.sh'],'Labels':{'com.docker.compose.service':'ledger-db'}},
+             'HostConfig':{'Privileged':False,'NetworkMode':network,'ReadonlyRootfs':False,'Binds':[volume+':/var/lib/postgresql/data:rw']},
+             'NetworkSettings':{'Networks':{network:{'Aliases':['ledger-db',runtime.project+'-ledger-db-1']}}},
+             'Mounts':[{'Type':'volume','Name':volume,'Source':'/var/lib/docker/volumes/'+volume+'/_data','Destination':'/var/lib/postgresql/data','RW':True}]}
+        desired={'image':image,'networks':{'bank':None},'volumes':[{'type':'volume','source':'ledger-db','target':'/var/lib/postgresql/data'}]}
+        with patch.object(m,'image',return_value=defaults,create=True),patch.object(m,'docker',return_value=json.dumps([{'Mountpoint':row['Mounts'][0]['Source']}] ),create=True):
+            runtime.admit_row(row,desired)
+            bad=[]
+            for field,value in (('Privileged',True),('PortBindings',{'5432/tcp':[{'HostPort':'5432'}]}),('NetworkMode','host'),('Devices',[{'PathOnHost':'/dev/sda'}]),('CapAdd',['NET_ADMIN'])):
+                changed=copy.deepcopy(row);changed['HostConfig'][field]=value;bad.append(changed)
+            changed=copy.deepcopy(row);changed['Mounts'][0]['Type']='bind';bad.append(changed)
+            changed=copy.deepcopy(row);changed['Image']='sha256:'+'d'*64;bad.append(changed)
+            changed=copy.deepcopy(row);changed['NetworkSettings']['Networks'][network]['Aliases'].append('gateway-g1');bad.append(changed)
+            for changed in bad:
+                with self.assertRaises(RuntimeError):runtime.admit_row(changed,desired)
+
+    def test_source_keeps_financial_assertions_in_independent_qa_and_legacy_scope_explicit(self):
+        text=(ROOT/'scripts/prepare-replica-process.py').read_text();ast.parse(text)
+        self.assertNotIn('INSERT INTO',text)
+        self.assertNotIn('UPDATE accounts',text)
+        self.assertIn("'managed_sso':False",text)
+        self.assertIn("'whole_issue_34_complete':False",text)
+        self.assertIn("'--mode',mode",text)
+        self.assertIn("runtime.dc('start','replica-proof-probe')",text)
+        self.assertIn("'setup_complete_redis_minute':setup_minute",text)
+        self.assertIn('while current_minute()<=setup_minute',text)
+        self.assertNotIn('GITHUB_ACTIONS',text)
+        for pin in m.PINS.values():self.assertRegex(pin,r'@sha256:[a-f0-9]{64}$')
+
+    def test_cleanup_removes_namespace_helpers_before_targets_and_refuses_unknown_ids(self):
+        runtime=m.OwnedRuntime.__new__(m.OwnedRuntime);runtime.project='armoney-replicated-test-'+'a'*32;runtime.nonce='a'*32
+        runtime.ids={'app-gateway':'a'*64,'ai-assistant-service':'b'*64,'fault-gateway':'c'*64,'fault-assistant':'d'*64,'replica-proof-probe':'e'*64}
+        runtime.volumes={};runtime.networks={};runtime.jobs={};runtime.inventory=lambda shape=False:[]
+        live=set(runtime.ids.values());calls=[]
+        def docker(*args):
+            if args[:2]==('ps','-aq'):return ' '.join(live)
+            if args[0]=='rm':calls.append(args[-1]);live.remove(args[-1]);return ''
+            if args[1]=='ls':return ''
+            raise AssertionError('unexpected fake Docker operation')
+        with patch.object(m,'docker',side_effect=docker,create=True):runtime.cleanup()
+        self.assertLess(calls.index(runtime.ids['fault-gateway']),calls.index(runtime.ids['app-gateway']))
+        self.assertLess(calls.index(runtime.ids['fault-assistant']),calls.index(runtime.ids['ai-assistant-service']))
+        live.update(runtime.ids.values());live.add('f'*64);calls.clear()
+        with patch.object(m,'docker',side_effect=docker,create=True),self.assertRaises(RuntimeError):runtime.cleanup()
+        self.assertFalse(calls)
+
+    def test_quota_test_acl_is_a_separate_private_extension_without_generator_mutation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory=Path(temp)
+            for role in ('observer','initializer','redis-quota'):
+                folder=directory/'quota'/role;folder.mkdir(parents=True)
+                for name in ('certificate.crt','key.pem','ca.crt'):(folder/name).write_text('synthetic fixture file')
+            original=directory/'quota/users.acl';original.write_text('user default off\n')
+            with patch.object(m.os,'chown',create=True) as chown:
+                acl,observer=m.quota_extension(directory)
+            self.assertEqual(original.read_text(),'user default off\n')
+            self.assertEqual(acl.name,'quota-proof.acl')
+            self.assertIn('user replica-proof-observer on #',acl.read_text())
+            self.assertIn('user replica-proof-admin on #',acl.read_text())
+            self.assertNotIn((observer/'password').read_text(),acl.read_text())
+            self.assertNotIn((directory/'admin/password').read_text(),acl.read_text())
+            self.assertTrue(all(call.args[1:]==(999,999) for call in chown.call_args_list))
+
+    def test_edge_contract_preserves_public_origin_without_published_ports(self):
+        self.assertEqual(m.edge_contract(Path('/work/private/edge-root.crt')),
+                         {'origin':'https://replica.fixture.local:8443','connect_host':'edge','connect_port':443,'ca_file':'/work/private/edge-root.crt'})
+        for role in ('app-gateway','edge'):
+            row={'ports':[{'published':'8443','target':443}]};m.strip_known_ports(role,row);self.assertNotIn('ports',row)
+        for role in ('gateway-g2','wallet-service','sso-service','redis-quota'):
+            row={'ports':[{'published':'9999','target':9999}]}
+            with self.assertRaises(RuntimeError):m.strip_known_ports(role,row)
+            self.assertIn('ports',row)
+
+    def test_edge_public_ca_only_copied_after_live_identity_admission(self):
+        identity='a'*64;events=[]
+        runtime=SimpleNamespace(ids={'edge':identity},inventory=lambda:events.append('admit'))
+        with tempfile.TemporaryDirectory() as temp:
+            target=Path(temp)/'public-ca.crt';target.write_text('')
+            def docker(*args):
+                events.append(args[0])
+                if args[0]=='inspect':return json.dumps([{'Id':identity,'State':{'Running':True}}])
+                self.assertEqual(args,('cp',identity+':/data/caddy/pki/authorities/local/root.crt',str(target)))
+                target.write_text('-----BEGIN CERTIFICATE-----\nc3ludGhldGlj\n-----END CERTIFICATE-----\n');return ''
+            with patch.object(m,'docker',side_effect=docker,create=True),patch.object(m,'private_input'),patch.object(m.ssl,'PEM_cert_to_DER_cert'),patch.object(m.os,'chown',create=True),patch.object(m.os,'geteuid',return_value=0,create=True),patch.object(m.os,'getegid',return_value=0,create=True):
+                m.copy_edge_public_ca(runtime,target)
+            self.assertEqual(events,['admit','inspect','cp'])
+            events.clear()
+            with patch.object(m,'docker',return_value=json.dumps([{'Id':'b'*64,'State':{'Running':True}}]),create=True) as engine,self.assertRaises(RuntimeError):
+                m.copy_edge_public_ca(runtime,target)
+            self.assertEqual(engine.call_count,1)
+
+    def test_explicit_scoped_modes_preserve_evidence_without_full_promotion(self):
+        revision='a'*40;digest='b'*64
+        for mode,required in [('available',list(m.CASES[:-1])),('financial',['financial-failover'])]:
+            qa=dict(schema_version=1,mode=mode,source_revision=revision,source_archive_sha256=digest,cancelled=False,
+                    scoped_verified=True,legacy_scope_verified=mode=='available',verified=False,full_verified=False,whole_issue_34_verified=False,managed_sso_verified=False,
+                    scope='available_legacy_financial_and_admission' if mode=='available' else 'legacy_public_financial_replicas',required_cases=required,cases={case:'PASS_SCOPED' if case in required else 'NOT_RUN' for case in m.CASES})
+            receipt=m.acceptance_receipt(qa,mode,revision,digest)
+            self.assertEqual(receipt['result'],'passed_scoped');self.assertFalse(receipt['verified'] or receipt['full_verified'])
+            self.assertTrue(receipt['scoped_verified'])
+            for key,value in [('mode','full'),('verified',True),('cancelled',True),('required_cases',[])]:
+                with self.subTest(mode=mode,key=key),self.assertRaises(RuntimeError):m.acceptance_receipt(dict(qa,**{key:value}),mode,revision,digest)
+            changed=copy.deepcopy(qa);changed['cases'][required[0]]='NOT_RUN'
+            with self.assertRaises(RuntimeError):m.acceptance_receipt(changed,mode,revision,digest)
+            with self.assertRaises(RuntimeError):m.acceptance_receipt(qa,'full',revision,digest)
+
+    def test_nonzero_actual_admitted_probe_exit_denies_even_a_valid_scoped_receipt(self):
+        identity='a'*64;project='armoney-replicated-test-'+'b'*32
+        runtime=SimpleNamespace(ids={'replica-proof-probe':identity},project=project,nonce='b'*32,model={'services':{'replica-proof-probe':{}}},admit_row=lambda row,spec:None)
+        row={'Id':identity,'Name':'/'+project+'-replica-proof-probe-1','Config':{'Labels':{'com.docker.compose.project':project,'com.docker.compose.service':'replica-proof-probe',m.LABEL:'b'*32}},'State':{'Running':False,'ExitCode':1}}
+        qa=dict(schema_version=1,mode='financial',source_revision='c'*40,source_archive_sha256='d'*64,cancelled=False,scoped_verified=True,legacy_scope_verified=False,verified=False,full_verified=False,whole_issue_34_verified=False,managed_sso_verified=False,scope='legacy_public_financial_replicas',required_cases=['financial-failover'],cases={case:'PASS_SCOPED' if case=='financial-failover' else 'NOT_RUN' for case in m.CASES})
+        self.assertEqual(m.acceptance_receipt(qa,'financial','c'*40,'d'*64)['result'],'passed_scoped')
+        with patch.object(m,'docker',return_value=json.dumps([row]),create=True),self.assertRaises(RuntimeError):m.wait_probe_exit(runtime)
+        self.assertEqual(runtime.probe_exit_code,1)
+        row['State']['ExitCode']=0
+        with patch.object(m,'docker',return_value=json.dumps([row]),create=True):m.wait_probe_exit(runtime)
+        self.assertEqual(runtime.probe_exit_code,0)
+
+    def test_exact_owning_database_scopes_deny_external_dsn_and_unselected_shards(self):
+        model={'networks':{'bank':{'internal':True}},'services':{}}
+        for role in ('auth','user','wallet','payment','ledger'):
+            for name in (role+'-service',m.PAIRS[role+'-service'][1]):model['services'][name]={'environment':{'DB_URL':'jdbc:postgresql://'+role+'-db:5432/bank','DB_USER':'bank'}}
+        m.validate_database_scopes(model)
+        changed=copy.deepcopy(model);changed['services']['ledger-b']['environment']['DB_URL']='jdbc:postgresql://external-host:5432/bank'
+        with self.assertRaises(RuntimeError):m.validate_database_scopes(changed)
+        changed=copy.deepcopy(model);changed['services']['user-b']['environment']['USER_SHARD_IDS']='external'
+        with self.assertRaises(RuntimeError):m.validate_database_scopes(changed)
+
+if __name__=='__main__':unittest.main()

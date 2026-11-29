@@ -161,3 +161,35 @@ channels report `single_unobserved` with no observed endpoints. Keep the metrics
 credential in private operator inputs and never put it into public requests,
 arguments or reports. Test the actual paired topology and fault behavior before
 using these observations as acceptance witnesses.
+
+Disposable acceptance controller
+--------------------------------
+
+`infra/local-ci/Start-ReplicaProof.ps1` requires PowerShell 7.2+, a clean exact
+committed revision in a canonical LF checkout, a fresh proof project and a new
+protected output directory outside the checkout. The orchestrator holds one
+heavy-job slot throughout execution. It creates an isolated Docker daemon,
+builds actual application images and synthetic model-text fixtures, and never
+adopts the persistent bank or Kafka stack. Financial funding is restricted to
+fresh admitted fixture resources and uses balanced clearing transfers through
+the production journal triggers.
+
+The default `-Mode Full` requires complete acceptance and currently always ends
+non-PASS because migration-purpose isolation is not implemented in this probe.
+`-Mode LegacyAvailable`
+runs seven implemented groups: financial recovery, replica eligibility, shared
+credential quota, owner Assistant quota, Redis owner capacity, Redis uncertainty
+and drain/origin isolation. `-Mode Financial` requests only the financial group.
+These explicit scoped modes retain `passed_scoped` evidence with full and
+managed-SSO verification false. They cannot close #34. The migration-purpose
+case remains `NOT_RUN` until genuine historical migration context and its pinned
+primary outage are exercised; a native managed registration is not that context.
+
+The probe verifies the public edge identity at
+`https://replica.fixture.local:8443` while connecting privately to `edge:443`,
+using only the admitted edge's public root certificate. Actual result-event
+evidence means one logical Ledger outbox event with matching retained bytes and
+deduplicated Payment inbox application; it does not mean one physical Kafka
+delivery. Image provenance, live resource custody, selected case results and
+cleanup receipts must all pass independently. Source review and offline guards
+do not establish that these runtime cases have executed successfully.

@@ -1,0 +1,676 @@
+#!/usr/bin/env python3
+"""Root-owned disposable replica proof. Legacy Auth capability only; no SSO claim.
+
+Financial assertions and guarded clearing SQL belong exclusively to the independent
+replicated-runtime acceptance module. Missing full cases always remain non-PASS.
+"""
+import ast
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import signal
+import socket
+import ssl
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+ROOT = Path(__file__).resolve().parents[1]
+HOST = 'unix:///run/inner-docker/docker.sock'
+JAVA = ('app-gateway', 'auth-service', 'user-service', 'wallet-service', 'payment-service', 'ledger-service')
+PAIRS = {'app-gateway': ('gateway-g1','gateway-g2'), 'auth-service': ('auth-a','auth-b'),
+         'user-service': ('user-a','user-b'), 'wallet-service': ('wallet-a','wallet-b'),
+         'payment-service': ('payment-a','payment-b'), 'ledger-service': ('ledger-a','ledger-b'),
+         'ai-assistant-service': ('assistant-a','assistant-b')}
+CASES = ('financial-failover','replica-eligibility','shared-auth-quota','assistant-owner-quota',
+         'redis-owner-capacity','redis-uncertainty','drain-and-origin','purpose-isolation')
+LABEL = 'io.armoney.replica-process'
+PINS = {
+    'postgres': 'postgres@sha256:ef257d85f76e48da1c64832459b59fcaba1a4dac97bf5d7450c77753542eee94',
+    'python': 'python@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e',
+    'jre': 'eclipse-temurin@sha256:ccbad9e7cb84c27092b12c40a4143e5733e050db9c3784d84f632dcf423fb2ef',
+    'pgvector': 'pgvector/pgvector:pg17@sha256:ac08538c6f8b9904c33c8224c5e5706dbe760aca29db1d096972b4052c22a75d',
+    'sdk': 'mcr.microsoft.com/dotnet/sdk:10.0@sha256:e70cdb7f80b0348f5cb85f19a8f670fca061f033d57eed12fa003d58b0e06317',
+    'aspnet': 'mcr.microsoft.com/dotnet/aspnet:10.0@sha256:222759b391a1aaf241166672c8f99b2d4ada452e7b5319f3c6e8f265a37b5ad4',
+    'redis': 'redis@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3',
+    'edge': 'caddy@sha256:6aeddd44c3078b0f9a35206472a11420648a79c184603ef95957d0a20044cb2b',
+    'kafka': 'apache/kafka:4.3.1@sha256:77e3df9054047a88b520d0cc46e16696d3b22022e1d580aeccd2632df6532837',
+    'netadmin': 'docker@sha256:3f3c01aaaebf7cce837356b688b7c059a4749f10bd7660dec7c58fc454a283f0',
+    'gradle': 'gradle:8.14.3-jdk21@sha256:21bd311ed01360c189b8870c6b6e988199ff10f72d445d02fb39d3cff9da91d7',
+    'keycloak': 'quay.io/keycloak/keycloak:26.7.4@sha256:82a77884f3af238beab1e7afd63b5f530e1b5c0590bd7aa60b40a40463e29b2c',
+}
+
+def need(value):
+    if not value:
+        raise RuntimeError('Replica process proof rejected; private details withheld')
+
+def module(path, name):
+    spec = importlib.util.spec_from_file_location(name, path)
+    result = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(result)
+    return result
+
+def common_functions():
+    # Reuse definitions only. Never execute the old assistant acceptance main.
+    body = (ROOT / 'scripts/run-assistant-process-ci.sh').read_text().split("<<'PY'\n", 1)[1].rsplit('\nPY', 1)[0]
+    wanted = {'command','docker','source','canonical_source','image','safe_extract','copy_tree'}
+    scope = dict(globals())
+    nodes = [node for node in ast.parse(body).body if isinstance(node, ast.FunctionDef) and node.name in wanted]
+    need(len(nodes) == len(wanted))
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), 'audited-proof-definitions', 'exec'), scope)
+    return {name: scope[name] for name in wanted}
+
+def guard(env):
+    need(all(env.get(key) == 'true' for key in ('CI','ARMONEY_DISPOSABLE_CI','ARMONEY_REPLICA_ACCEPTANCE_ISOLATED')))
+    need(env.get('DOCKER_HOST') == HOST and not env.get('DOCKER_CONTEXT'))
+    need(ROOT.as_posix().startswith('/work/') and Path(env.get('GITHUB_WORKSPACE','')).resolve() == ROOT)
+    need(re.fullmatch('[a-f0-9]{64}', env.get('REPLICA_PROCESS_EXPECTED_ARCHIVE_SHA256','')) is not None)
+    need(not any((ROOT / name).exists() for name in ('.env','compose.override.yaml','compose.override.yml','docker-compose.override.yml')))
+    need(env.get('REPLICA_PROOF_MODE','full') in ('full','available','financial'))
+
+def private(path, value):
+    need(not path.exists() and not path.is_symlink())
+    with path.open('x', encoding='utf-8') as stream:
+        stream.write(value if isinstance(value, str) else json.dumps(value))
+    path.chmod(0o600)
+    return path
+
+def private_input(path):
+    path=Path(path);need(path.is_absolute() and str(path).startswith('/work/') and path==path.resolve(strict=True))
+    info=path.stat();need(stat.S_ISREG(info.st_mode) and info.st_nlink==1 and info.st_uid==os.geteuid() and stat.S_IMODE(info.st_mode)&0o077==0)
+    need(not any(parent.is_symlink() for parent in (path,*path.parents)))
+    return path
+
+def strip_known_ports(name,row):
+    if row.get('ports'):
+        need(name in ('app-gateway','edge'))
+        row.pop('ports')
+
+def edge_contract(ca_file):
+    return {'origin':'https://replica.fixture.local:8443','connect_host':'edge','connect_port':443,'ca_file':ca_file.as_posix()}
+
+def copy_edge_public_ca(runtime,destination):
+    # Inventory admits exact image, command, mounts and identity before this copy.
+    runtime.inventory()
+    need('edge' in runtime.ids)
+    row=json.loads(docker('inspect',runtime.ids['edge']))[0]
+    need(row['Id']==runtime.ids['edge'] and row['State']['Running'])
+    private_input(destination)
+    docker('cp',runtime.ids['edge']+':/data/caddy/pki/authorities/local/root.crt',str(destination))
+    destination.chmod(0o600);os.chown(destination,os.geteuid(),os.getegid())
+    private_input(destination)
+    data=destination.read_text(encoding='ascii')
+    need(len(data)<=32768 and data.count('-----BEGIN CERTIFICATE-----')==1 and 'PRIVATE KEY' not in data)
+    ssl.PEM_cert_to_DER_cert(data)
+
+def validate_database_scopes(model):
+    need(model['networks']['bank'].get('internal') is True)
+    for role in ('auth','user','wallet','payment','ledger'):
+        for service in (role+'-service',PAIRS[role+'-service'][1]):
+            env=model['services'][service]['environment']
+            need(env.get('DB_URL')=='jdbc:postgresql://'+role+'-db:5432/bank' and env.get('DB_USER')=='bank')
+            if role=='user':need(not env.get('USER_SHARD_IDS'))
+
+def build_images(directory, revision, archive_sha, nonce, source_context):
+    command(['bash','./gradlew','--no-daemon','--console=plain', *[':' + role + ':installDist' for role in JAVA]], timeout=3600)
+    images = {}
+    for role in JAVA:
+        source(revision)
+        context = directory / role; context.mkdir()
+        copy_tree(ROOT / role / 'build/install' / role, context / 'service')
+        shutil.copyfile(ROOT / 'infra/runtime/java-security.properties', context / 'java-security.properties')
+        (context / '.dockerignore').write_text('**\n!Dockerfile\n!service/\n!service/**\n!java-security.properties\n')
+        (context / 'Dockerfile').write_text('FROM '+PINS['jre']+'\nWORKDIR /opt/service\nCOPY --chown=1000:1000 service/ ./\nRUN mv bin/'+role+' bin/start-service\nCOPY java-security.properties ./\nENV JAVA_TOOL_OPTIONS="-Djava.security.properties=/opt/service/java-security.properties"\nUSER 1000:1000\nENTRYPOINT ["/opt/service/bin/start-service"]\n')
+        tag = 'armoney-replica-proof/' + role + ':' + nonce
+        docker('build','--pull=false','--network=none','--label','io.armoney.replica.source-revision='+revision,'--label','io.armoney.replica.source-archive-sha256='+archive_sha,'--tag',tag,str(context),timeout=600)
+        images[role] = image(tag)['Id']
+    for role, file in (('normal-assistant','ai-assistant-service/Dockerfile'),('assistant','ai-assistant-service/process-acceptance/Dockerfile'),('sso','sso-service/Dockerfile')):
+        source(revision)
+        tag = 'armoney-replica-proof/' + role + ':' + nonce
+        docker('build','--pull=false','--label','io.armoney.replica.source-revision='+revision,'--label','io.armoney.replica.source-archive-sha256='+archive_sha,
+               '--build-arg','CI_SOURCE_REVISION='+revision,'--build-arg','CI_SOURCE_ARCHIVE_SHA256='+archive_sha,
+               '--file',str(source_context / file),'--tag',tag,str(source_context),timeout=1800)
+        row = image(tag)
+        if role == 'assistant':
+            labels = row['Config'].get('Labels') or {}
+            need(labels.get('org.armoney.fixture') == 'assistant-rpc-synthetic-provider-only')
+            need(labels.get('org.armoney.fixture.source-revision') == revision and labels.get('org.armoney.fixture.source-archive-sha256') == archive_sha)
+        images[role] = row['Id']
+    # The actual normal publish filesystem must exclude the test-only provider.
+    audit = docker('create','--network=none','--label',LABEL+'='+nonce,images['normal-assistant']).strip()
+    try:
+        row = json.loads(docker('inspect',audit))[0]
+        need(row['Image'] == images['normal-assistant'] and not row['Mounts'] and row['HostConfig']['NetworkMode'] == 'none' and not row['HostConfig']['Privileged'])
+        output = directory / 'normal-publish.tar'
+        docker('export','--output',str(output),audit,timeout=180)
+        with tarfile.open(output) as data:
+            need(not any('Assistant.ProcessFixture' in entry.name for entry in data.getmembers()))
+            assembly = data.extractfile('app/Assistant.dll')
+            need(assembly is not None and b'SyntheticModelText' not in assembly.read())
+    finally:
+        docker('rm',audit)
+    # Probe includes the actual Docker CLI, never a mocked financial adapter.
+    context = directory / 'probe'; context.mkdir()
+    (context / 'Dockerfile').write_text('FROM '+PINS['netadmin']+' AS cli\nFROM '+PINS['python']+'\nCOPY --from=cli /usr/local/bin/docker /usr/local/bin/docker\nENTRYPOINT []\n')
+    tag = 'armoney-replica-proof/probe:' + nonce
+    docker('build','--pull=false','--network=none','--label','io.armoney.replica.source-revision='+revision,'--label','io.armoney.replica.source-archive-sha256='+archive_sha,'--tag',tag,str(context),timeout=600)
+    images['probe'] = image(tag)['Id']
+    for role, identity in images.items():
+        labels = image(identity)['Config'].get('Labels') or {}
+        need(labels.get('io.armoney.replica.source-revision') == revision and labels.get('io.armoney.replica.source-archive-sha256') == archive_sha)
+    return images
+
+class OwnedRuntime:
+    def __init__(self, project, nonce, path, revision, daemon):
+        self.project, self.nonce, self.path, self.revision, self.daemon = project, nonce, path, revision, daemon
+        self.hash = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.model = json.loads(path.read_text())
+        validate_database_scopes(self.model)
+        self.ids, self.volumes, self.networks, self.jobs = {}, {}, {}, {}
+        need(all(not row.get('ports') and not row.get('build') and not row.get('privileged') for row in self.model['services'].values()))
+        for kind in ('container','volume','network'):
+            need(not docker(kind,'ls','-q','--filter','label=com.docker.compose.project='+project).strip())
+        need(not docker('ps','-aq','--filter','name=^/'+project+'-').strip())
+        for kind in ('volume','network'):
+            need(not any(name.startswith(project+'_') for name in docker(kind,'ls','--format','{{.Name}}').splitlines()))
+
+    def dc(self, *args, timeout=180):
+        source(self.revision)
+        need(hashlib.sha256(self.path.read_bytes()).hexdigest() == self.hash)
+        need(docker('info','--format','{{.ID}}').strip() == self.daemon)
+        if args[0] == 'start': self.inventory()
+        return docker('compose','--project-name',self.project,'--project-directory',str(ROOT),'-f',str(self.path),*args,timeout=timeout)
+
+    def inventory(self, shape=True):
+        need(docker('info','--format','{{.ID}}').strip() == self.daemon)
+        current = docker('ps','-aq','--filter','label=com.docker.compose.project='+self.project).split()
+        rows = json.loads(docker('inspect',*current)) if current else []
+        for row in rows:
+            labels = row['Config'].get('Labels') or {}; role = labels.get('com.docker.compose.service')
+            need(role in self.model['services'] and labels.get(LABEL) == self.nonce and row['Name'] == '/'+self.project+'-'+role+'-1')
+            need(role not in self.ids or self.ids[role] == row['Id']); self.ids[role] = row['Id']
+        for kind, known in (('volume',self.volumes),('network',self.networks)):
+            for name in docker(kind,'ls','-q','--filter','label=com.docker.compose.project='+self.project).split():
+                item = json.loads(docker(kind,'inspect',name))[0]
+                need(item['Name'] in {v['name'] for v in self.model[kind+'s'].values() if not v.get('external')})
+                need(item['Labels'].get(LABEL) == self.nonce)
+                value = {'created_at':item['CreatedAt']} if kind == 'volume' else item['Id']
+                need(name not in known or known[name] == value); known[name] = value
+                if shape:
+                    need(item.get('Scope') == 'local')
+                    need(item['Driver'] == ('local' if kind == 'volume' else 'bridge'))
+                    if kind == 'volume': need(not item.get('Options'))
+        if shape:
+            for row in rows: self.admit_row(row,self.model['services'][row['Config']['Labels']['com.docker.compose.service']])
+        return rows
+
+    def admit_row(self,row,spec):
+        hc = row['HostConfig']; defaults = image(spec['image'])['Config']
+        role=row['Config']['Labels']['com.docker.compose.service']
+        if role in ('fault-gateway','fault-assistant'):
+            target='app-gateway' if role=='fault-gateway' else 'ai-assistant-service'
+            need(target in self.ids and hc['NetworkMode']=='container:'+self.ids[target])
+            need(row['Image']==spec['image'] and row['Config'].get('Entrypoint')==['/bin/sh'] and row['Config'].get('Cmd')==['-ec','exec sleep 2100'])
+            need(not hc.get('Privileged') and set(hc.get('CapAdd') or [])=={'NET_ADMIN'} and set(hc.get('CapDrop') or [])=={'ALL'})
+            need(not any(hc.get(k) for k in ('PortBindings','PublishAllPorts','Devices','DeviceRequests','VolumesFrom','PidMode','UTSMode','UsernsMode','Binds')))
+            need(hc.get('ReadonlyRootfs') and not row['NetworkSettings']['Networks'])
+            need(set(hc.get('Tmpfs') or {})=={'/var/lib/docker'})
+            need(all(m['Type']=='tmpfs' and m['Destination']=='/var/lib/docker' for m in row['Mounts']))
+            return
+        need(row['Image'] == spec['image'] and not hc.get('Privileged') and not hc.get('PortBindings') and not hc.get('PublishAllPorts'))
+        need(not any(hc.get(k) for k in ('Devices','DeviceRequests','VolumesFrom','CapAdd','PidMode','UTSMode','UsernsMode')))
+        need(hc.get('IpcMode') in ('',None,'private'))
+        expected_networks = {self.model['networks'][key]['name'] for key in spec.get('networks',{})}
+        need(set(row['NetworkSettings']['Networks']) == expected_networks and hc['NetworkMode'] not in ('host','none'))
+        for network,settings in spec.get('networks',{}).items():
+            wanted=set((settings or {}).get('aliases',[]));actual=set(row['NetworkSettings']['Networks'][self.model['networks'][network]['name']].get('Aliases') or [])
+            need(wanted<=actual and actual<=wanted|{role,row['Name'].removeprefix('/'),row['Id'][:12]})
+        need(row['Config'].get('User','') == spec.get('user',defaults.get('User','')))
+        pairs=[value.split('=',1) for value in row['Config'].get('Env') or []]
+        need(all(len(value)==2 for value in pairs) and len({value[0] for value in pairs})==len(pairs))
+        actual_env=dict(pairs)
+        need(all(actual_env.get(key)==str(value) for key,value in spec.get('environment',{}).items()))
+        need(row['Config'].get('Cmd') == spec.get('command',defaults.get('Cmd')) and row['Config'].get('Entrypoint') == spec.get('entrypoint',defaults.get('Entrypoint')))
+        need(hc.get('ReadonlyRootfs',False) == spec.get('read_only',False))
+        wanted = spec.get('volumes',[]); mounts = [m for m in row['Mounts'] if m['Type'] != 'tmpfs']
+        need(len(mounts) == len(wanted) and len({m['Destination'] for m in mounts}) == len(mounts))
+        for mount in mounts:
+            match = [m for m in wanted if m['target'] == mount['Destination']]; need(len(match)==1); value=match[0]
+            need(mount['Type'] == value['type'] and mount['RW'] == (not value.get('read_only',False)))
+            if value['type']=='bind':
+                need(mount['Source']==value['source'] and Path(value['source']).exists() and not Path(value['source']).is_symlink())
+                need(str(value['source']).startswith(('/work/','/artifacts/','/run/inner-docker/')))
+            else:
+                expected_name=self.model['volumes'].get(value['source'],{}).get('name',value['source'])
+                need(mount['Name']==expected_name and mount['Name'] in self.volumes)
+                volume=json.loads(docker('volume','inspect',mount['Name']))[0]; need(mount['Source']==volume['Mountpoint'])
+        allowed={(self.model['volumes'].get(m['source'],{}).get('name',m['source']) if m['type']=='volume' else m['source'])+':'+m['target']+':'+('ro' if m.get('read_only') else 'rw') for m in wanted}
+        need(all(v in allowed for v in hc.get('Binds') or []))
+        need(set(hc.get('Tmpfs') or {}) == {value.split(':',1)[0] for value in spec.get('tmpfs',[])})
+
+    def resources(self):
+        self.inventory()
+        need(set(self.ids)==set(self.model['services']))
+        return {'containers':dict(self.ids),'volumes':dict(self.volumes),'networks':dict(self.networks)}
+
+    def add_fault_helpers(self, image_id):
+        self.inventory();need(hashlib.sha256(self.path.read_bytes()).hexdigest()==self.hash)
+        for role,target in (('fault-gateway','app-gateway'),('fault-assistant','ai-assistant-service')):
+            need(role not in self.model['services'])
+            self.model['services'][role]={'image':image_id,'entrypoint':['/bin/sh'],'command':['-ec','exec sleep 2100'],
+                'user':'0:0','read_only':True,'cap_drop':['ALL'],'cap_add':['NET_ADMIN'],'security_opt':['no-new-privileges:true'],
+                'network_mode':'container:'+self.ids[target],'tmpfs':['/var/lib/docker:rw,noexec,nosuid,size=1048576'],'labels':{LABEL:self.nonce}}
+        self.path.write_text(json.dumps(self.model));self.hash=hashlib.sha256(self.path.read_bytes()).hexdigest()
+        self.dc('create','fault-gateway','fault-assistant');self.inventory()
+
+    def cleanup(self):
+        self.inventory(shape=False)
+        union=set(docker('ps','-aq','--filter','label='+LABEL+'='+self.nonce).split())
+        need(union==set(self.ids.values())|set(self.jobs))
+        for identity,name in list(self.jobs.items()):
+            row=json.loads(docker('inspect',identity))[0]
+            need(row['Name']=='/'+name and row['Config']['Labels'].get(LABEL)==self.nonce)
+            docker('rm','-f',identity);self.jobs.pop(identity,None)
+        order=[role for role in ('replica-proof-probe','fault-gateway','fault-assistant') if role in self.ids]
+        order += [role for role in self.ids if role not in order]
+        for role in order: docker('rm','-f',self.ids[role])
+        for kind, known in (('volume',self.volumes),('network',self.networks)):
+            for name in known: docker(kind,'rm',name)
+        for kind in ('container','volume','network'):
+            need(not docker(kind,'ls','-q','--filter','label=com.docker.compose.project='+self.project).strip())
+
+def bind(origin,target,readonly=True):
+    return {'type':'bind','source':str(origin),'target':target,'read_only':readonly,'bind':{'create_host_path':False}}
+
+def quota_extension(directory):
+    # Disposable proof ACL extension only. Production generator and ACL stay untouched.
+    password = secrets.token_hex(32)
+    source_acl = (directory/'quota/users.acl').read_text()
+    digest = hashlib.sha256(password.encode()).hexdigest()
+    admin_password=secrets.token_hex(32);admin_hash=hashlib.sha256(admin_password.encode()).hexdigest()
+    extension=('user replica-proof-observer on #'+digest+' ~armoney:quota:v1:* -@all +auth +time +hmget +hget +hvals +hlen +pttl +type +evalsha +script|exists\n'
+               +'user replica-proof-admin on #'+admin_hash+' ~armoney:quota:v1:* -@all +auth +config|get +config|set +script|flush +script|load +script|exists +evalsha +set +del +hset +hget +hlen +hmget +time +dbsize +exists +type +pttl\n')
+    path = private(directory/'quota-proof.acl',source_acl+extension)
+    os.chown(path,999,999)
+    # Only the Redis process reads these server files; preserve private 0600 mode.
+    for name in ('certificate.crt','key.pem','ca.crt'): os.chown(directory/'quota/redis-quota'/name,999,999)
+    copied=directory/'observer'; copied.mkdir(mode=0o700)
+    for name in ('certificate.crt','key.pem','ca.crt'):
+        shutil.copyfile(directory/'quota/observer'/name,copied/name); (copied/name).chmod(0o600)
+    private(copied/'password',password)
+    admin=directory/'admin';admin.mkdir(mode=0o700)
+    for name in ('certificate.crt','key.pem','ca.crt'):
+        shutil.copyfile(directory/'quota/initializer'/name,admin/name);(admin/name).chmod(0o600)
+    private(admin/'password',admin_password)
+    return path, copied
+
+def prepare_model(directory,revision,images,pinned,nonce,kafka_network):
+    # Render complete selected source model privately before applying the frozen renderer.
+    rpc=directory/'rpc'; quota=directory/'quota'
+    command(['bash','infra/replicated-runtime/generate-rpc-credentials.sh',str(rpc)],timeout=240)
+    command(['bash','infra/replicated-runtime/generate-quota-credentials.sh',str(quota)],timeout=240)
+    pair={name:secrets.token_urlsafe(40) for name in ('forward1','callback1','forward2','callback2')}
+    pair_path=private(directory/'pair-keys.json',pair)
+    env={'INTERNAL_AUTH_KEY':secrets.token_urlsafe(40),'LOCAL_DB_PASSWORD':secrets.token_urlsafe(32),'SSO_DB_PASSWORD':secrets.token_urlsafe(32),
+         'SSO_ADMIN_PASSWORD':secrets.token_urlsafe(32),'SSO_CLIENT_SECRET':secrets.token_urlsafe(40),'ASSISTANT_DB_PASSWORD':secrets.token_urlsafe(32),
+         'ASSISTANT_RUNTIME_DB_PASSWORD':secrets.token_urlsafe(32),'GATEWAY_ASSISTANT_KEY':pair['forward1'],'ASSISTANT_GATEWAY_KEY':pair['callback1'],
+         'OPENAI_API_KEY':'synthetic-assistant-process-only','ARMONEY_HOST':'replica.fixture.local','RPC_TLS_DIR':str(rpc),
+         'RPC_TLS_KEYSTORE_PASSWORD':(rpc/'secrets/keystore-password').read_text().strip(),'RPC_TLS_TRUSTSTORE_PASSWORD':(rpc/'secrets/truststore-password').read_text().strip(),
+         'INTERNAL_METRICS_KEY':secrets.token_urlsafe(40)}
+    envfile=private(directory/'selected.env',''.join(k+'='+v+'\n' for k,v in env.items()))
+    args=['compose','--project-name','armoney-replicated-test-'+nonce,'--env-file',str(envfile)]
+    for name in ('compose.yaml','compose.sso.yaml','compose.assistant.yaml','compose.private-rpc.yaml'):args+=['-f',str(ROOT/name)]
+    model=json.loads(docker(*args,'config','--format','json'))
+    for name,row in model['services'].items():
+        row.pop('build',None); strip_known_ports(name,row); row.pop('depends_on',None)
+        if name in JAVA: row['image']=images[name]; row['user']='1000:1000'
+        elif name=='ai-assistant-service': row['image']=images['assistant']; row['user']='1000:1000'
+        elif name=='sso-service': row['image']=images['sso']
+        elif name=='edge': row['image']=pinned['edge']
+        elif name=='assistant-db': row['image']=pinned['pgvector']
+        elif name.endswith('-db'): row['image']=pinned['postgres']
+        else: need(name=='assistant-ingestion'); row['image']=images['normal-assistant']
+    # Operator job uses normal production Assistant.dll. It is not part of the runtime inventory.
+    model['services'].pop('assistant-ingestion',None)
+    for role in JAVA:
+        environment=model['services'][role]['environment']; environment['EMAIL_DELIVERY_ENABLED']='false'; environment['TRANSACTION_SMS_ENABLED']='false'
+        if role in ('app-gateway','wallet-service'):environment['INTERNAL_METRICS_KEY']=env['INTERNAL_METRICS_KEY']
+        if role=='auth-service':
+            for key in tuple(environment):
+                if key.startswith(('SSO_','REGISTRATION_','LOGIN_PROOF_')): environment.pop(key)
+    assistant=model['services']['ai-assistant-service']['environment']
+    assistant.pop('INTERNAL_AUTH_KEY',None); assistant.pop('OPENAI_API_KEY',None)
+    assistant['ASSISTANT_FIXTURE_MODE']='synthetic-provider-only'
+    base=private(directory/'base.json',model)
+    rendered=directory/'replicated.json'
+    command([sys.executable,'-B','scripts/render-replicated-runtime.py','--input',str(base),'--output',str(rendered),'--credentials',str(rpc),
+             '--quota-credentials',str(quota),'--pair-keys',str(pair_path),'--source-revision',revision,'--edge-variant','Caddyfile'])
+    model=json.loads(rendered.read_text())
+    acl,observer=quota_extension(directory)
+    model['services']['redis-quota']['image']=pinned['redis']
+    for mount in model['services']['redis-quota']['volumes']:
+        if mount['target']=='/run/quota/users.acl':mount['source']=str(acl)
+    for name,row in model['services'].items():
+        row.setdefault('labels',{})[LABEL]=nonce
+        strip_known_ports(name,row); row.pop('depends_on',None); row.pop('profiles',None)
+        if name in ('payment-service','payment-b'):
+            row['environment']['PAYMENT_KAFKA_SAGA_ENABLED']='true'
+        if name in ('ledger-service','ledger-b'):
+            row['environment']['LEDGER_KAFKA_ENABLED']='true'
+        if name in ('payment-service','payment-b','ledger-service','ledger-b'):
+            principal='payment' if name.startswith('payment') else 'ledger'
+            row['environment'].update(KAFKA_BOOTSTRAP_SERVERS='kafka-broker-1:9092,kafka-broker-2:9092,kafka-broker-3:9092',
+                KAFKA_SSL_KEYSTORE_LOCATION='/run/kafka/keystore.p12',KAFKA_SSL_TRUSTSTORE_LOCATION='/run/kafka/truststore.p12',
+                KAFKA_SSL_KEYSTORE_PASSWORD=(directory/'kafka-secrets'/principal/'password').read_text().strip(),
+                KAFKA_SSL_TRUSTSTORE_PASSWORD=(directory/'kafka-secrets'/principal/'password').read_text().strip(),
+                KAFKA_SSL_KEY_PASSWORD=(directory/'kafka-secrets'/principal/'password').read_text().strip())
+            row['volumes'] += [bind(directory/'kafka-secrets'/principal/f,'/run/kafka/'+f) for f in ('keystore.p12','truststore.p12')]
+            row['networks']['saga-kafka']=None
+    model['networks']['saga-kafka']={'external':True,'name':kafka_network}
+    for name,value in model['networks'].items():
+        if not value.get('external'): value['internal']=True; value['labels']={LABEL:nonce}
+    for value in model.get('volumes',{}).values(): value['labels']={LABEL:nonce}
+    # Dedicated frozen renderer paths stay unchanged; only assign explicit names to private resources.
+    project='armoney-replicated-test-'+nonce
+    for kind in ('networks','volumes'):
+        for key,value in model.get(kind,{}).items():
+            if not value.get('external'): value['name']=project+'_'+key
+    return model,env,observer
+
+def tool(runtime, image_id, args, mounts, networks=('bank',), environment=None, timeout=180, allow_failure=False):
+    """Create, inspect and only then start a bounded one-shot owned helper."""
+    runtime.inventory()
+    name=runtime.project+'-tool-'+uuid.uuid4().hex
+    create=['create','--name',name,'--entrypoint','','--network',runtime.model['networks'][networks[0]]['name'],'--user','0:0','--read-only','--cap-drop=ALL',
+            '--security-opt=no-new-privileges:true','--tmpfs','/tmp','--label',LABEL+'='+runtime.nonce]
+    for origin,target,readonly in mounts:
+        need(Path(origin).exists() and not Path(origin).is_symlink())
+        create+=['--mount','type=bind,source='+str(origin)+',target='+target+(',readonly' if readonly else '')]
+    if environment: create+=['--env-file',str(environment)]
+    identity=docker(*create,image_id,*args).strip()
+    need(re.fullmatch('[a-f0-9]{64}',identity) is not None)
+    runtime.jobs[identity]=name
+    try:
+        for network in networks[1:]: docker('network','connect',runtime.model['networks'][network]['name'],identity)
+        row=json.loads(docker('inspect',identity))[0]; hc=row['HostConfig']
+        need(row['Image']==image_id and row['Name']=='/'+name and row['Config']['Labels'].get(LABEL)==runtime.nonce)
+        need(row['Config']['User']=='0:0' and row['Config']['Cmd']==list(args) and not hc['Privileged'] and hc['ReadonlyRootfs'])
+        need(not row['Config'].get('Entrypoint'))
+        need(not any(hc.get(k) for k in ('PortBindings','PublishAllPorts','Devices','DeviceRequests','VolumesFrom','CapAdd','PidMode','UTSMode','UsernsMode')))
+        need(set(row['NetworkSettings']['Networks'])=={runtime.model['networks'][key]['name'] for key in networks})
+        actual=[m for m in row['Mounts'] if m['Type']!='tmpfs']; need(len(actual)==len(mounts))
+        for mount in actual: need(mount['Type']=='bind' and (Path(mount['Source']),mount['Destination'],not mount['RW']) in [(Path(a),b,c) for a,b,c in mounts])
+        # Docker wait/start can return a nonzero child code; keep raw diagnostics private.
+        result=subprocess.run(['docker','--host',HOST,'start','-a',identity],capture_output=True,text=True,timeout=timeout)
+        state=json.loads(docker('inspect',identity))[0]['State']
+        need(not state['Running'])
+        if not allow_failure: need(result.returncode==0 and state['ExitCode']==0)
+        return state['ExitCode'],result.stdout
+    finally:
+        row=json.loads(docker('inspect',identity))[0]
+        need(row['Name']=='/'+name and row['Config']['Labels'].get(LABEL)==runtime.nonce)
+        docker('rm','-f',identity); runtime.jobs.pop(identity,None)
+
+def probe_mounts(directory):
+    return [(ROOT,str(ROOT),True)]
+
+def public_setup(sessions):
+    """Supported public Auth/session/wallet APIs only. No SQL or funds here."""
+    def request(gateway,method,path,token=None,body=None):
+        headers={'Content-Type':'application/json'}
+        if token:headers['Authorization']='Bearer '+token
+        req=urllib.request.Request('http://'+gateway+':8080'+path,data=None if body is None else json.dumps(body).encode(),headers=headers,method=method)
+        try: response=urllib.request.urlopen(req,timeout=20)
+        except urllib.error.HTTPError as error: response=error
+        with response:
+            raw=response.read(65537); need(len(raw)<=65536)
+            return response.status,json.loads(raw) if raw else None
+    sessions=private_input(sessions);result={}
+    for index,role in enumerate(('sender','recipient')):
+        phone='+97158'+str(secrets.randbelow(10000000)).zfill(7)
+        credentials={'email':'replica-proof-'+uuid.uuid4().hex+'@example.test','password':secrets.token_urlsafe(32)}
+        code,_=request('gateway-g1','POST','/v1/auth/register',body={**credentials,'phone_number':phone}); need(code==202)
+        tokens=[]
+        for _ in range(2 if role=='sender' else 1):
+            code,login=request('gateway-g1','POST','/v1/auth/login',body=credentials); need(code==200);tokens.append(login['access_token'])
+        code,me=request('gateway-g1','GET','/v1/auth/me',tokens[0]);need(code==200);owner=me['id'];need(str(uuid.UUID(owner))==owner)
+        for token in tokens:
+            for gateway in ('gateway-g1','gateway-g2'):
+                code,me=request(gateway,'GET','/v1/auth/me',token);need(code==200 and me['id']==owner)
+        code,_=request('gateway-g1','PUT','/v1/users/me',tokens[0],{'display_name':'Synthetic Replica '+str(index)});need(code==200)
+        code,_=request('gateway-g1','POST','/v1/wallets',tokens[0],{'currency':'AED'});need(code in (200,202))
+        deadline=time.monotonic()+90
+        while True:
+            code,wallets=request('gateway-g1','GET','/v1/wallets',tokens[0]);need(code==200)
+            if len(wallets['wallets'])==1 and wallets['wallets'][0]['provisioning_status']=='READY': break
+            need(time.monotonic()<deadline);time.sleep(1)
+        wallet=wallets['wallets'][0]['id'];need(str(uuid.UUID(wallet))==wallet)
+        code,balance=request('gateway-g2','GET','/v1/wallets/'+wallet+'/balance',tokens[0]);need(code==200 and balance['balance_minor']==0 and type(balance['balance_minor']) is int and balance['currency']=='AED')
+        result[role]={'identity_id':owner,'phone_number':phone,'wallet_id':wallet,'tokens':tokens}
+    need(set(result)=={'sender','recipient'})
+    Path(sessions).write_text(json.dumps(result));Path(sessions).chmod(0o600)
+
+def quota_time(path):
+    qa=module(ROOT/'scripts/replicated-runtime-acceptance.py','replica_quota_observer')
+    config=qa.load(Path(path));connection=qa.Quota(config)
+    try:
+        value=connection.command('TIME');need(type(value) is list and len(value)==2)
+        return int(value[0])//60
+    finally:connection.close()
+
+def complete_report(value):
+    return (type(value) is dict and value.get('verified') is True and type(value.get('cases')) is dict and set(value['cases'])==set(CASES)
+            and all(value['cases'][case]=='PASS' for case in CASES))
+
+def acceptance_receipt(value,mode,revision,archive_sha):
+    need(mode in ('full','available','financial') and type(value) is dict)
+    need(value.get('schema_version')==1 and type(value['schema_version']) is int and value.get('mode')==mode)
+    need(value.get('source_revision')==revision and value.get('source_archive_sha256')==archive_sha and value.get('cancelled') is False)
+    need(value.get('whole_issue_34_verified') is False and value.get('managed_sso_verified') is False)
+    required=list(CASES if mode=='full' else CASES[:-1] if mode=='available' else ('financial-failover',))
+    need(value.get('required_cases')==required)
+    if mode=='full':
+        need(complete_report(value) and value.get('full_verified') is True)
+        return {'result':'passed','verified':True,'full_verified':True,'scoped_verified':False,'legacy_scope_verified':False,'required_cases':required,'scope':value.get('scope')}
+    need(value.get('verified') is False and value.get('full_verified') is False and value.get('scoped_verified') is True)
+    need(value.get('legacy_scope_verified') is (mode=='available'))
+    need(value.get('scope')==('available_legacy_financial_and_admission' if mode=='available' else 'legacy_public_financial_replicas'))
+    need(type(value.get('cases')) is dict and set(value['cases'])==set(CASES))
+    need(all(value['cases'][case]==('PASS_SCOPED' if case in required else 'NOT_RUN') for case in CASES))
+    return {'result':'passed_scoped','verified':False,'full_verified':False,'scoped_verified':True,'legacy_scope_verified':mode=='available','required_cases':required,'scope':value['scope']}
+
+def wait_probe_exit(runtime,timeout=1800):
+    identity=runtime.ids['replica-proof-probe'];deadline=time.monotonic()+timeout
+    while True:
+        row=json.loads(docker('inspect',identity))[0]
+        labels=row['Config'].get('Labels') or {}
+        need(row['Id']==identity and row['Name']=='/'+runtime.project+'-replica-proof-probe-1')
+        need(labels.get('com.docker.compose.project')==runtime.project and labels.get('com.docker.compose.service')=='replica-proof-probe' and labels.get(LABEL)==runtime.nonce)
+        runtime.admit_row(row,runtime.model['services']['replica-proof-probe'])
+        state=row['State']
+        if not state['Running']:
+            runtime.probe_exit_code=state.get('ExitCode')
+            need(type(state.get('ExitCode')) is int and state['ExitCode']==0)
+            return
+        need(time.monotonic()<deadline);time.sleep(2)
+
+def main():
+    global command,docker,source,canonical_source,image,safe_extract,copy_tree
+    guard(os.environ)
+    mode=os.environ.get('REPLICA_PROOF_MODE','full')
+    globals().update(common_functions())
+    revision=source();nonce=uuid.uuid4().hex;project='armoney-replicated-test-'+nonce
+    daemon=docker('info','--format','{{.ID}}').strip();need(daemon)
+    pinned={key:image(pin,digest=re.sub(r':[^/@]+@','@',pin))['Id'] for key,pin in PINS.items()}
+    output=Path('/artifacts/replicas');need(output.is_dir() and not output.is_symlink())
+    result=output/'result.json';need(not result.exists())
+    report={'schema_version':1,'mode':mode,'source_revision':revision,'result':'failed','cleanup_verified':False,'normal_publish_fixture_absent':False,
+            'capabilities':{'legacy_public_financial':True,'managed_sso':False},'sso_state':'not_created','qa':None,
+            'phase':'CANONICAL_SOURCE','github_ci_green':False,'whole_issue_34_complete':False,'verified':False,'full_verified':False,'scoped_verified':False,'legacy_scope_verified':False}
+    private(result,report)
+    directory=Path(tempfile.mkdtemp(prefix='replica-proof-',dir='/work'));directory.chmod(0o700)
+    runtime=None;kafka=None;stage='CANONICAL_SOURCE';qa_path=output/'qa.json'
+    def interrupted(signum,frame):raise KeyboardInterrupt()
+    signal.signal(signal.SIGTERM,interrupted);signal.signal(signal.SIGINT,interrupted)
+    try:
+        archive=directory/'source.tar'
+        report['source_archive_sha256']=canonical_source(archive,revision,os.environ['REPLICA_PROCESS_EXPECTED_ARCHIVE_SHA256'])
+        context=directory/'source';context.mkdir();safe_extract(archive,context)
+        stage='BUILD_NORMAL_IMAGES'
+        images=build_images(directory,revision,report['source_archive_sha256'],nonce,context)
+        report['artifact_attestation']={'version':1,'source_revision':revision,'source_archive_sha256':report['source_archive_sha256'],'roles':images}
+        report['normal_publish_fixture_absent']=True
+        stage='FRESH_KAFKA'
+        K=module(ROOT/'scripts/kafka-smoke.py','replica_kafka_custody')
+        K.guard('armoney-kafka-test-'+nonce,os.environ,ROOT)
+        kafka=K.Smoke('armoney-kafka-test-'+nonce);kafka.prepare()
+        kafka.compose('create',*K.NODES);_,_,_,kafka.known=kafka.inventory()
+        for node in K.NODES:
+            kafka.inventory();kafka.compose('run','--rm','--no-deps','-T','--name',kafka.project+'-probe',node,'bash','/opt/armoney/format.sh')
+        kafka.compose('up','-d','--wait','--wait-timeout','240',*K.NODES,timeout=300)
+        kafka.compose('run','--rm','--no-deps','-T','--name',kafka.project+'-probe','kafka-init');kafka.wait_isr({'101','102','103'})
+        for principal in ('payment','ledger'):
+            target=directory/'kafka-secrets'/principal;target.mkdir(parents=True)
+            for file in ('keystore.p12','truststore.p12','password'):
+                shutil.copyfile(kafka.secrets/principal/file,target/file);(target/file).chmod(0o600);os.chown(target/file,1000,1000)
+        stage='PRIVATE_RENDER'
+        model,env,observer=prepare_model(directory,revision,images,pinned,nonce,kafka.project+'_kafka')
+        project_path=directory/'runtime.json'
+        marker_path=private(directory/'marker.json',{})
+        sessions=private(directory/'sessions.json',{})
+        quota_json=private(directory/'quota.json',{'host':'redis-quota','port':6379,'ca':str(observer/'ca.crt'),'cert':str(observer/'certificate.crt'),'key':str(observer/'key.pem'),
+                                               'username':'replica-proof-observer','password_file':str(observer/'password')})
+        metrics_json=private(directory/'metrics.json',{'key':env['INTERNAL_METRICS_KEY']})
+        edge_ca=private(directory/'edge-root.crt','')
+        edge_json=private(directory/'edge.json',edge_contract(edge_ca))
+        admin=directory/'admin'
+        faults_json=private(directory/'faults.json',{'admin':{'host':'redis-quota','port':6379,'ca':str(admin/'ca.crt'),'cert':str(admin/'certificate.crt'),
+            'key':str(admin/'key.pem'),'username':'replica-proof-admin','password_file':str(admin/'password')},'gateways_helper':'fault-gateway','assistant_helper':'fault-assistant'})
+        probe_env={'CI':'true','ARMONEY_DISPOSABLE_CI':'true','ARMONEY_REPLICA_ACCEPTANCE_ISOLATED':'true','DOCKER_HOST':HOST,'GITHUB_WORKSPACE':str(ROOT),
+                   'REPLICA_PROCESS_EXPECTED_ARCHIVE_SHA256':report['source_archive_sha256']}
+        helper_env=private(directory/'helper.env',''.join(key+'='+value+'\n' for key,value in probe_env.items()))
+        probe={'image':images['probe'],'user':'0:0','read_only':True,'cap_drop':['ALL'],'security_opt':['no-new-privileges:true'],'tmpfs':['/tmp'],
+               'entrypoint':['python3','-B',str(ROOT/'scripts/replicated-runtime-acceptance.py')],
+               'command':['--marker',str(marker_path),'--model',str(project_path),'--sessions',str(sessions),'--quota',str(quota_json),'--metrics',str(metrics_json),'--faults',str(faults_json),'--edge',str(edge_json),'--output',str(output/'qa.json'),'--mode',mode],
+               'environment':probe_env,'networks':{'bank':None,'quota-admission':None},'labels':{LABEL:nonce},
+               'volumes':[bind(ROOT,str(ROOT)),bind(marker_path,str(marker_path)),bind(project_path,str(project_path)),bind(sessions,str(sessions)),bind(quota_json,str(quota_json)),bind(metrics_json,str(metrics_json)),bind(faults_json,str(faults_json)),bind(edge_json,str(edge_json)),bind(edge_ca,str(edge_ca)),
+                          bind(output,str(output),False),bind(Path('/run/inner-docker/docker.sock'),HOST.removeprefix('unix://'),False)]+
+                         [bind(observer/file,str(observer/file)) for file in ('ca.crt','certificate.crt','key.pem','password')]+
+                         [bind(admin/file,str(admin/file)) for file in ('ca.crt','certificate.crt','key.pem','password')]}
+        model['services']['replica-proof-probe']=probe
+        private(project_path,model)
+        runtime=OwnedRuntime(project,nonce,project_path,revision,daemon)
+        stage='CREATE_RUNTIME'
+        runtime.dc('create');resources=runtime.resources()
+        report['custody']={'project':project,'daemon_id':daemon,'resources':resources,'kafka_project':kafka.project}
+        # Never start SSO or claim its readiness in the legacy capability phase.
+        sso=json.loads(docker('inspect',runtime.ids['sso-service']))[0]
+        need(sso['State']['Status']=='created');report['sso_state']='created'
+        stage='DATABASES_AND_QUOTA'
+        dbs=[name for name in model['services'] if name.endswith('-db') and name!='sso-db']
+        runtime.dc('start',*dbs,'redis-quota')
+        deadline=time.monotonic()+180
+        while True:
+            runtime.inventory();states=[json.loads(docker('inspect',runtime.ids[db]))[0]['State'] for db in dbs]
+            if all(state.get('Health',{}).get('Status')=='healthy' for state in states):break
+            need(time.monotonic()<deadline);time.sleep(2)
+        stage='QUOTA_BOOTSTRAP'
+        gate=ROOT/'app-gateway/src/main/resources/quota/v1/gate.lua';initialize=ROOT/'infra/replicated-runtime/initialize.lua'
+        gate_hash=hashlib.sha256(gate.read_bytes()).hexdigest();init_hash=hashlib.sha256(initialize.read_bytes()).hexdigest()
+        init_dir=directory/'initializer';init_dir.mkdir(mode=0o700)
+        for source_file,target in ((directory/'quota/initializer/certificate.crt','certificate.crt'),(directory/'quota/initializer/key.pem','key.pem'),(directory/'quota/initializer/ca.crt','ca.crt'),(directory/'quota/secrets/initializer-password','password')):
+            shutil.copyfile(source_file,init_dir/target);(init_dir/target).chmod(0o600)
+        mounts=(probe_mounts(directory)+[(gate,'/run/quota-scripts/gate.lua',True),(initialize,'/run/quota-scripts/initialize.lua',True)]+
+                [(init_dir/file,'/run/quota-init/'+file,True) for file in ('certificate.crt','key.pem','ca.crt','password')])
+        code,raw=tool(runtime,images['probe'],('python3','-B',str(ROOT/'infra/replicated-runtime/bootstrap-quota.py'),'--mode','bootstrap','--gate-sha256',gate_hash,'--init-sha256',init_hash,'--boot-id',nonce),mounts,('quota-admission',))
+        boot=json.loads(raw);need(boot['status']=='initialized_quarantined')
+        quota_bootstrap={key:boot[key] for key in ('gate_sha256','init_sha256','boot_id','not_before_us','status')}
+        observer_mounts=probe_mounts(directory)+[(quota_json,str(quota_json),True)]+[(observer/file,str(observer/file),True) for file in ('ca.crt','certificate.crt','key.pem','password')]
+        def current_minute():
+            _,raw=tool(runtime,images['probe'],('python3','-B',str(ROOT/'scripts/prepare-replica-process.py'),'--quota-time',str(quota_json)),observer_mounts,('quota-admission',),environment=helper_env)
+            value=json.loads(raw);need(type(value) is int);return value
+        deadline=time.monotonic()+75
+        while current_minute()*60000000<int(boot['not_before_us']):need(time.monotonic()<deadline);time.sleep(1)
+        stage='POLICY_INGESTION'
+        operator_env=private(directory/'operator.env','ASSISTANT_INGESTION_DATABASE_URL=Host=assistant-db;Database=assistant;Username=assistant_operator;Password='+env['ASSISTANT_DB_PASSWORD']+';Timeout=5;Command Timeout=5\nASSISTANT_RETRIEVAL_MODE=lexical\n')
+        corpus=ROOT/'ai-assistant-service/policies'
+        for args in (('operator','migrate'),('operator','stage','/policies/demo.json'),('operator','activate','demo-main-112b01d-ft-v1')):
+            tool(runtime,images['normal-assistant'],('dotnet','/app/Assistant.dll',*args),[(corpus/file,'/policies/'+file,True) for file in ('demo.json','demo.md')],networks=('assistant-data',),environment=operator_env)
+        stage='CADDY_VALIDATE'
+        tool(runtime,pinned['edge'],('caddy','validate','--config','/etc/caddy/Caddyfile'),[(ROOT/'infra/replicated-runtime/Caddyfile','/etc/caddy/Caddyfile',True)],environment=private(directory/'edge.env','ARMONEY_HOST=replica.fixture.local\n'))
+        stage='START_LEGACY_REPLICAS'
+        apps=[name for name in model['services'] if name not in (*dbs,'sso-db','sso-service','redis-quota','replica-proof-probe')]
+        runtime.dc('start',*apps)
+        health=private(directory/'health.py',"import time,urllib.request\nend=time.monotonic()+180\nfor role in "+repr([name for name in apps if name!='edge'])+":\n while True:\n  try:\n   assert urllib.request.urlopen('http://'+role+':8080/health/ready',timeout=3).status==200\n   break\n  except Exception:\n   if time.monotonic()>end:raise SystemExit(1)\n   time.sleep(1)\n")
+        tool(runtime,images['probe'],('python3','-B','/health.py'),[(health,'/health.py',True)],timeout=210)
+        stage='PIN_EDGE_PUBLIC_CA'
+        copy_edge_public_ca(runtime,edge_ca)
+        stage='PREPARE_BOUND_NETWORK_FAULTS'
+        runtime.add_fault_helpers(pinned['netadmin']);model=runtime.model
+        runtime.dc('start','fault-gateway','fault-assistant')
+        stage='REAL_PUBLIC_SESSIONS'
+        tool(runtime,images['probe'],('python3','-B',str(ROOT/'scripts/prepare-replica-process.py'),'--public-setup',str(sessions)),probe_mounts(directory)+[(sessions,str(sessions),False)],environment=helper_env,timeout=240)
+        setup_minute=current_minute();deadline=time.monotonic()+75
+        while current_minute()<=setup_minute:need(time.monotonic()<deadline);time.sleep(1)
+        resources=runtime.resources()
+        sibling=json.loads(docker('network','inspect',kafka.project+'_kafka'))[0]
+        need(sibling['Labels'].get('com.docker.compose.project')==kafka.project);resources['networks'][sibling['Name']]=sibling['Id']
+        marker={'version':1,'source_revision':revision,'project':project,'docker_host':HOST,'daemon_id':daemon,'model_sha256':runtime.hash,
+                'images':{name:model['services'][name]['image'] for name in resources['containers']},'resources':resources,
+                'capabilities':report['capabilities'],'quota_bootstrap':quota_bootstrap,'setup_complete_redis_minute':setup_minute}
+        marker_path.write_text(json.dumps(marker))
+        report['model_sha256']=runtime.hash;report['images']=marker['images']
+        QA=module(ROOT/'scripts/replicated-runtime-acceptance.py','replica_qa_contract');QA.marker_contract(marker,os.environ)
+        stage='INDEPENDENT_'+mode.upper()+'_ACCEPTANCE'
+        runtime.dc('start','replica-proof-probe')
+        wait_probe_exit(runtime)
+        need(qa_path.is_file() and not qa_path.is_symlink())
+        report['qa']=json.loads(qa_path.read_text())
+        report.update(acceptance_receipt(report['qa'],mode,revision,report['source_archive_sha256']))
+    except (Exception,KeyboardInterrupt):report.update(result='failed',verified=False,full_verified=False,scoped_verified=False,legacy_scope_verified=False)
+    finally:
+        report['phase']=stage;runtime_clean=False;kafka_clean=False
+        # Preserve sanitized partial evidence independently of accepting a probe.
+        if report['qa'] is None:
+            try:
+                need(qa_path.is_file() and not qa_path.is_symlink() and qa_path.stat().st_size<=262144)
+                evidence=json.loads(qa_path.read_text());need(type(evidence) is dict and evidence.get('source_revision')==revision)
+                report['qa']=evidence
+            except (Exception,KeyboardInterrupt):pass
+        report['probe_exit_code']=getattr(runtime,'probe_exit_code',None)
+        if runtime is not None:
+            try:runtime.cleanup();runtime_clean=True
+            except (Exception,KeyboardInterrupt):pass
+        else:runtime_clean=True
+        if kafka is not None and runtime_clean:
+            try:kafka.cleanup();kafka_clean=True
+            except (Exception,KeyboardInterrupt):pass
+        elif kafka is None:kafka_clean=True
+        report['cleanup_verified']=runtime_clean and kafka_clean
+        if runtime is not None:
+            report.setdefault('custody',{})['resources']={'containers':dict(runtime.ids),'volumes':dict(runtime.volumes),'networks':dict(runtime.networks)}
+        if not report['cleanup_verified']:
+            report.update(result='failed',verified=False,full_verified=False,scoped_verified=False,legacy_scope_verified=False)
+        result.write_text(json.dumps(report))
+        print('Sanitized legacy replica proof report: '+str(result))
+    need(report['result']==('passed' if mode=='full' else 'passed_scoped') and report['cleanup_verified'])
+    print(('PASS' if mode=='full' else 'PASS_SCOPED')+': '+mode+' replica evidence; managed SSO, whole issue and GitHub CI remain separate')
+
+if __name__=='__main__':
+    try:
+        if len(sys.argv)==3 and sys.argv[1]=='--public-setup': guard(os.environ);public_setup(sys.argv[2])
+        elif len(sys.argv)==3 and sys.argv[1]=='--quota-time': guard(os.environ);print(json.dumps(quota_time(sys.argv[2])))
+        else: need(len(sys.argv)==1);main()
+    except (Exception,KeyboardInterrupt):
+        raise SystemExit('Replica proof non-PASS; private diagnostics withheld') from None
