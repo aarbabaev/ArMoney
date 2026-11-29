@@ -38,6 +38,14 @@ tasks.named('shadowJar') {
     relocate 'org.codehaus.mojo.animal_sniffer', 'com.arman.bank.sso.privategrpc.org.codehaus.mojo.animal_sniffer'
     relocate 'org.jspecify.annotations', 'com.arman.bank.sso.privategrpc.org.jspecify.annotations'
     relocate 'com.arman.bank.runtime.rpc', 'com.arman.bank.sso.privategrpc.transport'
+    // Preserve all four gRPC discovery inputs until ServiceFileTransformer merges
+    // them. The default EXCLUDE would discard DNS/pick_first before merging.
+    filesMatching([
+        'META-INF/services/io.grpc.NameResolverProvider',
+        'META-INF/services/io.grpc.LoadBalancerProvider',
+        'META-INF/services/io.grpc.ManagedChannelProvider',
+        'META-INF/services/io.grpc.ServerProvider'
+    ]) { duplicatesStrategy = DuplicatesStrategy.INCLUDE }
     mergeServiceFiles { exclude 'META-INF/services/org.keycloak.*' }
     // Netty's optional BlockHound integration is not part of the provider contract.
     exclude 'META-INF/services/reactor.blockhound.integration.BlockHoundIntegration'
@@ -72,3 +80,11 @@ tasks.register('verifyIsolatedProvider') {
     }
 }
 tasks.named('check') { dependsOn tasks.named('verifyIsolatedProvider') }
+
+// Test the actual isolated archive, never gRPC from the unshaded test classpath.
+// shadowJar depends on classes only, so this does not introduce a task cycle.
+tasks.named('test') {
+    dependsOn tasks.named('shadowJar')
+    inputs.file(tasks.named('shadowJar').flatMap { it.archiveFile })
+    systemProperty 'armoney.shaded.provider.jar', tasks.named('shadowJar').get().archiveFile.get().asFile.absolutePath
+}
