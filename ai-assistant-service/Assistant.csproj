@@ -12,6 +12,5 @@
     <Protobuf Include="../rpc-contracts/assistant/src/main/proto/armoney/assistant/v1/assistant.proto" GrpcServices="Both" Link="Protos/assistant.proto" />
     <Protobuf Include="../rpc-contracts/gateway/src/main/proto/armoney/gateway/v1/gateway_assistant.proto" GrpcServices="Both" Link="Protos/gateway_assistant.proto" />
   </ItemGroup>
-  <ItemGroup><Compile Remove="tests/**/*.cs;evaluations/**/*.cs;rpc-tests/**/*.cs" /><Content Include="migrations/*.sql" CopyToOutputDirectory="PreserveNewest" /><Content Remove="tests/**;evaluations/**;rpc-tests/**" /><None Remove="tests/**;evaluations/**;rpc-tests/**" /></ItemGroup>
+  <ItemGroup><Compile Remove="tests/**/*.cs;evaluations/**/*.cs;rpc-tests/**/*.cs;process-acceptance/**/*.cs" /><Content Include="migrations/*.sql" CopyToOutputDirectory="PreserveNewest" /><Content Remove="tests/**;evaluations/**;rpc-tests/**;process-acceptance/**" /><None Remove="tests/**;evaluations/**;rpc-tests/**;process-acceptance/**" /></ItemGroup>
 </Project>
-

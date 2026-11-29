@@ -119,3 +119,48 @@ acceptance remain separate integration gates. No actual provider quality result
 is implied by this transport suite.
 
 Vendor references for this adapter: [Microsoft gRPC configuration](https://learn.microsoft.com/en-us/aspnet/core/grpc/configuration?view=aspnetcore-10.0), [certificate authentication](https://learn.microsoft.com/en-us/aspnet/core/grpc/authn-and-authz?view=aspnetcore-10.0), [SslStream platform/key limitations](https://learn.microsoft.com/en-us/dotnet/core/extensions/sslstream-troubleshooting), [X509CertificateLoader](https://learn.microsoft.com/en-us/dotnet/api/system.security.cryptography.x509certificates.x509certificateloader?view=net-10.0). Package pins are Grpc.AspNetCore.Server, Grpc.Net.Client, Grpc.Tools and Grpc.HealthCheck 2.76.0, plus Google.Protobuf 3.33.1. These are explicit verified compatible pins, without a claim that they are the newest releases. Audit resolved direct/transitive packages against the official NuGet feed during integration; vendor documentation and package availability alone do not establish vulnerability clearance.
+
+## Test-only cross-language process fixture
+
+`process-acceptance/Assistant.ProcessFixture.csproj` is a separate, explicitly
+classified test entrypoint. Its source is excluded from the normal service's
+Compile/Content/None items, and the production Dockerfile never copies it. Its
+own project uses an explicit source allowlist. Its separate Dockerfile uses the
+same pinned .NET 10 image digests and a dedicated restrictive context allowlist.
+Never deploy this image as the assistant runtime.
+
+The fixture hosts the production `AssistantTurn`, `PostgresPolicyIndex`,
+`OpenAiProvider`, `GrpcGatewayBankReads`, `PrivateRpcConfiguration`,
+`AssistantRpcCredentials`, `AssistantRpcService` and `AssistantRpcHealth`.
+Only the provider's HTTP message handler is synthetic: it returns bounded model
+response text/usage through the existing provider parser/budget logic. It has no
+underlying network handler and refuses unexpected provider requests. Financial
+facts and session decisions are never stubbed. No production provider URL,
+test flag or public test/control route is introduced.
+
+The root controller provisions fresh real Auth/User/Wallet/Payment/Ledger
+processes and their PostgreSQL databases, plus the real assistant policy database.
+Use the existing production operator migration/stage/lexical-activation commands
+for the demonstration corpus. Configure the test host with
+`ASSISTANT_FIXTURE_MODE=synthetic-provider-only`, a read-only
+`ASSISTANT_DATABASE_URL`, distinct direction keys, both gRPC opt-ins, its TLS
+stores and the fixed origin gateway's `GATEWAY_GRPC_TARGET`. It refuses any
+`INTERNAL_AUTH_KEY` and any non-synthetic `OPENAI_API_KEY`; omit that key or use
+`synthetic-assistant-process-only`. Health is the only HTTP surface, so positive
+message results require Java-to-C# Respond RPC. The root controller owns isolated
+Docker/process/network operations, exact source/image receipts and cleanup.
+
+After a root-created disposable marker binds the gateway origin and project,
+`process-acceptance/check.py` compares two fresh owners' assistant facts with
+actual owner-scoped zero-fils ledger reads, checks empty history and policy
+citations/provenance, and checks spoofing, malformed requests and logged-out
+sessions. It performs no SQL, funding or transfers. It imports only the existing
+black-box client/safety helpers and reports synthetic model text honestly.
+Four positive turns establish transport/business interoperability, not model
+quality, provider authority or financial mutation correctness. Root-managed
+outage/revocation-during-turn cases require separate controller evidence.
+
+Build/run acceptance only under a separately granted lease. Record actual
+commands/results against the integrated source/image receipts; the existence
+of this fixture does not prove it has been executed. Managed-provider authority
+remains a separate SSO acceptance responsibility.
