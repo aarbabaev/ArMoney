@@ -132,6 +132,94 @@ class PaymentSagaIntegrationSpec extends Specification {
         payments.visible(alice,p.id()).get().rejectionReason()=='INSUFFICIENT_FUNDS'
         count('notifications')==1;count('email_outbox')==1;count('payment_message_quarantine')==1
     }
+    def 'concurrent event and reconciliation commit one retained rejection transaction'() {
+        given:
+        def p=accept();due(p)
+        def eventStore=new PostgresPaymentSaga(db)
+        def recoveryStore=new PostgresPaymentSaga(db)
+        def recovery=recoveryStore.claimRecovery().get()
+        UUID eventId=UUID.randomUUID()
+        byte[] bytes=result(p,'INSUFFICIENT_FUNDS',eventId)
+        def command=db.transaction { it.fetchOne("select event_id,payload_hash from payment_message_outbox where payment_id=? and message_type='PostTransfer'",p.id()).intoMap() }
+        def ready=new CountDownLatch(2)
+        def start=new CountDownLatch(1)
+        def pool=Executors.newFixedThreadPool(2)
+
+        when:
+        def event=pool.submit({
+            ready.countDown()
+            assert start.await(5,TimeUnit.SECONDS)
+            eventStore.receive(SagaMessages.RESULTS,0,0,p.id().toString(),bytes)
+            return true
+        } as Callable<Boolean>)
+        def reconciliation=pool.submit({
+            ready.countDown()
+            assert start.await(5,TimeUnit.SECONDS)
+            recoveryStore.reconcile(recovery,PaymentPeers.Outcome.INSUFFICIENT_FUNDS,false)
+            return true
+        } as Callable<Boolean>)
+        assert ready.await(5,TimeUnit.SECONDS)
+        start.countDown()
+        assert event.get(10,TimeUnit.SECONDS)
+        assert reconciliation.get(10,TimeUnit.SECONDS)
+
+        then:
+        payments.visible(alice,p.id()).get().status()=='REJECTED'
+        payments.visible(alice,p.id()).get().rejectionReason()=='INSUFFICIENT_FUNDS'
+        payments.visible(bob,p.id()).empty
+        count('notifications')==1;count('email_outbox')==1
+        count('payment_message_outbox')==2;count('payment_message_inbox')==1
+        count('payment_message_quarantine')==0
+        db.transaction { sql ->
+            def saga=sql.fetchOne('select * from payment_sagas where payment_id=?',p.id())
+            saga.get('state',String)=='REJECTED' && saga.get('lease_token')==null &&
+                ((saga.get('result_event_id',UUID)==eventId && saga.get('evidence_id')==null) ||
+                 (saga.get('result_event_id')==null && saga.get('evidence_id',UUID)!=null))
+        }
+        db.transaction { sql ->
+            ['notifications','email_outbox'].every { table ->
+                def row=sql.fetchOne('select * from '+table)
+                row.get('owner_id',UUID)==alice && row.get('payment_id',UUID)==p.id() &&
+                    row.get('type',String)=='PAYMENT_REJECTED' && row.get('amount_minor',Long)==125L
+            }
+        }
+        db.transaction { sql ->
+            def inbox=sql.fetchOne('select * from payment_message_inbox')
+            inbox.get('event_id',UUID)==eventId && inbox.get('payment_id',UUID)==p.id() &&
+                inbox.get('payload_hash',String)==SagaMessages.hash(bytes) && inbox.get('disposition',String)=='APPLIED'
+        }
+        db.transaction { sql ->
+            def fact=sql.fetchOne("select * from payment_message_outbox where message_type='PaymentRejected'")
+            def payload=InternalHttp.JSON.readValue(fact.get('payload',byte[]),Map)
+            fact.get('payment_id',UUID)==p.id() && payload.payment_id==p.id().toString() &&
+                payload.payload.requester_id==alice.toString() && payload.payload.recipient_id==bob.toString() &&
+                payload.payload.rejection_reason=='INSUFFICIENT_FUNDS'
+        }
+
+        when:
+        def retainedSaga=db.transaction { it.fetchOne('select * from payment_sagas where payment_id=?',p.id()).intoMap() }
+        def retainedFact=db.transaction { it.fetchOne("select event_id,payload_hash from payment_message_outbox where payment_id=? and message_type='PaymentRejected'",p.id()).intoMap() }
+        // The original recovery claim is now stale whichever transaction won.
+        recoveryStore.reconcile(recovery,PaymentPeers.Outcome.INSUFFICIENT_FUNDS,false)
+        recoveryStore.reconcile(recovery,null,true)
+        eventStore.receive(SagaMessages.RESULTS,0,1,p.id().toString(),bytes)
+
+        then:
+        recoveryStore.claimRecovery().empty
+        payments.visible(alice,p.id()).get().status()=='REJECTED'
+        payments.visible(alice,p.id()).get().rejectionReason()=='INSUFFICIENT_FUNDS'
+        db.transaction { it.fetchOne('select * from payment_sagas where payment_id=?',p.id()).intoMap() }==retainedSaga
+        db.transaction { it.fetchOne("select event_id,payload_hash from payment_message_outbox where payment_id=? and message_type='PostTransfer'",p.id()).intoMap() }==command
+        db.transaction { it.fetchOne("select event_id,payload_hash from payment_message_outbox where payment_id=? and message_type='PaymentRejected'",p.id()).intoMap() }==retainedFact
+        count('notifications')==1;count('email_outbox')==1
+        count('payment_message_outbox')==2;count('payment_message_inbox')==1
+        count('payment_message_quarantine')==0
+
+        cleanup:
+        start?.countDown()
+        pool?.shutdownNow()
+        if(pool!=null) assert pool.awaitTermination(5,TimeUnit.SECONDS)
+    }
     def 'database enforces outbox bytes transport and terminal saga immutability'() {
         given:
         def p=accept()
