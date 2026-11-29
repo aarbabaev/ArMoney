@@ -1,0 +1,42 @@
+name: ${SSO_PROOF_PROJECT:?Unique proof project required}
+services:
+  daemon:
+    image: docker@sha256:3f3c01aaaebf7cce837356b688b7c059a4749f10bd7660dec7c58fc454a283f0
+    privileged: true
+    restart: 'no'
+    pull_policy: never
+    labels: {io.armoney.sso-proof: '${SSO_PROOF_PROJECT:?}'}
+    environment: {DOCKER_TLS_CERTDIR: ''}
+    command: [dockerd, '--host=unix:///run/inner-docker/docker.sock', '--label=io.armoney.sso-proof=${SSO_PROOF_PROJECT:?}', '--storage-driver=overlay2']
+    volumes: ['proof-data:/var/lib/docker', 'proof-socket:/run/inner-docker', 'proof-workspace:/work']
+    healthcheck:
+      test: [CMD, docker, '--host=unix:///run/inner-docker/docker.sock', info]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+  runner:
+    image: sha256:7cf4aea277ca4c4710b769b39aa91dac34d51c313cfddc0065d76acc718b7460
+    pull_policy: never
+    restart: 'no'
+    init: true
+    labels: {io.armoney.sso-proof: '${SSO_PROOF_PROJECT:?}'}
+    network_mode: service:daemon
+    entrypoint: [/bin/bash]
+    command: [-lc, 'git clone --no-checkout /work/source.bundle /work/ArMoney/ArMoney && cd /work/ArMoney/ArMoney && git checkout --detach "$$SSO_PROOF_REVISION" && test -z "$$(git status --porcelain --untracked-files=all)" && bash scripts/run-sso-ci.sh']
+    environment:
+      CI: 'true'
+      ARMONEY_DISPOSABLE_CI: 'true'
+      ARMONEY_SSO_ACCEPTANCE_ISOLATED: 'true'
+      SSO_PROOF_CUSTODY_FILE: /work/sso-proof-custody.json
+      DOCKER_HOST: unix:///run/inner-docker/docker.sock
+      ARMONEY_PROOF_WORKSPACE: /work/ArMoney/ArMoney
+      SSO_PROOF_REVISION: ${SSO_PROOF_REVISION:?Exact committed revision required}
+    volumes: ['proof-socket:/run/inner-docker', 'proof-workspace:/work', 'proof-artifacts:/artifacts']
+    stop_grace_period: 60s
+volumes:
+  proof-data: {labels: {io.armoney.sso-proof: '${SSO_PROOF_PROJECT:?}'}}
+  proof-socket: {labels: {io.armoney.sso-proof: '${SSO_PROOF_PROJECT:?}'}}
+  proof-workspace: {labels: {io.armoney.sso-proof: '${SSO_PROOF_PROJECT:?}'}}
+  proof-artifacts: {labels: {io.armoney.sso-proof: '${SSO_PROOF_PROJECT:?}'}}
+networks:
+  default: {labels: {io.armoney.sso-proof: '${SSO_PROOF_PROJECT:?}'}}

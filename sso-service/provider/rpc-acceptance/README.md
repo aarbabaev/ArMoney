@@ -209,20 +209,35 @@ remain named pending in the root receipt. No runtime evidence has yet been
 collected for this source candidate. Existing 189 provider unit tests and package
 checks establish a separate scope and do not cover this new driver.
 
-## Actions identity and proposed manual custody
+## Actions and owned manual execution
 
-The generated driver environment does not contain `GITHUB_ACTIONS`. The outer
-wrapper still requires the real Actions context and the existing dedicated-daemon
-guard. No generated marker manufactures Actions identity, and no manual mode is
-implemented or authorized by this source.
+The Actions path retains its existing isolated-CI admission. Generated files never
+set `GITHUB_ACTIONS`. The separate `infra/local-ci/Start-SsoProof.ps1` entrypoint
+creates a fresh, structurally inspected DinD daemon and unprivileged runner using
+named volumes, no host bind/socket, exact image pins and a new random project.
+It transfers only committed source and an owner-only custody receipt. No existing
+Saga controller or persistent service stack is used.
 
-A future manual isolated CI entrypoint would need independent review before
-implementation: the same exact inner-Docker socket and host-daemon denial; a
-fresh root-owned DinD container whose inspected identity, socket endpoint and
-owner-only custody receipt agree; an initially empty random project; the same
-clean HEAD/archive/image-label checks; no local Compose/env overrides; bounded
-operations and verified owned cleanup. Environment booleans alone would not
-establish that custody. This proposal does not relax the current wrapper guard.
+Manual admission checks the live daemon ID, owner label, storage driver, exact
+inner socket, initially empty daemon, receipt expiry and bound acceptance project.
+It also checks the clean HEAD, tracked archive SHA256, transferred bundle hash and
+frozen controller/Compose bytes. Every bounded runner operation repeats live
+admission. Environment markers alone do not grant access. The outer controller
+always attempts exact owned cleanup; a failed inner operation or expired custody
+cannot be reported as verified acceptance.
+
+The manual builder packages four actual service distributions, the production SSO
+image, the typed driver and an external production-controller context containing
+only the existing six controller class families plus actual Auth libraries. All
+seven image IDs must carry the same exact source revision/archive labels. It then
+generates private synthetic fixtures and invokes the same acceptance driver.
+Manual receipts explicitly state `execution_kind=manual-owned-dind` and
+`github_ci_green=false`; manual evidence does not establish GitHub CI success.
+
+The manual source has offline admission and host-bootstrap regression coverage.
+Its builds, structural runtime admission and full packaged business acceptance
+still require separate serialized execution and independent review. No positive
+runtime result is implied by source generation or the technical checkpoint below.
 
 ## Final scoped technical checkpoint
 

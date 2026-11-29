@@ -1,0 +1,36 @@
+"""PowerShell bootstrap guards; no Docker or builds. Requires PowerShell 7 host."""
+from pathlib import Path
+import base64
+import shutil
+import os
+import subprocess
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / 'infra/local-ci/Start-SsoProof.ps1'
+POWERSHELL = os.environ.get('SSO_TEST_POWERSHELL') or shutil.which('pwsh') or shutil.which('pwsh.exe')
+if POWERSHELL and POWERSHELL.lower().endswith('.exe') and os.name == 'posix':
+    SCRIPT = Path(subprocess.check_output(['wslpath', '-w', str(SCRIPT)], text=True).strip())
+
+
+@unittest.skipUnless(POWERSHELL, 'PowerShell 7 is required for the Windows host admission contract')
+class BootstrapTests(unittest.TestCase):
+    def powershell(self, body):
+        completed = subprocess.run([POWERSHELL, '-NoProfile', '-NonInteractive', '-EncodedCommand', base64.b64encode((body + '; exit 0').encode('utf-16le')).decode('ascii')], capture_output=True, text=True, timeout=20)
+        self.assertEqual(completed.returncode, 0, 'PowerShell offline guard failed: ' + completed.stderr + completed.stdout)
+
+    def test_controller_parses_without_errors(self):
+        self.powershell("$t=$null;$e=$null;[System.Management.Automation.Language.Parser]::ParseFile('" + str(SCRIPT) + "',[ref]$t,[ref]$e)|Out-Null;if($e.Count){throw 'parser'}")
+
+    def test_ambient_host_routing_is_rejected_before_repository_or_docker(self):
+        self.powershell("$env:DOCKER_HOST='unix:///var/run/docker.sock';try { & '" + str(SCRIPT) + "' -SourceDirectory 'D:/ArMoneyWork/all-queue-grpc' -Revision ('a'*40) -Project ('armoney-sso-proof-'+('b'*32)) -OutputDirectory ./unopened;throw 'admitted' } catch {if($_ -notmatch 'Ambient Docker'){throw}}")
+
+    def test_collision_guard_is_read_only_and_refuses_existing_project(self):
+        self.powershell("$t=$null;$e=$null;$ast=[System.Management.Automation.Language.Parser]::ParseFile('" + str(SCRIPT) + "',[ref]$t,[ref]$e);$fn=$ast.Find({param($n)$n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-ProofCollisionFree'},$true);Invoke-Expression $fn.Extent.Text;$Project='armoney-sso-proof-'+('b'*32);function Invoke-ProofDocker {param($Arguments) if($Arguments[1] -ne 'ls'){throw 'mutation'};return (@{Names=($Project+'-daemon-1')}|ConvertTo-Json -Compress)};try{Assert-ProofCollisionFree;throw 'admitted'}catch{if($_ -notmatch 'collision'){throw}}")
+
+    def test_missing_reports_do_not_skip_owned_cleanup(self):
+        self.powershell("$t=$null;$e=$null;$ast=[System.Management.Automation.Language.Parser]::ParseFile('" + str(SCRIPT) + "',[ref]$t,[ref]$e);foreach($name in @('Set-ProofPhase','Capture-ProofInventory','Invoke-ProofCleanup')){$fn=$ast.Find({param($n)$n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true);Invoke-Expression $fn.Extent.Text};$Project='armoney-sso-proof-'+('b'*32);$proofDaemon='a'*64;$proofRunner='c'*64;$proofOutput=[IO.Path]::GetTempPath();$proofResources=@{};$proofCleanupErrors=[Collections.Generic.List[string]]::new();$calls=[Collections.Generic.List[string]]::new();function Read-ProofRows {param($Kind) if($Kind -eq 'container'){foreach($role in @('daemon','runner')){@{Id=$(if($role -eq 'daemon'){'a'*64}else{'c'*64});Name=\"/${Project}-${role}-1\";Config=@{Labels=@{'com.docker.compose.service'=$role;'io.armoney.sso-proof'=$Project}}}}}};function Invoke-ProofDocker {param($Arguments,$Seconds,[switch]$Cleanup)$calls.Add(($Arguments -join ' '));if($Arguments[0] -eq 'cp'){throw 'reports'}};Invoke-ProofCleanup;if($proofCleanupErrors -notcontains 'REPORTS_UNAVAILABLE'){throw 'hidden'};if($calls -notcontains ('rm '+('a'*64)) -or $calls -notcontains ('rm '+('c'*64))){throw 'cleanup skipped'}")
+
+
+if __name__ == '__main__':
+    unittest.main()

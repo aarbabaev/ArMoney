@@ -1,0 +1,189 @@
+"""Manual trusted inner-DinD build and acceptance pipeline; never an Actions result."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import tempfile
+import time
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+
+
+def module(name, filename):
+    spec = importlib.util.spec_from_file_location(name, HERE / filename)
+    value = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(value)
+    return value
+
+
+R = module('sso_runtime_guard', 'run-acceptance.py')
+M = module('sso_manual_guard', 'manual-custody.py')
+MAINS = {'AUTH': 'auth-service', 'USER': 'user-service', 'GATEWAY': 'app-gateway', 'SMS': 'sms-sandbox'}
+FAMILIES = ('Main', 'Controller', 'Delivery', 'Evidence', 'Policy', 'Transport')
+phase = 'admission'
+
+
+def need(value):
+    R.require(value)
+
+
+def copy_tree(source, destination):
+    need(source.is_dir() and not source.is_symlink())
+    for path in source.rglob('*'):
+        details = path.lstat()
+        need(not path.is_symlink() and (stat.S_ISDIR(details.st_mode) or stat.S_ISREG(details.st_mode)))
+        if path.is_file():
+            need(details.st_nlink == 1)
+    shutil.copytree(source, destination)
+
+
+def inspect(command, reference, revision=None, archive=None):
+    values = json.loads(command(['docker', '--host', M.HOST, 'image', 'inspect', reference]))
+    need(type(values) is list and len(values) == 1)
+    row = values[0]
+    need(row.get('Os') == 'linux' and row.get('Architecture') == 'amd64'
+        and re.fullmatch(r'sha256:[0-9a-f]{64}', row.get('Id', '')) is not None)
+    if revision is not None:
+        labels = row['Config'].get('Labels') or {}
+        need(labels.get('io.armoney.source.revision') == revision and labels.get('io.armoney.source.sha256') == archive)
+    else:
+        need(reference in (row.get('RepoDigests') or []))
+    return row['Id']
+
+
+def check_source(expected):
+    need(R.current_source() == expected)
+
+
+def run():
+    global phase
+    source = R.current_source()
+    custody = M.admit(M.FILE, os.environ, ROOT, source, initial=True)
+    revision, archive = source
+    scaffold = {'source_revision': revision, 'source_archive_sha256': archive, 'images': {}, 'environments': {}}
+    executor = R.Runner(scaffold, Path('/work'), custody)
+    command = executor.call
+    plan = json.loads((HERE / 'image-plan.json').read_bytes())
+    pins = dict(plan['external_images'])
+    pins['JRE'] = plan['root_main_runtime_base']
+    for reference in pins.values():
+        inspect(command, reference)
+    phase = 'artifacts'
+    tasks = [':' + name + ':installDist' for name in MAINS.values()] + [':auth-service:compileTestJava']
+    command(['bash', './gradlew', '--no-daemon', '--console=plain', '--max-workers=1', *tasks], timeout=3600)
+    command(['bash', './gradlew', '-p', 'sso-service/provider/rpc-acceptance', '--no-daemon', '--console=plain', '--max-workers=1', 'check', 'installDist'], timeout=1200)
+    check_source(source)
+    output = Path('/artifacts/sso-proof')
+    need(not output.is_symlink() and not Path('/artifacts').is_symlink())
+    output.mkdir(mode=0o700, parents=True, exist_ok=True)
+    report = output / (revision + '-' + custody['project'].removeprefix('armoney-sso-proof-') + '.json')
+    need(not report.exists())
+    result = {'execution_kind': 'manual-owned-dind', 'github_ci_green': False, 'source_revision': revision,
+        'source_archive_sha256': archive, 'project': custody['acceptance_project'], 'inner_daemon_id': custody['inner_daemon_id'],
+        'phase': 'images', 'status': 'pending', 'cleanup_verified': False}
+    report.write_text(json.dumps(result, separators=(',', ':')))
+    report.chmod(0o600)
+    with tempfile.TemporaryDirectory(prefix='armoney-sso-build-', dir='/work') as temporary:
+        directory = Path(temporary)
+        need(not directory.is_relative_to(ROOT))
+        directory.chmod(0o700)
+        images = {}
+        labels = ['--label', 'io.armoney.source.revision=' + revision, '--label', 'io.armoney.source.sha256=' + archive]
+        def build(role, context, dockerfile=None, offline=True):
+            check_source(source)
+            M.admit(M.FILE, os.environ, ROOT, source)
+            tag = 'armoney-sso-manual/' + role.lower() + ':' + custody['project'].removeprefix('armoney-sso-proof-')
+            args = ['docker', '--host', M.HOST, 'build', '--pull=false', *labels, '--tag', tag]
+            if offline:
+                args += ['--network=none']
+            if dockerfile is not None:
+                args += ['--file', str(dockerfile)]
+            command([*args, str(context)], timeout=1800)
+            images[role] = inspect(command, tag, revision, archive)
+        phase = 'main_images'
+        for role, name in MAINS.items():
+            context = directory / role
+            context.mkdir(mode=0o700)
+            distribution = ROOT / name / 'build/install' / name
+            need((distribution / 'bin' / name).is_file())
+            copy_tree(distribution, context / 'service')
+            shutil.copyfile(ROOT / 'infra/runtime/java-security.properties', context / 'java-security.properties')
+            (context / '.dockerignore').write_text('**\n!Dockerfile\n!service/\n!service/**\n!java-security.properties\n')
+            (context / 'Dockerfile').write_text('FROM ' + pins['JRE'] + '\nWORKDIR /opt/service\n'
+                'COPY --chown=1000:1000 service/ ./\nRUN mv bin/' + name + ' bin/start-service\n'
+                'COPY java-security.properties ./java-security.properties\n'
+                'ENV JAVA_TOOL_OPTIONS="-Djava.security.properties=/opt/service/java-security.properties"\n'
+                'USER 1000:1000\nENTRYPOINT ["/opt/service/bin/start-service"]\n')
+            build(role, context)
+        phase = 'controller_image'
+        context = directory / 'CONTROLLER'
+        classes = context / 'classes/com/arman/bank/authservice/infrastructure'
+        classes.mkdir(mode=0o700, parents=True)
+        source_classes = ROOT / 'auth-service/build/classes/java/test/com/arman/bank/authservice/infrastructure'
+        for family in FAMILIES:
+            need((source_classes / ('ProductionProviderAcceptance' + family + '.class')).is_file())
+        for path in source_classes.glob('ProductionProviderAcceptance*.class'):
+            if re.fullmatch(r'ProductionProviderAcceptance(Main|Controller|Delivery|Evidence|Policy|Transport)(\$[^/]+)?\.class', path.name):
+                need(path.is_file() and not path.is_symlink() and path.stat().st_nlink == 1)
+                shutil.copyfile(path, classes / path.name)
+        need(all(re.fullmatch(r'ProductionProviderAcceptance(Main|Controller|Delivery|Evidence|Policy|Transport)(\$[^/]+)?\.class', path.name)
+            for path in classes.iterdir()))
+        copy_tree(ROOT / 'auth-service/build/install/auth-service/lib', context / 'lib')
+        shutil.copyfile(ROOT / 'infra/runtime/java-security.properties', context / 'java-security.properties')
+        (context / '.dockerignore').write_text('**\n!Dockerfile\n!classes/\n!classes/**\n!lib/\n!lib/**\n!java-security.properties\n')
+        (context / 'Dockerfile').write_text('FROM ' + pins['JRE'] + '\nWORKDIR /opt/acceptance\n'
+            'COPY --chown=1000:1000 classes/ ./classes/\nCOPY --chown=1000:1000 lib/ ./lib/\n'
+            'COPY java-security.properties ./java-security.properties\nUSER 1000:1000\n'
+            'ENTRYPOINT ["java","-Djava.security.properties=/opt/acceptance/java-security.properties","-cp","/opt/acceptance/classes:/opt/acceptance/lib/*","com.arman.bank.authservice.infrastructure.ProductionProviderAcceptanceMain"]\n')
+        build('CONTROLLER', context)
+        phase = 'provider_driver_images'
+        # Reviewed production-only Dockerfile and separate technical driver; Maven fetches stay inside this disposable daemon.
+        build('SSO', ROOT, ROOT / 'sso-service/Dockerfile', offline=False)
+        build('DRIVER', ROOT, HERE / 'Dockerfile', offline=False)
+        check_source(source)
+        receipts = {'version': 1, 'source_revision': revision, 'source_archive_sha256': archive,
+            'roles': {role: {'id': identifier, 'source_sha256': archive} for role, identifier in images.items()}}
+        need(set(receipts['roles']) == {'SSO', 'AUTH', 'USER', 'GATEWAY', 'SMS', 'DRIVER', 'CONTROLLER'})
+        receipt_path = output / (revision + '-images.json')
+        need(not receipt_path.exists())
+        receipt_path.write_text(json.dumps(receipts, separators=(',', ':')))
+        receipt_path.chmod(0o600)
+        result.update(phase='acceptance', images=images)
+        report.write_text(json.dumps(result, separators=(',', ':')))
+        phase = 'acceptance'
+        distribution = HERE / 'build/install/armoney-sso-rpc-acceptance'
+        raw = command(['bash', 'scripts/run-sso-rpc-acceptance.sh', str(receipt_path), str(distribution)], timeout=1800)
+        rows = []
+        for line in raw.splitlines():
+            try:
+                row = json.loads(line)
+            except Exception:
+                continue
+            if type(row) is dict and row.get('phase') == 'sso_rpc_acceptance':
+                rows.append(row)
+        need(len(rows) == 1)
+        receipt = rows[0]
+        need(receipt.get('status') == 'scoped_passed' and receipt.get('execution_kind') == 'manual-owned-dind'
+            and receipt.get('github_ci_green') is False and receipt.get('source_revision') == revision
+            and receipt.get('source_archive_sha256') == archive and receipt.get('cases') == [
+                'packaged_augmentation_default_off', 'disabled_runtime_has_no_rpc_listener', 'fresh_realm_runtime_listener_ready',
+                'mtls_health_schema_and_wrong_purpose_key', *R.RUNTIME_CASES])
+        result.update(phase='complete', status='scoped_passed', cleanup_verified=True, acceptance=receipt)
+        report.write_text(json.dumps(result, separators=(',', ':')))
+    print(json.dumps({'execution_kind': 'manual-owned-dind', 'status': 'scoped_passed', 'source_revision': revision,
+        'source_archive_sha256': archive, 'github_ci_green': False}, separators=(',', ':')))
+
+
+if __name__ == '__main__':
+    try:
+        run()
+    except Exception:
+        print(json.dumps({'execution_kind': 'manual-owned-dind', 'status': 'not_verified', 'phase': phase,
+            'github_ci_green': False}, separators=(',', ':')))
+        raise SystemExit(1)

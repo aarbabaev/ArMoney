@@ -5,6 +5,7 @@ in the dedicated disposable CI daemon with the serialized runtime/build lease.
 """
 import argparse
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -166,10 +167,20 @@ def verify_source(data):
     require(data['source_revision'] == revision and data['source_archive_sha256'] == archive
             and all(value == archive for value in data['built_sources'].values()))
 
+def manual_guard(source):
+    path = Path(os.environ.get('SSO_PROOF_CUSTODY_FILE', ''))
+    spec = importlib.util.spec_from_file_location('sso_manual_custody', ROOT / 'sso-service/provider/rpc-acceptance/manual-custody.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.admit(path, os.environ, ROOT, source)
+
 class Runner:
-    def __init__(self, manifest, directory):
+    def __init__(self, manifest, directory, manual=None):
         self.data, self.directory = manifest, directory
-        self.project = 'armoney-rpc-ci-' + secrets.token_hex(16)
+        self.manual = manual
+        self.source = (manifest['source_revision'], manifest['source_archive_sha256'])
+        self.execution_kind = 'manual-owned-dind' if manual is not None else 'github-actions'
+        self.project = manual['acceptance_project'] if manual is not None else 'armoney-rpc-ci-' + secrets.token_hex(16)
         self.environment = {key: value for key, value in os.environ.items()
             if not key.startswith(('COMPOSE_', 'RPC_ACCEPTANCE_'))}
         self.environment['COMPOSE_PROJECT_NAME'] = self.project
@@ -183,6 +194,9 @@ class Runner:
         self.phase = 'images'
 
     def call(self, arguments, timeout=60, payload=None):
+        if self.manual is not None:
+            admitted = manual_guard(self.source)
+            require(admitted['acceptance_project'] == self.project and admitted['inner_daemon_id'] == self.manual['inner_daemon_id'])
         # Neither successful output nor private failure text is printed automatically.
         process = subprocess.Popen(arguments, cwd=ROOT, env=self.environment,
             stdin=subprocess.PIPE if payload is not None else subprocess.DEVNULL,
@@ -368,7 +382,7 @@ class Runner:
                 and receipt.get('phase') == 'packaged_rpc_runtime' and receipt.get('status') == 'scoped_passed'
                 and receipt.get('whole_issue_complete') is False and receipt.get('cases') == list(RUNTIME_CASES))
         self.cases.extend(receipt['cases'])
-        return {'phase': 'sso_rpc_acceptance', 'status': 'scoped_passed', 'source_revision': self.data['source_revision'],
+        return {'phase': 'sso_rpc_acceptance', 'status': 'scoped_passed', 'execution_kind': self.execution_kind, 'github_ci_green': False, 'source_revision': self.data['source_revision'],
                 'source_archive_sha256': self.data['source_archive_sha256'], 'cases': self.cases, 'pending': list(PENDING), 'whole_issue_complete': False}
 
     def cleanup(self):
@@ -392,13 +406,18 @@ def main():
     signal.signal(signal.SIGTERM, interrupted)
     runner, receipt = None, {'phase': 'sso_rpc_acceptance', 'status': 'not_verified', 'whole_issue_complete': False}
     try:
-        require(os.environ.get('CI') == 'true' and os.environ.get('GITHUB_ACTIONS') == 'true'
+        require(os.environ.get('CI') == 'true'
                 and os.environ.get('ARMONEY_DISPOSABLE_CI') == 'true'
                 and os.environ.get('DOCKER_HOST') == 'unix:///run/inner-docker/docker.sock'
                 and not os.environ.get('DOCKER_CONTEXT') and not os.environ.get('COMPOSE_FILE'))
         path = Path(args.manifest)
         data = parse_manifest(path)
-        runner = Runner(data, path.parent)
+        if os.environ.get('GITHUB_ACTIONS') == 'true':
+            require(not os.environ.get('SSO_PROOF_CUSTODY_FILE'))
+            manual = None
+        else:
+            manual = manual_guard((data['source_revision'], data['source_archive_sha256']))
+        runner = Runner(data, path.parent, manual)
         receipt = runner.execute()
     except Exception:
         receipt['checkpoint'] = runner.phase if runner is not None else 'custody'

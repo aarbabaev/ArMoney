@@ -13,7 +13,12 @@
     "USER": "prechecked user-service installDist; root minimal packaging",
     "GATEWAY": "prechecked app-gateway installDist; root minimal packaging",
     "SMS": "prechecked sms-sandbox installDist; root minimal packaging",
-    "CONTROLLER": "auth-service/Dockerfile.production-provider-acceptance",
+    "CONTROLLER": "external exact ProductionProviderAcceptance Main/Controller/Delivery/Evidence/Policy/Transport class families plus checked Auth libraries",
     "DRIVER": "sso-service/provider/rpc-acceptance/Dockerfile"
+  },
+  "build_dependencies": {
+    "GRADLE": "gradle@sha256:21bd311ed01360c189b8870c6b6e988199ff10f72d445d02fb39d3cff9da91d7",
+    "KEYCLOAK": "quay.io/keycloak/keycloak@sha256:82a77884f3af238beab1e7afd63b5f530e1b5c0590bd7aa60b40a40463e29b2c",
+    "DIND": "docker@sha256:3f3c01aaaebf7cce837356b688b7c059a4749f10bd7660dec7c58fc454a283f0"
   }
 }

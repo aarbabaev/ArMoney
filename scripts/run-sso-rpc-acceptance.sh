@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
 # Root-owned fresh disposable CI only. Inputs are non-secret root build receipts and a checked driver distribution.
 set -euo pipefail
-[[ "$#" == 2 && "${CI:-}" == true && "${GITHUB_ACTIONS:-}" == true ]] || { echo 'Disposable CI, root image receipts and driver distribution required' >&2; exit 1; }
+[[ "$#" == 2 && "${CI:-}" == true ]] || { echo 'Isolated execution, root image receipts and driver distribution required' >&2; exit 1; }
 [[ -z "${DOCKER_CONTEXT:-}" && -z "${COMPOSE_FILE:-}" ]] || { echo 'Docker/Compose overrides forbidden' >&2; exit 1; }
-bash scripts/check-local-ci.sh
+if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+  [[ -z "${SSO_PROOF_CUSTODY_FILE:-}" ]] || { echo 'Ambiguous execution custody' >&2; exit 1; }
+  bash scripts/check-local-ci.sh
+else
+  [[ -z "${GITHUB_ACTIONS:-}" && "${SSO_PROOF_CUSTODY_FILE:-}" == /work/sso-proof-custody.json ]] || { echo 'Owned manual custody required' >&2; exit 1; }
+  python3 -B sso-service/provider/rpc-acceptance/manual-custody.py
+fi
 bundle="$(mktemp -d /tmp/armoney-rpc-ci.XXXXXXXX)"
 cleanup() {
   result=$?
