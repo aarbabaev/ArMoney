@@ -33,6 +33,43 @@ DIAGNOSTIC_SERVICES=(*SERVICES,*PACKAGED_SERVICES,'sso-prepare','sms-sandbox')
 RUNTIME_OPERATIONS={'runtime_up','readiness_http'}
 CONTAINER_STATES={'created','running','paused','restarting','removing','exited','dead','missing','unavailable','unknown'}
 CONTAINER_HEALTH={'none','starting','healthy','unhealthy','unknown'}
+SSO_DEPENDENCIES=('sso-service','sso-db','auth-backend','auth-secondary','auth-service','user-service','auth-db','user-db','tools')
+PROVIDER_ERROR_MARKERS={
+    'KEYCLOAK_START_FAILURE':b'Failed to start server in (production) mode',
+    'SSO_OBSERVATION_STARTUP_UNAVAILABLE':b'SSO private observation startup unavailable',
+    'SSO_RPC_STARTUP_UNAVAILABLE':b'SSO RPC startup unavailable',
+    'INVALID_SSO_RPC_ISSUER':b'Invalid SSO RPC issuer',
+    'DISTINCT_OBSERVATION_CREDENTIALS_REQUIRED':b'Distinct observation credentials required',
+    'INVALID_AUTH_PRIMARY_RPC_TARGET':b'Invalid Auth primary RPC target',
+    'INVALID_OBSERVATION_MODE':b'Invalid observation mode',
+    'INVALID_OBSERVATION_CREDENTIAL':b'Invalid observation credential',
+    'CONFLICTING_ACTIVE_AUTH_ORIGINS':b'Conflicting active Auth origins',
+    'CODE_INTENT_PROVIDER_CONFIGURATION_REJECTED':b'Code-intent provider configuration rejected',
+    'GENERIC_JDBC_MARKER':b'JDBC'}
+PROVIDER_EXCEPTION_CLASSES=('IllegalStateException','IllegalArgumentException','IOException','NoClassDefFoundError',
+    'ClassNotFoundException','LinkageError','UnsatisfiedLinkError','SSLException','SSLHandshakeException',
+    'SQLException','PSQLException','FlywayException','BindException','ConnectException','UnknownHostException')
+
+def provider_failure_markers(raw):
+    require(type(raw) is bytes and len(raw)<=131072)
+    errors=[name for name,literal in PROVIDER_ERROR_MARKERS.items() if literal in raw]
+    classes=[name for name in PROVIDER_EXCEPTION_CLASSES if re.search(rb'(?<![A-Za-z0-9_$])'+name.encode('ascii')+rb'(?![A-Za-z0-9_$])',raw)]
+    return {'provider_log_status':'classified' if errors or classes else 'no_known_marker',
+        'provider_error_ids':errors,'provider_exception_classes':classes}
+
+def closed_dependency_states(value):
+    if type(value) is not dict:return {}
+    out={}
+    for service in SSO_DEPENDENCIES:
+        state=value.get(service)
+        if type(state) is not dict:continue
+        row={}
+        if type(state.get('state')) is str and state['state'] in CONTAINER_STATES:row['state']=state['state']
+        if type(state.get('health')) is str and state['health'] in CONTAINER_HEALTH:row['health']=state['health']
+        if type(state.get('exit_code')) is int and -65536<=state['exit_code']<=65535:row['exit_code']=state['exit_code']
+        if type(state.get('oom_killed')) is bool:row['oom_killed']=state['oom_killed']
+        if row:out[service]=row
+    return out
 ALLOWED_NAMES = frozenset(('peer.properties', 'probe.properties', 'trust.p12', 'key.p12', 'ca.crt',
                           'http-trust.args', 'Caddyfile', 'server.crt', 'server.key', 'provision.json', 'acceptance.json', 'migration.json', 'control.key', 'smtp-sink.crt', 'smtp-sink.key', 'login-notice.json','packaged-victim.json'))
 RUNTIME_CASES = ('actual_authority_and_standard_oidc', 'real_enrollment_observation', 'real_code_session_observation',
@@ -358,6 +395,12 @@ def sanitized_child_receipts(buffers):
         if type(value.get('container_health')) is str and value['container_health'] in CONTAINER_HEALTH:row['container_health']=value['container_health']
         if type(value.get('container_exit_code')) is int and -65536<=value['container_exit_code']<=65535:row['container_exit_code']=value['container_exit_code']
         if type(value.get('container_oom_killed')) is bool:row['container_oom_killed']=value['container_oom_killed']
+        dependencies=closed_dependency_states(value.get('dependency_states'))
+        if dependencies:row['dependency_states']=dependencies
+        if value.get('provider_log_status') in ('classified','no_known_marker','unavailable'):row['provider_log_status']=value['provider_log_status']
+        for field,allowed in (('provider_error_ids',PROVIDER_ERROR_MARKERS),('provider_exception_classes',PROVIDER_EXCEPTION_CLASSES)):
+            items=value.get(field)
+            if type(items) is list and len(items)<=len(allowed) and all(type(item) is str and item in allowed for item in items):row[field]=items
         if type(value.get('stderr_category')) is str and value['stderr_category'] in STDERR_CATEGORIES:row['stderr_category']=value['stderr_category']
         if type(value.get('exit_code')) is int and -65536<=value['exit_code']<=65535:row['exit_code']=value['exit_code']
         for key in ('timeout','output_overflow','incomplete_stream'):
@@ -531,7 +574,7 @@ class Runner:
         self.phase = 'images'
         self.current_operation=None
 
-    def call(self, arguments, timeout=60, payload=None, build_diagnostics=False, child_diagnostics=False,success_context=None):
+    def call(self, arguments, timeout=60, payload=None, build_diagnostics=False, child_diagnostics=False,success_context=None,combine_output=False):
         if success_context is not None:validated_success_receipts((b'',b''),success_context)
         if self.manual is not None:
             admitted = manual_guard(self.source_identity)
@@ -598,6 +641,9 @@ class Runner:
                 failure.metadata['build_failure_category']=classify_build_output(buffers)
                 failure.metadata['build_failure_stage']=classify_build_stage(buffers)
             raise failure
+        if combine_output:
+            require(len(buffers[0])+len(buffers[1])<=131072)
+            return bytes(buffers[0])+b'\n'+bytes(buffers[1])
         return bytes(buffers[0])
 
     def duplex(self, arguments, exchanges, timeout):
@@ -714,6 +760,37 @@ class Runner:
             return out
         except Exception:return {'container_state':'unavailable'}
 
+    def runtime_failure_dependencies(self):
+        """Failure-only fixed dependency snapshot and marker-only provider tail.
+
+        Raw log data remains in bounded transient memory and is never returned.
+        A JDBC marker is presence evidence, not a diagnosis of a DB cause.
+        """
+        out={};end=time.monotonic()+15
+        def budget():
+            remaining=end-time.monotonic();require(remaining>0);return min(3,remaining)
+        try:
+            identities=self.call(self.compose+['ps','-aq',*SSO_DEPENDENCIES],timeout=budget()).decode('ascii').split()
+            require(len(identities)<=len(SSO_DEPENDENCIES) and all(re.fullmatch('[a-f0-9]{12,64}',identity) for identity in identities))
+            states={name:{'state':'missing'} for name in SSO_DEPENDENCIES}
+            if identities:
+                template='{"project":{{json (index .Config.Labels "com.docker.compose.project")}},"service":{{json (index .Config.Labels "com.docker.compose.service")}},"state":{{json .State.Status}},"exit_code":{{.State.ExitCode}},"oom_killed":{{.State.OOMKilled}},"health":{{if .State.Health}}{{json .State.Health.Status}}{{else}}"none"{{end}}}'
+                raw=self.call(['docker','inspect','--format',template,*identities],timeout=budget())
+                require(len(raw)<=8192);seen=set()
+                for line in raw.splitlines():
+                    state=json.loads(line);service=state.get('service')
+                    require(state.get('project')==self.project and service in SSO_DEPENDENCIES and service not in seen)
+                    seen.add(service);states.update(closed_dependency_states({service:state}))
+            out['dependency_states']=states
+        except Exception:out['dependency_states']={name:{'state':'unavailable'} for name in SSO_DEPENDENCIES}
+        try:
+            # cid rechecks exact Compose project ownership before reading this tail.
+            identity=self.cid('sso-service')
+            raw=self.call(['docker','logs','--tail','80',identity],timeout=budget(),combine_output=True)
+            out.update(provider_failure_markers(raw))
+        except Exception:out['provider_log_status']='unavailable'
+        return out
+
     def inject_bytes(self, service, entries, item='configuration'):
         require(type(service) is str and service in (*SERVICES,*PACKAGED_SERVICES) and type(entries) is dict and len(entries)<=16)
         self.injection_operation(service,'payload_validate',item)
@@ -794,8 +871,8 @@ class Runner:
 
     def ready(self, url, deadline=None):
         # Only fixed local read-only readiness requests can retry. No mutation is retried.
-        require(url in ('http://sso-service:8080/sso/realms/master', 'http://auth-backend:8080/ready', 'http://auth-secondary:8080/ready',
-                        'http://user-service:8080/ready', 'http://sms-sandbox:8080/health/ready', 'http://sso-service:8080/sso/realms/armoney/armoney-status/rpc-ready'))
+        require(url in ('http://sso-service:8080/sso/realms/master', 'http://auth-backend:8080/health/ready', 'http://auth-secondary:8080/health/ready',
+                        'http://user-service:8080/health/ready', 'http://sms-sandbox:8080/health/ready', 'http://sso-service:8080/sso/realms/armoney/armoney-status/rpc-ready'))
         code = 'import urllib.request,time\nu=urllib.request.build_opener(urllib.request.ProxyHandler({}))\nfor i in range(90):\n try:\n  r=u.open(' + repr(url) + ',timeout=2); ok=r.status==200; r.close()\n  if ok: raise SystemExit(0)\n except Exception: pass\n time.sleep(1)\nraise SystemExit(1)'
         service=url.split('/')[2].split(':')[0]
         if service=='sso-service' and self.phase=='provision':service='sso-prepare'
@@ -824,7 +901,7 @@ class Runner:
         for service in services:
             self.inject(service,self.data['inject'][service]);self.release(service)
         for service in services:
-            if service in ('auth-backend','auth-secondary'):self.ready('http://'+service+':8080/ready',deadline)
+            if service in ('auth-backend','auth-secondary'):self.ready('http://'+service+':8080/health/ready',deadline)
         require(time.monotonic()<deadline)
 
     def execute(self):
@@ -890,8 +967,8 @@ class Runner:
         self.peer_deadline=min(self.tools_deadline,time.monotonic()+900)
         for service in ('auth-service', 'sso-service', 'app-gateway', 'acceptance-edge'):
             self.release(service)
-        self.ready('http://auth-backend:8080/ready')
-        self.ready('http://user-service:8080/ready')
+        self.ready('http://auth-backend:8080/health/ready')
+        self.ready('http://user-service:8080/health/ready')
         self.ready('http://sso-service:8080/sso/realms/armoney/armoney-status/rpc-ready')
         self.cases.append('fresh_realm_runtime_listener_ready')
         self.release('production-controller')
@@ -1214,6 +1291,7 @@ def main():
         receipt={'phase':phase,'status':'not_verified','whole_issue_complete':False}
         receipt.update(closed_runtime_failure(error,getattr(runner,'current_operation',None)))
         if runner is not None:receipt.update(runner.runtime_failure_state(error))
+        if runner is not None:receipt.update(runner.runtime_failure_dependencies())
         receipt['checkpoint'] = runner.phase if runner is not None else 'custody'
         receipts.append(receipt)
     finally:

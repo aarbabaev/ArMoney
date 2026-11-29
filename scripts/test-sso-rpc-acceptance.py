@@ -518,7 +518,7 @@ class RuntimeFailureDiagnosticsTests(unittest.TestCase):
         return runner
     def test_failed_actual_readiness_helper_keeps_exact_target_and_operation(self):
         runner=self.runner();runner.tools=Mock(side_effect=R.CommandFailure(1))
-        with self.assertRaises(R.CommandFailure) as caught:runner.ready('http://auth-backend:8080/ready')
+        with self.assertRaises(R.CommandFailure) as caught:runner.ready('http://auth-backend:8080/health/ready')
         detail=R.closed_runtime_failure(caught.exception,runner.current_operation)
         self.assertEqual(detail['service'],'auth-backend');self.assertEqual(detail['operation'],'readiness_http')
         self.assertEqual(detail['exit_code'],1)
@@ -549,6 +549,55 @@ class RuntimeFailureDiagnosticsTests(unittest.TestCase):
         self.assertEqual(runner.current_operation['service'],'sso-prepare')
         self.assertIn('sms-sandbox',R.DIAGNOSTIC_SERVICES);self.assertNotIn('sms-sandbox',R.SERVICES)
         with self.assertRaises(R.Refused):runner.inject_bytes('sms-sandbox',{'ready':b'x'})
+
+    def test_auth_user_readiness_matches_the_actual_production_route(self):
+        import re
+        production=(ROOT/'platform-runtime/src/main/java/com/arman/bank/runtime/ServiceRuntime.java').read_text()
+        route=re.search(r'config\.routes\.get\("([^"]*ready)"',production).group(1)
+        guard=inspect.getsource(R.Runner.ready);execute=inspect.getsource(R.Runner.execute)
+        for service in ('auth-backend','auth-secondary','user-service'):
+            self.assertIn('http://'+service+':8080'+route,guard)
+        for service in ('auth-backend','user-service'):self.assertIn('http://'+service+':8080'+route,execute)
+        self.assertIn("':8080"+route+"'",inspect.getsource(R.Runner.restart_phase))
+        self.assertNotIn(':8080/ready',inspect.getsource(R))
+
+    def test_provider_log_classifier_retains_only_static_ids_and_exception_classes(self):
+        raw=b'PRIVATE_SENTINEL postgres://private.invalid JDBC Failed to start server in (production) mode java.lang.IllegalStateException: SSO private observation startup unavailable'
+        result=R.provider_failure_markers(raw)
+        self.assertEqual(result['provider_error_ids'],['KEYCLOAK_START_FAILURE','SSO_OBSERVATION_STARTUP_UNAVAILABLE','GENERIC_JDBC_MARKER'])
+        self.assertEqual(result['provider_exception_classes'],['IllegalStateException'])
+        self.assertNotIn('PRIVATE_SENTINEL',repr(result));self.assertNotIn('private.invalid',repr(result))
+        with self.assertRaises(R.Refused):R.provider_failure_markers(b'x'*131073)
+
+    def test_dependency_snapshot_and_provider_stderr_are_read_before_cleanup_without_raw_retention(self):
+        runner=self.runner();runner.cid=Mock(return_value='a'*64)
+        rows=[{'project':runner.project,'service':'sso-service','state':'exited','exit_code':1,'oom_killed':False,'health':'none'},
+              {'project':runner.project,'service':'auth-backend','state':'running','exit_code':0,'oom_killed':False,'health':'none'}]
+        raw=b'\n'.join(json.dumps(row).encode() for row in rows)
+        runner.call=Mock(side_effect=[b'a'*64+b'\n'+b'b'*64,raw,b'PRIVATE_SENTINEL java.sql.SQLException JDBC'])
+        result=runner.runtime_failure_dependencies()
+        self.assertEqual(result['dependency_states']['sso-service']['exit_code'],1)
+        self.assertEqual(result['dependency_states']['auth-backend']['state'],'running')
+        self.assertEqual(result['dependency_states']['auth-service']['state'],'missing')
+        self.assertEqual(result['provider_exception_classes'],['SQLException'])
+        self.assertTrue(runner.call.call_args.kwargs['combine_output'])
+        self.assertNotIn('PRIVATE_SENTINEL',repr(result))
+        child=json.dumps(dict(result,phase='sso_rpc_acceptance',status='not_verified',private='PRIVATE_SENTINEL')).encode()+b'\n'
+        self.assertEqual(R.sanitized_child_receipts([child,b''])[0]['dependency_states'],result['dependency_states'])
+
+    def test_unowned_dependency_and_unknown_diagnostic_values_are_not_retained(self):
+        runner=self.runner();runner.cid=Mock(side_effect=R.Refused())
+        runner.call=Mock(side_effect=[b'a'*64,json.dumps({'project':'foreign','service':'sso-service'}).encode()])
+        result=runner.runtime_failure_dependencies()
+        self.assertTrue(all(value=={'state':'unavailable'} for value in result['dependency_states'].values()))
+        source={'unknown-private-service':{'state':'running'},'sso-service':{'state':'PRIVATE_SENTINEL','exit_code':True,'private':'PRIVATE_SENTINEL'}}
+        self.assertEqual(R.closed_dependency_states(source),{})
+
+    def test_real_bounded_collector_combines_provider_stderr_only_when_requested(self):
+        import sys
+        runner=R.Runner.__new__(R.Runner);runner.manual=None;runner.environment=dict(os.environ)
+        raw=runner.call([sys.executable,'-c',"import sys;print('public');sys.stderr.write('java.lang.IllegalArgumentException')"],combine_output=True)
+        self.assertEqual(R.provider_failure_markers(raw)['provider_exception_classes'],['IllegalArgumentException'])
 
 
 if __name__ == '__main__':
