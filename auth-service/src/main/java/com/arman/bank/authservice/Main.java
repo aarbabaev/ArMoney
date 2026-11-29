@@ -89,13 +89,13 @@ public final class Main {
             com.arman.bank.authservice.application.SsoTokens currentSsoTokens = provider == null ? token -> {
                 throw new com.arman.bank.authservice.application.AuthFailure(com.arman.bank.authservice.application.AuthFailure.Kind.UNAVAILABLE);
             } : provider;
-            var routes = new AuthRoutes(auth,
-                    serviceKey, currentSsoTokens);
+            var smsContacts = new com.arman.bank.authservice.infrastructure.PostgresSmsContacts(database, migrationCrypto);
+            var routes = new AuthRoutes(auth, serviceKey, currentSsoTokens, smsContacts);
             java.util.function.BooleanSupplier ownerReadiness = database::ready;
             final com.arman.bank.runtime.rpc.RpcServerHost rpc;
             if (rpcConfiguration.enabled()) {
                 var services = new java.util.ArrayList<io.grpc.BindableService>();
-                var core = new com.arman.bank.authservice.infrastructure.AuthRpcAdapter(auth, currentSsoTokens, routes);
+                var core = new com.arman.bank.authservice.infrastructure.AuthRpcAdapter(auth, currentSsoTokens, routes, smsContacts);
                 services.add(core);
                 var policies = new java.util.HashMap<String,com.arman.bank.runtime.rpc.RpcMethodPolicy>();
                 var corePolicy = com.arman.bank.runtime.rpc.RpcMethodPolicy.core(serviceKey);

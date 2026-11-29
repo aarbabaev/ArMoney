@@ -5,6 +5,7 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.KeyStore;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -16,6 +17,7 @@ import java.util.concurrent.TimeUnit;
 public final class RpcTestCertificates implements AutoCloseable {
     public static final String SERVICE_KEY = "rpc-test-service-key-01234567890123456789";
     private static final String PASSWORD = "rpc-test-only-pass";
+    public static final String DISTINCT_KEY_PASSWORD = "rpc-distinct-key-fixture-pass";
     private final Path directory;
 
     public RpcTestCertificates() throws IOException {
@@ -34,6 +36,23 @@ public final class RpcTestCertificates implements AutoCloseable {
                     "-storetype", "PKCS12", "-keystore", directory.resolve("trust.p12").toString(),
                     "-storepass", PASSWORD, "-noprompt");
             }
+            // keytool may ignore distinct PKCS12 key passwords. Use the JDK API
+            // so this fixture proves an actually distinct private-key password.
+            try {
+                KeyStore original = KeyStore.getInstance("PKCS12");
+                try (var input = Files.newInputStream(directory.resolve("client.p12"))) {
+                    original.load(input, PASSWORD.toCharArray());
+                }
+                KeyStore distinct = KeyStore.getInstance("PKCS12");
+                distinct.load(null, PASSWORD.toCharArray());
+                distinct.setKeyEntry("client", original.getKey("client", PASSWORD.toCharArray()),
+                    DISTINCT_KEY_PASSWORD.toCharArray(), original.getCertificateChain("client"));
+                try (var output = Files.newOutputStream(directory.resolve("client-distinct.p12"))) {
+                    distinct.store(output, PASSWORD.toCharArray());
+                }
+            } catch (java.security.GeneralSecurityException failure) {
+                throw new IOException("Synthetic distinct-password RPC store generation failed");
+            }
         } catch (IOException failure) {
             close(); throw failure;
         }
@@ -47,6 +66,7 @@ public final class RpcTestCertificates implements AutoCloseable {
         String filename = switch (storeName) {
             case "server", "server.p12" -> "server.p12";
             case "client", "client.p12" -> "client.p12";
+            case "client-distinct", "client-distinct.p12" -> "client-distinct.p12";
             case "untrusted", "stranger.p12" -> "stranger.p12";
             case "no-client-key", "trust.p12" -> "trust.p12";
             default -> throw new IllegalArgumentException("Unknown synthetic RPC store");

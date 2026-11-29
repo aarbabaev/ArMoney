@@ -19,7 +19,13 @@ public final class AuthRpcAdapter extends AuthRpcGrpc.AuthRpcImplBase {
     private final AuthService service;
     private final SsoTokens sso;
     private final Semaphore hashingSlots;
+    private final com.arman.bank.authservice.application.SmsContacts smsContacts;
     public AuthRpcAdapter(AuthService service, SsoTokens sso, AuthRoutes routes) {
+        this(service,sso,routes,identity->{throw new com.arman.bank.authservice.application.SmsContacts.Failure(
+            com.arman.bank.authservice.application.SmsContacts.Error.UNAVAILABLE);});
+    }
+    public AuthRpcAdapter(AuthService service,SsoTokens sso,AuthRoutes routes,com.arman.bank.authservice.application.SmsContacts smsContacts) {
+        this.smsContacts=Objects.requireNonNull(smsContacts);
         this.service = Objects.requireNonNull(service);
         this.sso = Objects.requireNonNull(sso);
         this.hashingSlots = Objects.requireNonNull(routes).hashingSlots();
@@ -70,6 +76,18 @@ public final class AuthRpcAdapter extends AuthRpcGrpc.AuthRpcImplBase {
             return EmailContactReply.newBuilder().setContact(wire).build();
         }, r -> EmailContactReply.newBuilder().setRejection(r).build());
     }
+    @Override public void getSmsContact(SmsContactRequest request,StreamObserver<SmsContactReply> observer) {
+        invoke(observer,()->{
+            require(request.hasTargetIdentityId()&&request.getTargetIdentityId().matches(
+                "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"));
+            var target=java.util.UUID.fromString(request.getTargetIdentityId());
+            var contact=smsContacts.current(target);
+            if(contact==null||!target.equals(contact.identityId())||contact.contactVersion()<=0
+                ||!com.arman.bank.authservice.application.AuthService.canonicalPhone(contact.phoneNumber()))throw new AuthFailure(AuthFailure.Kind.UNAVAILABLE);
+            return SmsContactReply.newBuilder().setContact(SmsContact.newBuilder().setIdentityId(contact.identityId().toString())
+                .setPhoneNumber(contact.phoneNumber()).setPhoneVerified(true).setContactVersion(contact.contactVersion())).build();
+        },r->SmsContactReply.newBuilder().setRejection(r).build());
+    }
     private SessionReply session(AuthService.Session value) {
         return SessionReply.newBuilder().setSession(Session.newBuilder().setAccessToken(value.accessToken())
             .setTokenType("Bearer").setExpiresIn(service.expiresIn(value)).setExpiresAt(value.expiresAt().toString())).build();
@@ -82,6 +100,9 @@ public final class AuthRpcAdapter extends AuthRpcGrpc.AuthRpcImplBase {
     private static void require(boolean valid) { if (!valid) throw new AuthFailure(AuthFailure.Kind.BAD_INPUT); }
     private static Rejection rejection(RejectionCode code) { return Rejection.newBuilder().setCode(code).build(); }
     private static Rejection failure(RuntimeException failure) {
+        if(failure instanceof com.arman.bank.authservice.application.SmsContacts.Failure contact)return rejection(switch(contact.error()){
+            case NOT_FOUND->RejectionCode.SMS_CONTACT_NOT_FOUND;case UNVERIFIED->RejectionCode.SMS_CONTACT_UNVERIFIED;case UNAVAILABLE->RejectionCode.SERVICE_UNAVAILABLE;
+        });
         if (failure instanceof Busy) return Rejection.newBuilder().setCode(RejectionCode.SERVER_BUSY).setRetryAfterSeconds(1).build();
         if (failure instanceof AuthFailure auth) {
             var code = switch (auth.kind()) {

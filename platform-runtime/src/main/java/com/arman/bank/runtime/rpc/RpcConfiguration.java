@@ -43,10 +43,12 @@ public final class RpcConfiguration {
         String serviceKey = purposeOnly ? null : required(environment, "INTERNAL_AUTH_KEY");
         if (!purposeOnly && (serviceKey.length() < 32 || serviceKey.length() > 256 || !serviceKey.matches("[!-~]+")))
             throw new IllegalArgumentException("Invalid INTERNAL_AUTH_KEY");
+        String keystorePassword = required(environment, "RPC_TLS_KEYSTORE_PASSWORD");
+        String keyPassword = environment.containsKey("RPC_TLS_KEY_PASSWORD")
+            ? required(environment, "RPC_TLS_KEY_PASSWORD") : keystorePassword;
         return new RpcConfiguration(enabled.equals("true"), transport.equals("grpc"), bindAddress, port, serviceKey,
             store(environment, "RPC_TLS_TRUSTSTORE_LOCATION"), required(environment, "RPC_TLS_TRUSTSTORE_PASSWORD"),
-            store(environment, "RPC_TLS_KEYSTORE_LOCATION"), required(environment, "RPC_TLS_KEYSTORE_PASSWORD"),
-            required(environment, "RPC_TLS_KEY_PASSWORD"));
+            store(environment, "RPC_TLS_KEYSTORE_LOCATION"), keystorePassword, keyPassword);
     }
 
     private static String required(Map<String, String> environment, String name) {

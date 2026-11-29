@@ -1,13 +1,13 @@
 # Private RPC wire contracts
 
-This is the initial core wire artifact slice for issue #25. It does not enable
+These destination-owned wire artifacts support the private RPC candidate for #25. It does not enable
 gRPC listeners, change any public HTTP route, or complete transport migration.
 Each destination owns its `armoney.<owner>.v1` schema and generated Java API.
 There are no dependencies on service implementations, domains or shared business
 models. Generated Java and descriptors remain build output and are not committed.
 
 The standalone build uses the repository Gradle wrapper with `-p rpc-contracts`.
-Its five leaf projects can also be included by the application root build. They
+Its eight leaf projects are also included by the application root build. They
 are libraries and must not receive application main classes or platform-runtime
 dependencies. The parent project is only a build container.
 
@@ -75,6 +75,8 @@ transport boundary; it must not be translated into an invalid user session.
 | User, Wallet | CONFLICT_REJECTED | 409 / request_rejected |
 | User | REGISTRATION_PHONE_CONFLICT | 409 / registration_phone_conflict |
 | User | LOOKUP_LIMIT_EXCEEDED | 429 / lookup_limit_exceeded; Retry-After 60 |
+| Auth SMS contact | SMS_CONTACT_NOT_FOUND | 404 / sms_contact_not_found |
+| Auth SMS contact | SMS_CONTACT_UNVERIFIED | 409 / sms_contact_unverified |
 | Payment | NOT_FOUND | 404 / not_found |
 | Payment | INVALID_PAGE_REQUEST | 400 / invalid_page_request |
 | Payment, Ledger | IDEMPOTENCY_CONFLICT | 409 / idempotency_conflict |
@@ -99,22 +101,27 @@ replay to 200; reads remain 200. Confirmed ledger results may contain a stored
 financial rejection and still map the existing GET to 200. No uncertain result
 may be constructed as POSTED.
 
-## Remaining transport work
+## Implementation and acceptance boundaries
 
-No server/caller adapters, listener lifecycle, TLS/peer authentication, health,
-deadlines, metadata bounds, readiness, discovery or load balancing are implemented
-by these artifacts. Those need integrated HTTP parity and security acceptance.
-Ledger financial posting is deliberately absent: the approved Saga uses Kafka,
-not a synchronous payment-to-ledger RPC command. Standard OIDC token,
-introspection, JWKS and browser endpoints stay HTTP.
+These wire artifacts contain no service implementation. The integration candidate
+adds destination-owned core and Auth/User migration, projection and SSO bridge
+adapters, private mTLS transport, authenticated health, bounded deadlines and
+metadata, plus Gateway/Assistant Java and .NET adapters. Dedicated purpose keys
+and explicit migration-primary targets remain separate from core credentials.
+Auth outbound callers and the SMS contact method have scoped local checks;
+Payment notification-contact callers are under integrated verification.
 
-The Auth/User migration and verification-projection contracts, custom SSO proof,
-code-intent/confirmation and migration bridges need separately frozen versioned
-extensions with their dedicated credentials and primary bindings. Gateway to
-assistant turns and assistant to gateway read-only callback capabilities also
-need destination-owned schemas, turn-origin routing and separate .NET/provider
-lifecycle review. Existing HTTP paths remain until their own verified rollout;
-this core slice must not be reported as completing all internal calls in #25.
+Scoped serialization, transport and database checks do not establish packaged
+provider startup, cross-process compatibility, a verified rollout or whole-issue
+completion. Integrated CI, actual private runtime acceptance and independent
+review remain gates. Readiness-aware pools and replicated routing under #34 are
+planned until #33's actual multi-handler recovery acceptance succeeds.
+
+Ledger financial posting is deliberately absent: new financial execution uses
+Kafka Saga commands. Persisted HTTP-mode payments retain their compatibility
+recovery path. Standard OIDC token, introspection, JWKS and browser endpoints
+stay HTTP. Technical operational probes and external SMTP/provider protocols do
+not become business RPC authority.
 
 Additive optional fields are permitted. Never reuse a removed field number or
 enum value; reserve both names and numbers when removing published members.

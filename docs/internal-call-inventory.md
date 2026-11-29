@@ -1,5 +1,9 @@
 # Internal call inventory and transport classification
 
+> Historical HTTP classification at the recorded baseline below. Current RPC/Saga
+> candidate implementation and remaining acceptance gates are maintained in
+> [ADR 0062](adr/0062-private-grpc-contracts.md) and [ARCHITECTURE.md](../ARCHITECTURE.md).
+
 Status: first preparatory acceptance slice of #25, source inventory only. This
 document does not approve or implement gRPC, protobuf, service discovery or a
 payment Saga. Initial inventory baseline: `457024e6f862f746e9207f24a6423835cc50cd54`;

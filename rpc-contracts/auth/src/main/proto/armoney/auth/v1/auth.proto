@@ -17,6 +17,7 @@ service AuthRpc {
   rpc ValidateSession(Empty) returns (IdentityReply);
   rpc Logout(Empty) returns (EmptyReply);
   rpc GetEmailContact(EmailContactRequest) returns (EmailContactReply);
+  rpc GetSmsContact(SmsContactRequest) returns (SmsContactReply);
 }
 message Empty {}
 enum RejectionCode {
@@ -31,6 +32,8 @@ enum RejectionCode {
   NOT_FOUND_REJECTED = 8;
   PAYLOAD_TOO_LARGE_REJECTED = 9;
   SERVICE_UNAVAILABLE = 10;
+  SMS_CONTACT_NOT_FOUND = 11; // HTTP 404 sms_contact_not_found.
+  SMS_CONTACT_UNVERIFIED = 12; // HTTP 409 sms_contact_unverified.
 }
 // Each code has one documented HTTP status/error pair; never a free-form tunnel.
 // retry_after_seconds is present only where the existing HTTP response sets it.
@@ -65,6 +68,16 @@ message EmailContactRequest {
 message EmailContact {
   optional string email = 1; // Absent maps to JSON null, not an unverified address.
   optional bool verified = 2; // Presence required even when false.
+}
+message SmsContactRequest { optional string target_identity_id = 1; }
+message SmsContact {
+  optional string identity_id = 1;
+  optional string phone_number = 2;
+  optional bool phone_verified = 3; // Presence required, success value must be true.
+  optional int64 contact_version = 4; // Required positive durable Auth contact version.
+}
+message SmsContactReply {
+  oneof result { SmsContact contact = 1; Rejection rejection = 2; }
 }
 message RegistrationProcessed {}
 message RegistrationReply {

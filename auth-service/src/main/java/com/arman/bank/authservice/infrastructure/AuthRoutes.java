@@ -21,6 +21,7 @@ public final class AuthRoutes {
     private final AuthService service;
     private final com.arman.bank.authservice.application.SsoTokens sso;
     private final byte[] serviceKey;
+    private final com.arman.bank.authservice.application.SmsContacts smsContacts;
     private final Semaphore hashingSlots = new Semaphore(2);
 
     public AuthRoutes(AuthService service, String serviceKey) {
@@ -28,6 +29,13 @@ public final class AuthRoutes {
     }
 
     public AuthRoutes(AuthService service, String serviceKey, com.arman.bank.authservice.application.SsoTokens sso) {
+        this(service, serviceKey, sso, identity -> { throw new com.arman.bank.authservice.application.SmsContacts.Failure(
+            com.arman.bank.authservice.application.SmsContacts.Error.UNAVAILABLE); });
+    }
+
+    public AuthRoutes(AuthService service, String serviceKey, com.arman.bank.authservice.application.SsoTokens sso,
+                      com.arman.bank.authservice.application.SmsContacts smsContacts) {
+        this.smsContacts = java.util.Objects.requireNonNull(smsContacts);
         this.sso = sso;
         if (serviceKey == null || serviceKey.length() < 32) throw new IllegalArgumentException("INTERNAL_AUTH_KEY must have at least 32 characters");
         this.service = service;
@@ -81,6 +89,26 @@ public final class AuthRoutes {
                 respond(ctx, error.getStatus(), Map.of("error", "request_rejected")));
         config.routes.exception(Exception.class, (error, ctx) ->
                 respond(ctx, 503, Map.of("error", "service_unavailable")));
+        config.routes.exception(com.arman.bank.authservice.application.SmsContacts.Failure.class, (error, ctx) -> {
+            int status = switch (error.error()) { case NOT_FOUND -> 404; case UNVERIFIED -> 409; case UNAVAILABLE -> 503; };
+            respond(ctx, status, Map.of("error", switch (error.error()) {
+                case NOT_FOUND -> "sms_contact_not_found";
+                case UNVERIFIED -> "sms_contact_unverified";
+                case UNAVAILABLE -> "service_unavailable";
+            }));
+        });
+        config.routes.get("/v1/internal/identities/{id}/sms-contact", ctx -> {
+            String id = ctx.pathParam("id");
+            if (!id.matches("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"))
+                throw new AuthFailure(BAD_INPUT);
+            if (ctx.bodyAsBytes().length != 0) throw new AuthFailure(BAD_INPUT);
+            var contact = smsContacts.current(java.util.UUID.fromString(id));
+            if (!java.util.UUID.fromString(id).equals(contact.identityId()))
+                throw new com.arman.bank.authservice.application.SmsContacts.Failure(
+                    com.arman.bank.authservice.application.SmsContacts.Error.UNAVAILABLE);
+            respond(ctx, 200, Map.of("identity_id", contact.identityId().toString(), "phone_number", contact.phoneNumber(),
+                "phone_verified", true, "contact_version", contact.contactVersion()));
+        });
         config.routes.get("/v1/internal/identities/{id}/email", ctx -> {
             String id = ctx.pathParam("id");
             if (!id.matches("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"))

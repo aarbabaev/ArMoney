@@ -1,14 +1,13 @@
 # ArMoney  -  System and Agent Team Architecture
 
-> Source map for main and the current managed-banking integration in PR #96.
+> Source map for main and the current delivery candidates.
 > Exact-head checks and deployment evidence are recorded separately in the delivery PR.
 > Describes the source code, not the guaranteed state of running containers.
 
 The #25 candidate adds service-owned protobuf wire libraries and private unary
 mTLS transport, with default-off core service listeners and opt-in Gateway
 callers. Core and purpose-bound bridge servers, User migration callers, provider
-bridges and Assistant/Gateway transport have scoped local checks. Remaining Auth
-and Payment caller integration is pending. Public HTTP and standard OIDC remain
+bridges and Assistant/Gateway transport have scoped local checks. Auth outbound callers have scoped checks; Payment notification-contact wiring is being integrated. Public HTTP and standard OIDC remain
 unchanged; compatibility callers still default to HTTP. No posting RPC is defined:
 asynchronous financial execution remains the
 Saga responsibility. This is source implementation, not verified deployment or
@@ -22,8 +21,17 @@ excludes runner credentials and caches. Normal local Compose source builds keep
 the original Dockerfile. See [local CI](infra/local-ci/README.md) for the boundary;
 image packaging does not replace runtime acceptance.
 
-> This revision adds the #30 Saga design and #31 optional Kafka infrastructure
-> source; Kafka cluster acceptance and deployment remain unverified.
+The #38 candidate adds an atomic terminal SMS intent alongside Payment's in-app
+and email intents, and an independent fenced delivery worker for the private
+local sandbox. Auth owns current verified phone authority; profile projections
+and recipient input do not authorize delivery. Stable intent IDs, a six-hour
+deadline and pinned contact version/digest bound retries without retargeting.
+The worker is disabled by default, and no new provider or real SMS exists. This
+source candidate is not deployed; see [ADR 0063](docs/adr/0063-local-transaction-sms-outbox.md)
+and the [operations guide](docs/transaction-sms.md).
+
+> Kafka infrastructure and Saga application acceptance are separate gates;
+> source implementation does not assert the deployed application mode.
 
 The integration implements registration completion, durable code-intent
 confirmation and strict managed-session admission behind default-off configuration.
@@ -142,9 +150,9 @@ Java 21, Gradle multi-project, Javalin, PostgreSQL, Flyway, jOOQ, HikariCP;
 Spock, Testcontainers, ArchUnit; REST/OpenAPI; Docker Compose, GitHub Actions.
 Exact versions: [build.gradle](build.gradle), [runtime build](platform-runtime/build.gradle),
 [Gradle wrapper](gradle/wrapper/gradle-wrapper.properties), [Compose](compose.yaml).
-Spring, Redis and Kubernetes are not implemented. Optional Kafka infrastructure
-is defined separately in [compose.kafka.yaml](compose.kafka.yaml); the banking
-services still use their existing HTTP transport. Native iOS uses SwiftUI; Android uses Kotlin and Jetpack Compose;
+Spring, Redis and Kubernetes are not part of the base runtime. Optional Kafka
+infrastructure is defined in [compose.kafka.yaml](compose.kafka.yaml); the candidate
+adds Kafka financial execution and opt-in private synchronous RPC adapters. Native iOS uses SwiftUI; Android uses Kotlin and Jetpack Compose;
 Keycloak and Caddy are optional container services, configured by compose.sso.yaml.
 
 ### Internal call inventory
@@ -152,26 +160,28 @@ Keycloak and Caddy are optional container services, configured by compose.sso.ya
 The [service call inventory](docs/internal-call-inventory.md) and
 [auth/SSO inventory](docs/auth-transport-inventory.md) classify implemented calls,
 trust, deadlines and failure behavior at the stated source revision. They are
-preparation for issue #25, not a protocol migration or deployment. The #30
-architecture decision remains a gate before changing affected flows; public
-client/OIDC protocols remain unchanged.
+historical HTTP baselines for #25. The current candidate implementation and
+remaining acceptance gates are mapped in [ADR 0062](docs/adr/0062-private-grpc-contracts.md)
+and [the wire-contract guide](rpc-contracts/README.md). Public client and OIDC
+protocols remain unchanged.
 
-### Proposed Kafka and Saga direction
+### Kafka and Saga implementation candidate
 
-[ADR 0022](docs/adr/0022-kafka-payment-saga.md) and the
-[message and recovery contract](docs/kafka-saga-contract.md) define the future
-messaging direction. The following business flow is **planned, not implemented**;
-the current payment worker still calls Ledger over HTTP. No Kafka service
-adapter, financial inbox/outbox or Saga table is introduced by #31.
+[ADR 0022](docs/adr/0022-kafka-payment-saga.md), [ADR 0061](docs/adr/0061-durable-kafka-payment-saga.md)
+and the [message and recovery contract](docs/kafka-saga-contract.md) define the
+implemented, default-off application candidate. Deploying the broker topology
+alone does not enable financial execution. Persisted HTTP-mode work keeps its
+original compatibility worker; new Kafka-mode commands and results use private
+service-owned inbox/outbox adapters. Runtime acceptance is a separate gate.
 
 ```mermaid
 flowchart LR
-    P["Planned Payment Saga and command outbox"] -.-> K["Kafka command topic: infrastructure only"]
-    K -.-> L["Planned Ledger inbox: atomic debit and credit"]
-    L -.-> Q["Planned result outbox: replication confirmation gate"]
-    Q -.-> R["Kafka result topic: infrastructure only"]
-    R -.-> I["Planned Payment inbox and terminal state"]
-    I -.-> N["Existing independent notification delivery"]
+    P["Payment Saga and command outbox"] --> K["Private Kafka command topic"]
+    K --> L["Ledger inbox: atomic balanced posting"]
+    L --> Q["Result outbox: durable replication confirmation"]
+    Q --> R["Private Kafka result topic"]
+    R --> I["Payment inbox and terminal state"]
+    I --> N["Atomic notification intents and independent delivery"]
 ```
 
 Payment and Ledger retain separate local PostgreSQL transactions. Ledger is
@@ -180,20 +190,24 @@ are a different data boundary. Stable payment IDs, authoritative confirmation
 and reconciliation remain required. Broker acknowledgements, timeouts and
 notification failures cannot establish completion or initiate refunds.
 
+Core business request/reply arrows use the opt-in private mTLS RPC adapters;
+compatibility HTTP remains the default until an explicitly verified rollout.
+
 ## Services and runtime
 
 The optional [SMS sandbox](docs/sms-sandbox.md) runs from `compose.sms.yaml` on
 a dedicated Docker bridge network with loopback-only ingress. It has its own persistent
 volume and independent sender/reader credentials. Auth registration and migration
 OTP flows use its authenticated sender API when explicitly configured; the
-standalone sandbox does not enable those flows. Payment SMS integration remains
-unimplemented; see [ADR 0020](docs/adr/0020-local-sms-sandbox.md).
+standalone sandbox does not enable those flows. The #38 candidate adds a separately
+gated Payment delivery worker; see [ADR 0063](docs/adr/0063-local-transaction-sms-outbox.md).
 
 ```mermaid
 flowchart LR
     Operator["Local operator browser / reader credential"] --> Inbox["SMS sandbox HTTP inbox"]
     Fixture["Authorized test sender / sender credential"] --> Inbox
     Auth["Opt-in Auth registration and migration OTP / sender credential"] --> Inbox
+    Payment["Opt-in Payment transactional SMS / sender credential"] --> Inbox
     Inbox --> Store["Private bounded file snapshot and replay tombstones"]
 ```
 
@@ -250,11 +264,11 @@ flowchart TB
         G -->|"Profile"| U["user-service"]
         G -->|"Wallets and balances"| W["wallet-service"]
         G -->|"P2P, history, notifications"| P["payment-service"]
-        P -->|"Private notification email lookup"| A
+        P -->|"Private verified email and phone lookup"| A
         P -->|"Registered UAE recipient"| U
         A -->|"Private immutable phone binding"| U
         P -->|"Private wallet mapping"| W
-        P -->|"Idempotent posting"| L
+        P -.->|"Persisted HTTP-mode posting compatibility"| L
         L["ledger-service: private API"]
         W -->|"Durable account provisioning and balance reads"| L
         A --> AD[("auth-db")]
@@ -265,6 +279,11 @@ flowchart TB
         P --> PD[("payment-db")]
         L --> LD[("ledger-db")]
     end
+    K["Private Kafka: separate internal network"]
+    P -->|"Immutable command outbox"| K
+    K -->|"Command inbox"| L
+    L -->|"Confirmed result outbox"| K
+    K -->|"Matched result inbox"| P
     P -->|"Optional HTTPS API or Sandbox SMTP STARTTLS"| MT["Mailtrap: Sandbox SMTP or HTTPS API"]
 ```
 
@@ -276,7 +295,7 @@ flowchart TB
 | wallet-service | Owner, currency, lifecycle and durable ledger mapping | Not the source of balances |
 | payment-service | Transfer intent, client idempotency, recovery, notifications and email outbox/dispatcher | Completion requires matching ledger confirmation; email failure never changes money |
 | ledger-service | Accounts, balances, immutable paired postings | No public funding API |
-| platform-runtime | HTTP lifecycle, DB wiring, migrations, health and opt-in operational metrics adapter | A library, not a separate service; no shared business entities or collection from service databases |
+| platform-runtime | HTTP/RPC lifecycle and technical mTLS, DB wiring, migrations, health and opt-in operational metrics adapter | A library, not a separate service; no shared business entities or collection from service databases |
 
 ### Code boundaries
 

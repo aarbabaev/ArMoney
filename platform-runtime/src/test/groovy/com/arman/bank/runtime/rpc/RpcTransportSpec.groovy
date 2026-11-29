@@ -516,6 +516,61 @@ class RpcTransportSpec extends Specification {
         thrown(IOException)
     }
 
+    def 'absent key password loads same-password PKCS12 without mutating configuration input'() {
+        given:
+        def serverSettings = certificates.environment('server', [INTERNAL_GRPC_PORT: RpcTestCertificates.availablePort().toString()])
+        def clientSettings = certificates.environment('client', [:])
+        serverSettings.remove('RPC_TLS_KEY_PASSWORD')
+        clientSettings.remove('RPC_TLS_KEY_PASSWORD')
+        BindableService service = { -> ServerServiceDefinition.builder('test.Transport')
+            .addMethod(ECHO, ServerCalls.asyncUnaryCall({ byte[] value, StreamObserver<byte[]> observer ->
+                observer.onNext(value); observer.onCompleted()
+            } as ServerCalls.UnaryMethod<byte[], byte[]>)).build()
+        } as BindableService
+        host = RpcServerHost.start(RpcConfiguration.from(serverSettings), { true }, [service])
+        client = RpcChannels.open(RpcConfiguration.from(clientSettings), new RpcEndpoint('localhost', host.port()))
+        expect:
+        call() == ([7] as byte[])
+        !serverSettings.containsKey('RPC_TLS_KEY_PASSWORD')
+        !clientSettings.containsKey('RPC_TLS_KEY_PASSWORD')
+        when:
+        def purpose = certificates.environment('client', [:])
+        purpose.remove('RPC_TLS_KEY_PASSWORD'); purpose.remove('INTERNAL_AUTH_KEY')
+        def rawClient = NettyChannelBuilder.forAddress('localhost', host.port())
+            .sslContext(RpcTls.client(RpcConfiguration.fromPurpose(purpose))).disableRetry().build()
+        rawChannels.add(rawClient)
+        def headers = new Metadata(); headers.put(RpcMetadata.KEY, KEY)
+        then:
+        call(ClientInterceptors.intercept(rawClient, MetadataUtils.newAttachHeadersInterceptor(headers))) == ([7] as byte[])
+    }
+
+    def 'explicit distinct key password loads actual PKCS12 key and incorrect explicit value fails closed'() {
+        given:
+        start()
+        client.close()
+        client = RpcChannels.open(config('client-distinct', [RPC_TLS_KEY_PASSWORD: RpcTestCertificates.DISTINCT_KEY_PASSWORD]),
+            new RpcEndpoint('localhost', host.port()))
+        expect:
+        call() == ([7] as byte[])
+        when:
+        RpcChannels.open(config('client-distinct'), new RpcEndpoint('localhost', host.port()))
+        then:
+        def wrong = thrown(IOException)
+        wrong.message == 'Private RPC channel initialization failed'
+        wrong.cause == null
+        !wrong.message.contains(RpcTestCertificates.DISTINCT_KEY_PASSWORD)
+    }
+
+    def 'explicit empty or blank key password is invalid rather than defaulted'() {
+        when:
+        config('client', [RPC_TLS_KEY_PASSWORD: supplied])
+        then:
+        def invalid = thrown(IllegalArgumentException)
+        invalid.message == 'Missing or invalid RPC_TLS_KEY_PASSWORD'
+        where:
+        supplied << ['', ' ', '\t']
+    }
+
     def 'expired caller budget rejects before dispatch and close is idempotent'() {
         given:
         start()

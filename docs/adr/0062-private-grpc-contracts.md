@@ -101,6 +101,18 @@ the same authorized command ID/requester/payload; transport rollout cannot inven
 a new payment, wallet or migration operation. Unknown financial results stay
 pending and reconcile through the owning contract.
 
+## PKCS12 key-password configuration
+
+When `RPC_TLS_KEY_PASSWORD` is absent, the transport uses the configured keystore
+password for its private-key entry. An explicitly empty or blank value remains
+invalid; an explicit distinct key password is honored. This is a technical
+PKCS12 default, not permission to reuse service or purpose credentials. Auth's
+existing duplicate business-credential inventory is unchanged. Keep truststore
+and keystore password environment values distinct where that inventory applies,
+and omit the optional key-password variable for a same-password PKCS12 store.
+Focused actual mTLS tests cover omitted, explicit distinct and incorrect key
+passwords; full enabled Auth/provider startup remains an integrated gate.
+
 ## Saga integration and recovery fences
 
 Payment reconciliation selects the typed Ledger confirmed-result adapter through

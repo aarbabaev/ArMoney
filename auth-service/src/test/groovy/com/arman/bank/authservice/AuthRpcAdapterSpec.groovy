@@ -128,4 +128,61 @@ class AuthRpcAdapterSpec extends Specification {
         AuthFailure.Kind.UNAVAILABLE | RejectionCode.SERVICE_UNAVAILABLE
         AuthFailure.Kind.BAD_INPUT   | RejectionCode.INVALID_REQUEST
     }
+    def 'SMS lookup uses target rather than metadata requester and preserves positive version precision'(){
+        given:
+        SmsContacts contacts=Mock()
+        adapter=new AuthRpcAdapter(service,provider,routes,contacts)
+        long version=9007199254740993L
+        when:
+        def result=call('getSmsContact',SmsContactRequest.newBuilder().setTargetIdentityId(owner.toString()).build())
+        then:
+        1 * contacts.current(owner) >> new SmsContacts.Contact(owner,'+971501234567',version)
+        result.reply.hasContact()&&!result.reply.hasRejection()
+        result.reply.contact.identityId==owner.toString()
+        result.reply.contact.phoneNumber=='+971501234567'
+        result.reply.contact.hasPhoneVerified()&&result.reply.contact.phoneVerified
+        result.reply.contact.hasContactVersion()&&result.reply.contact.contactVersion==version
+    }
+    def 'SMS missing unverified and unavailable remain separate and never false contact success'(){
+        given:
+        def failure=new SmsContacts.Failure(error)
+        SmsContacts contacts=Stub()
+        contacts.current(_) >> {throw failure}
+        adapter=new AuthRpcAdapter(service,provider,routes,contacts)
+        when:
+        def result=call('getSmsContact',SmsContactRequest.newBuilder().setTargetIdentityId(owner.toString()).build()).reply
+        then:
+        !result.hasContact()&&result.hasRejection()
+        result.rejection.code==code
+        !result.rejection.hasRetryAfterSeconds()
+        where:
+        error                         | code
+        SmsContacts.Error.NOT_FOUND   | RejectionCode.SMS_CONTACT_NOT_FOUND
+        SmsContacts.Error.UNVERIFIED  | RejectionCode.SMS_CONTACT_UNVERIFIED
+        SmsContacts.Error.UNAVAILABLE | RejectionCode.SERVICE_UNAVAILABLE
+    }
+    def 'SMS omitted authority constructor is fail closed and mismatched contact owner is unavailable'(){
+        expect:
+        call('getSmsContact',SmsContactRequest.newBuilder().setTargetIdentityId(owner.toString()).build()).reply.rejection.code==RejectionCode.SERVICE_UNAVAILABLE
+        when:
+        SmsContacts contacts=Stub()
+        contacts.current(_) >> new SmsContacts.Contact(UUID.randomUUID(),'+971501234567',1)
+        adapter=new AuthRpcAdapter(service,provider,routes,contacts)
+        def result=call('getSmsContact',SmsContactRequest.newBuilder().setTargetIdentityId(owner.toString()).build()).reply
+        then:
+        !result.hasContact()&&result.rejection.code==RejectionCode.SERVICE_UNAVAILABLE
+    }
+    def 'SMS rejects absent shorthand and noncanonical upper-case UUID before contact authority'(){
+        given:
+        SmsContacts contacts=Mock()
+        adapter=new AuthRpcAdapter(service,provider,routes,contacts)
+        when:
+        def request=target==null?SmsContactRequest.defaultInstance:SmsContactRequest.newBuilder().setTargetIdentityId(target).build()
+        def result=call('getSmsContact',request).reply
+        then:
+        result.rejection.code==RejectionCode.INVALID_REQUEST
+        0 * contacts._
+        where:
+        target << [null,'1-1-1-1-1','AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA']
+    }
 }

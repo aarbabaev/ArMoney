@@ -1,0 +1,65 @@
+# Standalone disposable inner-CI fixture. Never combine with production Compose files.
+services:
+  sms-payment-db:
+    image: ${ARMONEY_SMS_POSTGRES_IMAGE:?Use the reviewed immutable PostgreSQL image}
+    environment: {POSTGRES_DB: sms_acceptance, POSTGRES_USER: sms_acceptance, POSTGRES_PASSWORD: synthetic_sms_fixture_password}
+    networks: [sms-acceptance]
+    volumes: [sms-payment-data:/var/lib/postgresql/data]
+  sms-ledger-db:
+    image: ${ARMONEY_SMS_POSTGRES_IMAGE:?Use the reviewed immutable PostgreSQL image}
+    environment: {POSTGRES_DB: sms_ledger_acceptance, POSTGRES_USER: sms_acceptance, POSTGRES_PASSWORD: synthetic_sms_fixture_password}
+    networks: [sms-acceptance]
+    volumes: [sms-ledger-data:/var/lib/postgresql/data]
+  sms-ledger:
+    image: ${ARMONEY_SMS_LEDGER_IMAGE:?Use the reviewed isolated ledger image}
+    environment:
+      DB_URL: jdbc:postgresql://sms-ledger-db:5432/sms_ledger_acceptance
+      DB_USER: sms_acceptance
+      DB_PASSWORD: synthetic_sms_fixture_password
+      INTERNAL_AUTH_KEY: synthetic_sms_acceptance_service_key_00001
+    networks: [sms-acceptance]
+  sms-store:
+    image: ${ARMONEY_SMS_SANDBOX_IMAGE:?Use the reviewed sandbox image}
+    environment:
+      SMS_SANDBOX_SEND_TOKEN: synthetic_sms_acceptance_sender_000000001
+      SMS_SANDBOX_READ_TOKEN: synthetic_sms_acceptance_reader_000000002
+    networks: [sms-acceptance]
+    volumes: [sms-capture-data:/data]
+  sms-sandbox:
+    image: ${ARMONEY_SMS_PYTHON_IMAGE:?Use the reviewed immutable Python image}
+    command: [python, /harness/transaction-sms-fixture.py]
+    environment:
+      CI: 'true'
+      ARMONEY_SMS_ACCEPTANCE_ISOLATED: 'true'
+      INTERNAL_AUTH_KEY: synthetic_sms_acceptance_service_key_00001
+      SMS_SANDBOX_SEND_TOKEN: synthetic_sms_acceptance_sender_000000001
+    volumes: [./scripts/transaction-sms-fixture.py:/harness/transaction-sms-fixture.py:ro]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    networks: [sms-acceptance]
+  sms-payment:
+    image: ${ARMONEY_SMS_PAYMENT_IMAGE:?Use the reviewed payment image}
+    entrypoint: [java, -cp, '/opt/service/lib/*:/acceptance/payment-service-0.1.0-sms-acceptance.jar', com.arman.bank.paymentservice.infrastructure.PaymentSmsAcceptanceMain]
+    environment:
+      CI: 'true'
+      ARMONEY_SMS_ACCEPTANCE_ISOLATED: 'true'
+      DB_URL: jdbc:postgresql://sms-payment-db:5432/sms_acceptance
+      DB_USER: sms_acceptance
+      DB_PASSWORD: synthetic_sms_fixture_password
+      INTERNAL_AUTH_KEY: synthetic_sms_acceptance_service_key_00001
+      USER_BASE_URL: http://sms-sandbox:8080
+      WALLET_BASE_URL: http://sms-sandbox:8080
+      AUTH_BASE_URL: http://sms-sandbox:8080
+      LEDGER_BASE_URL: http://sms-ledger:8080
+      TRANSACTION_SMS_ENABLED: 'true'
+      TRANSACTION_SMS_BASE_URL: http://sms-sandbox:8080
+      TRANSACTION_SMS_SEND_TOKEN: synthetic_sms_acceptance_sender_000000001
+    volumes: [./payment-service/build/libs/payment-service-0.1.0-sms-acceptance.jar:/acceptance/payment-service-0.1.0-sms-acceptance.jar:ro]
+    networks: [sms-acceptance]
+networks:
+  sms-acceptance: {internal: true}
+volumes:
+  sms-payment-data: {}
+  sms-ledger-data: {}
+  sms-capture-data: {}

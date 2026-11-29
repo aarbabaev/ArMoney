@@ -24,7 +24,7 @@ class AuthContractSpec extends Specification {
         expect:
         descriptor.package == 'armoney.auth.v1'
         descriptor.dependencies.empty
-        service.methods*.name == ['Register', 'Login', 'ExchangeSso', 'ValidateSession', 'Logout', 'GetEmailContact']
+        service.methods*.name == ['Register', 'Login', 'ExchangeSso', 'ValidateSession', 'Logout', 'GetEmailContact', 'GetSmsContact']
         service.methods.every { !it.clientStreaming && !it.serverStreaming }
     }
 
@@ -68,4 +68,20 @@ class AuthContractSpec extends Specification {
         LoginRequest.parseFrom(LoginRequest.newBuilder().setPassword("").build().toByteArray()).hasPassword()
     }
 
+    def 'SMS contact retains explicit verification and full positive int64 precision'(){
+        given:
+        long version=9007199254740993L
+        when:
+        def value=SmsContact.parseFrom(SmsContact.newBuilder().setIdentityId('11111111-1111-1111-1111-111111111111')
+            .setPhoneNumber('+971501234567').setPhoneVerified(true).setContactVersion(version).build().toByteArray())
+        then:
+        value.hasPhoneVerified()&&value.phoneVerified
+        value.hasContactVersion()&&value.contactVersion==version
+        !SmsContact.defaultInstance.hasPhoneVerified()
+        SmsContact.newBuilder().setPhoneVerified(false).build().hasPhoneVerified()
+        RejectionCode.SMS_CONTACT_NOT_FOUND.number==11
+        RejectionCode.SMS_CONTACT_UNVERIFIED.number==12
+        SmsContactRequest.descriptor.fields*.name==['target_identity_id']
+        SmsContactReply.defaultInstance.resultCase==SmsContactReply.ResultCase.RESULT_NOT_SET
+    }
 }

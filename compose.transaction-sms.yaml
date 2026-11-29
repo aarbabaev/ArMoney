@@ -1,0 +1,12 @@
+# Optional overlay: combine compose.yaml, compose.sms.yaml and this file.
+# Existing named data resources are preserved. No external SMS provider exists.
+services:
+  payment-service:
+    environment:
+      TRANSACTION_SMS_ENABLED: ${TRANSACTION_SMS_ENABLED:-false}
+      TRANSACTION_SMS_BASE_URL: http://sms-sandbox:8080
+      TRANSACTION_SMS_SEND_TOKEN: ${SMS_SANDBOX_SEND_TOKEN:?Set the local sandbox sender token}
+    depends_on:
+      sms-sandbox:
+        condition: service_healthy
+    networks: [bank, sms-sandbox]

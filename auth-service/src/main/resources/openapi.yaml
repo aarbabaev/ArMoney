@@ -14,6 +14,48 @@ tags:
       raw capability JSON. Wrong binders cannot clear/replace a valid flow. Malformed Gateway/origin assertions are
       rejected with 400; authenticated service-level credential denials may return 401. '
 paths:
+  /v1/internal/identities/{id}/sms-contact:
+    get:
+      operationId: currentVerifiedSmsContact
+      description: >-
+        Private Auth-owned current durable verified contact for transaction notices. Requires the existing shared
+        service key (local-development peer-isolation limitation). Caller identity headers never establish authority.
+        Legacy phone claims and stale User projections are not verification. Elapsed enrollment/login-grant or replay
+        deadlines do not revoke durable contact evidence. Current suspension, association changes and owner security
+        revocation fail closed. No login/session admission policy is changed. Registration owner/association generations
+        must remain at the original zero baseline; re-enabling after revocation requires a separately reviewed recovery
+        contract and is not implemented. Contact versions use the current immutable registration candidate version or
+        migration phone-receipt generation; future source/contact transitions require a reviewed monotonic version policy.
+        Payment must resolve again immediately before each send/retry; this read is not atomic with external delivery.
+        No caching or fallback to an old contact is permitted. Body-free; no public gateway route.
+      security: [{ServiceKey: []}]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Current verified phone; verification presence is mandatory and true.
+          headers:
+            Cache-Control:
+              schema: {type: string, enum: [no-store]}
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [identity_id, phone_number, phone_verified, contact_version]
+                properties:
+                  identity_id: {type: string, format: uuid}
+                  phone_number: {type: string, pattern: '^\+9715[024568][0-9]{7}$'}
+                  phone_verified: {type: boolean, enum: [true]}
+                  contact_version: {type: integer, format: int64, minimum: 1}
+        '400': {description: Invalid UUID or unexpected body; invalid_request.}
+        '401': {description: Missing or invalid service key; request_rejected.}
+        '404': {description: Identity/contact missing; sms_contact_not_found.}
+        '409': {description: Contact unverified or suspended; sms_contact_unverified.}
+        '503': {description: Authority unavailable, ambiguous or inconsistent; service_unavailable.}
   /internal/enrollments:
     {
       "post": {

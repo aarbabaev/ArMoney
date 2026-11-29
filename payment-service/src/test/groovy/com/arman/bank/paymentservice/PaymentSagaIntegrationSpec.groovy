@@ -20,7 +20,7 @@ class PaymentSagaIntegrationSpec extends Specification {
     def setupSpec() { pg=new PostgreSQLContainer('postgres:17.6-alpine');pg.start();db=new Database(pg.jdbcUrl,pg.username,pg.password) }
     def cleanupSpec() { db?.close();pg?.stop() }
     def setup() {
-        db.transaction { it.execute('truncate payment_message_quarantine,payment_message_inbox,payment_message_outbox,payment_sagas,email_outbox,notifications,payments') }
+        db.transaction { it.execute('truncate payment_message_quarantine,payment_message_inbox,payment_message_outbox,payment_sagas,sms_outbox,email_outbox,notifications,payments') }
         payments=new PostgresPayments(db,true);sagas=new PostgresPaymentSaga(db)
     }
     long count(String table) { db.transaction { it.fetchOne('select count(*) from '+table).get(0,Long) } }
@@ -251,5 +251,37 @@ class PaymentSagaIntegrationSpec extends Specification {
         e.status()==503;e.code()=='recovery_fenced'
         count('payments')==1
         0 * peers._
+    }
+    def 'SMS capture failure rolls back Saga terminal state and redelivery creates one intent'() {
+        given:
+        def p=accept()
+        def bytes=result(p,'INSUFFICIENT_FUNDS')
+        db.transaction {
+            it.execute("CREATE FUNCTION fail_saga_sms() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''synthetic SMS capture failure''; END'")
+            it.execute('CREATE TRIGGER reject_saga_sms BEFORE INSERT ON sms_outbox FOR EACH ROW EXECUTE FUNCTION fail_saga_sms()')
+        }
+        when:
+        receive(p,bytes)
+        then:
+        thrown(org.jooq.exception.DataAccessException)
+        payments.visible(alice,p.id()).get().status()=='PENDING'
+        count('sms_outbox')==0
+        count('email_outbox')==0
+        count('notifications')==0
+        count('payment_message_inbox')==0
+        count('payment_message_outbox')==1
+        when:
+        db.transaction { it.execute('DROP TRIGGER reject_saga_sms ON sms_outbox');it.execute('DROP FUNCTION fail_saga_sms()') }
+        receive(p,bytes)
+        receive(p,bytes,1)
+        then:
+        payments.visible(alice,p.id()).get().status()=='REJECTED'
+        count('sms_outbox')==1
+        count('email_outbox')==1
+        count('notifications')==1
+        count('payment_message_outbox')==2
+        db.transaction { it.fetchOne('select owner_id,type from sms_outbox').get('owner_id',UUID) }==alice
+        cleanup:
+        db.transaction { it.execute('DROP TRIGGER IF EXISTS reject_saga_sms ON sms_outbox');it.execute('DROP FUNCTION IF EXISTS fail_saga_sms()') }
     }
 }

@@ -27,7 +27,8 @@ public final class PaymentMetrics implements Runnable {
                     ), outbox as (
                       select count(*) as pending, min(created_at) as oldest,
                         bool_or(not isfinite(created_at) or created_at > statement_timestamp()) as invalid_time
-                      from email_outbox where status = 'PENDING'
+                      from (select created_at from email_outbox where status = 'PENDING'
+                        union all select created_at from sms_outbox where status = 'PENDING') channels
                     )
                     select recovery.pending as recovery, outbox.pending as outbox,
                       case when recovery.pending = 0 then 0

@@ -25,6 +25,7 @@ public final class Main {
 
     public static void main(String[] args) throws Exception {
         var emailConfig = new EmailConfiguration(System.getenv());
+        var smsConfig = new SmsConfiguration(System.getenv());
         var sagaConfig = new SagaConfiguration(System.getenv());
         var configuration = RpcConfiguration.from(System.getenv());
         var httpPeers = configuration.outboundEnabled()
@@ -47,8 +48,11 @@ public final class Main {
             }
         } catch (Exception e) { httpPeers.close(); throw e; }
         RpcServerHost rpc = null;
+        GrpcNotificationContacts contacts = null;
         MailtrapDelivery delivery = null;
         EmailWorker emailWorker = null;
+        SmsWorker smsWorker = null;
+        LocalSmsDelivery smsDelivery = null;
         Database db = null;
         ServiceRuntime runtime = null;
         PaymentWorker worker = null;
@@ -79,37 +83,51 @@ public final class Main {
             worker = new PaymentWorker(store, peers, () -> metrics.increment(OperationalMetrics.Counter.RECOVERY_FAILURES));
             if (!sagaConfig.recoveryFenced) worker.start();
             if (sagaWorker != null) sagaWorker.start();
+            if (configuration.outboundEnabled() && !sagaConfig.recoveryFenced && (emailConfig.enabled || smsConfig.enabled))
+                contacts = new GrpcNotificationContacts(configuration, RpcEndpoint.parse(ServiceRuntime.required("AUTH_GRPC_TARGET")),
+                    emailConfig.enabled ? RpcEndpoint.parse(ServiceRuntime.required("USER_GRPC_TARGET")) : null);
             if (emailConfig.enabled && !sagaConfig.recoveryFenced) {
-                delivery = new MailtrapDelivery(emailConfig);
+                delivery = new MailtrapDelivery(emailConfig, contacts);
                 emailWorker = new EmailWorker(new PostgresEmailOutbox(db), delivery, emailConfig.mode,
                         () -> metrics.increment(OperationalMetrics.Counter.OUTBOX_FAILURES));
                 emailWorker.start();
             }
+            if (smsConfig.enabled && !sagaConfig.recoveryFenced) {
+                smsDelivery = new LocalSmsDelivery(smsConfig, contacts);
+                smsWorker = new SmsWorker(new PostgresSmsOutbox(db), smsDelivery);
+                smsWorker.start();
+            }
+            var closingContacts = contacts;
+            var closingSmsWorker = smsWorker;
+            var closingSmsDelivery = smsDelivery;
             var closingEmailWorker = emailWorker;
             var closingDelivery = delivery;
             var closingWorker = worker;
             var closingSagaWorker = sagaWorker;
             var closingRuntime = runtime;
-            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-                runningRpc.close();
-                try {
-                    try { if (closingEmailWorker != null) closingEmailWorker.close(); }
-                    finally { try { if (closingDelivery != null) closingDelivery.close(); } finally {
-                        try { if (closingSagaWorker != null) closingSagaWorker.close(); } finally { closingWorker.close(); }
-                    } }
-                }
-                finally { try { peers.close(); } finally { closingRuntime.close(); } }
-            }, "payment-shutdown"));
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> closeAll(runningRpc,
+                closingSmsWorker, closingSmsDelivery, closingEmailWorker, closingDelivery,
+                closingSagaWorker, closingWorker, closingContacts, peers, closingRuntime), "payment-shutdown"));
         } catch (Exception e) {
-            if (rpc != null) rpc.close();
             try {
-                try { if (emailWorker != null) emailWorker.close(); }
-                finally { try { if (delivery != null) delivery.close(); } finally {
-                    try { if (sagaWorker != null) sagaWorker.close(); } finally { if (worker != null) worker.close(); }
-                } }
-            }
-            finally { try { peers.close(); } finally { if (runtime != null) runtime.close(); else if (db != null) db.close(); } }
+                closeAll(rpc, smsWorker, smsDelivery, emailWorker, delivery, sagaWorker, worker,
+                    contacts, peers, runtime != null ? runtime : db);
+            } catch (RuntimeException cleanupFailure) { e.addSuppressed(cleanupFailure); }
             throw e;
         }
+    }
+
+    /** Attempt every close even when an earlier worker fails to stop. */
+    private static void closeAll(AutoCloseable... resources) {
+        RuntimeException failure = null;
+        for (var resource : resources) {
+            if (resource == null) continue;
+            try { resource.close(); }
+            catch (Exception e) {
+                if (failure == null) failure = new IllegalStateException("Payment shutdown failed", e);
+                else failure.addSuppressed(e);
+            }
+        }
+        if (failure != null) throw failure;
     }
 }
