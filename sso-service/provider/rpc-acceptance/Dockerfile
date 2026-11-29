@@ -9,7 +9,9 @@ COPY platform-runtime/src/main/ ./platform-runtime/src/main/
 COPY rpc-contracts/ ./rpc-contracts/
 COPY sso-service/provider/rpc-acceptance/build.gradle sso-service/provider/rpc-acceptance/settings.gradle sso-service/provider/rpc-acceptance/Dockerfile ./sso-service/provider/rpc-acceptance/
 COPY sso-service/provider/rpc-acceptance/src/ ./sso-service/provider/rpc-acceptance/src/
-RUN bash gradlew -p sso-service/provider/rpc-acceptance --no-daemon --max-workers=1 check installDist \
+# The immutable builder already supplies this exact distribution; do not fetch it again through the wrapper.
+RUN gradle --version | grep -Fx 'Gradle 8.14.3' \
+    && gradle -p sso-service/provider/rpc-acceptance --no-daemon --max-workers=1 check installDist \
     && mkdir /driver-provenance \
     && find sso-service/provider/rpc-acceptance/build/install/armoney-sso-rpc-acceptance -type f -print0 | sort -z | xargs -0 sha256sum > /driver-provenance/artifacts.sha256 \
     && find settings.gradle build.gradle gradlew gradle/wrapper platform-runtime/build.gradle platform-runtime/src/main rpc-contracts sso-service/provider/rpc-acceptance/src sso-service/provider/rpc-acceptance/build.gradle sso-service/provider/rpc-acceptance/settings.gradle sso-service/provider/rpc-acceptance/Dockerfile -type d \( -name build -o -name .gradle \) -prune -o -type f -print0 | sort -z | xargs -0 sha256sum > /driver-provenance/source.sha256
