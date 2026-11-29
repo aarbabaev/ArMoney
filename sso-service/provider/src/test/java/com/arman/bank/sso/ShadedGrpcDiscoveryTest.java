@@ -36,12 +36,26 @@ class ShadedGrpcDiscoveryTest {
             Class<?> registry=loader.loadClass(PREFIX+"NameResolverRegistry");assertSame(loader,registry.getClassLoader());Object names=registry.getMethod("getDefaultRegistry").invoke(null);assertEquals("dns",registry.getMethod("getDefaultScheme").invoke(names));
             Class<?> balancers=loader.loadClass(PREFIX+"LoadBalancerRegistry");Object policies=balancers.getMethod("getDefaultRegistry").invoke(null);assertNotNull(balancers.getMethod("getProvider",String.class).invoke(policies,"pick_first"));
             Class<?> type=loader.loadClass(PREFIX+"netty.shaded.io.grpc.netty.NettyChannelBuilder");Class<?> channelType=loader.loadClass(PREFIX+"ManagedChannel");Object channel=null;
+            String netty=PREFIX+"netty.shaded.io.netty.";
+            Class<?> groupType=loader.loadClass(netty+"channel.EventLoopGroup");
+            Class<?> groupApi=loader.loadClass(netty+"util.concurrent.EventExecutorGroup");
+            Class<?> futureApi=loader.loadClass(netty+"util.concurrent.Future");
+            Object group=loader.loadClass(netty+"channel.nio.NioEventLoopGroup").getConstructor(int.class).newInstance(1);
             try{
-                Object builder=type.getMethod("forAddress",String.class,int.class).invoke(null,"localhost",1);builder=type.getMethod("usePlaintext").invoke(builder);channel=type.getMethod("build").invoke(builder);
+                Object builder=type.getMethod("forAddress",String.class,int.class).invoke(null,"localhost",1);builder=type.getMethod("usePlaintext").invoke(builder);
+                // Explicit test ownership prevents gRPC's delayed shared event-loop
+                // disposer from loading classes after the isolated loader is closed.
+                builder=type.getMethod("eventLoopGroup",groupType).invoke(builder,group);
+                builder=type.getMethod("channelType",Class.class).invoke(builder,loader.loadClass(netty+"channel.socket.nio.NioSocketChannel"));
+                java.util.concurrent.Executor direct=Runnable::run;
+                builder=type.getMethod("executor",java.util.concurrent.Executor.class).invoke(builder,direct);
+                builder=type.getMethod("offloadExecutor",java.util.concurrent.Executor.class).invoke(builder,direct);
+                channel=type.getMethod("build").invoke(builder);
                 // false never requests a connection. No stub, call or request exists.
                 assertEquals("IDLE",((Enum<?>)channelType.getMethod("getState",boolean.class).invoke(channel,false)).name());
             }finally{
-                if(channel!=null){channelType.getMethod("shutdownNow").invoke(channel);assertEquals(Boolean.TRUE,channelType.getMethod("awaitTermination",long.class,TimeUnit.class).invoke(channel,5L,TimeUnit.SECONDS));}
+                try{if(channel!=null){channelType.getMethod("shutdownNow").invoke(channel);assertEquals(Boolean.TRUE,channelType.getMethod("awaitTermination",long.class,TimeUnit.class).invoke(channel,5L,TimeUnit.SECONDS));}}
+                finally{Object termination=groupApi.getMethod("shutdownGracefully",long.class,long.class,TimeUnit.class).invoke(group,0L,5L,TimeUnit.SECONDS);assertEquals(Boolean.TRUE,futureApi.getMethod("await",long.class,TimeUnit.class).invoke(termination,5L,TimeUnit.SECONDS));assertEquals(Boolean.TRUE,futureApi.getMethod("isSuccess").invoke(termination));}
             }
         }finally{Thread.currentThread().setContextClassLoader(previous);}
     }
