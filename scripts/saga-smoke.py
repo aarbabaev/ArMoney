@@ -44,10 +44,90 @@ CORE = ('posted', 'insufficient-funds', 'same-key-and-duplicate-records', 'broke
 BOUNDARIES = ('ledger-db-before-offset', 'payment-db-before-offset', 'ledger-ack-before-outbox',
               'payment-ack-before-outbox', 'broker-network-ack-loss', 'delayed-result-reconciliation',
               'stale-outbox-lease', 'multi-instance-load-and-recovery')
+KAFKA_SETUP_STEPS = frozenset(('PREPARE_CREDENTIALS', 'CREATE_NODES', 'INVENTORY',
+                               'FORMAT_NODE', 'START_QUORUM', 'INIT_TOPICS', 'WAIT_ISR'))
 
 
 class Failed(Exception):
     pass
+
+
+def closed_failure(error):
+    """Persist finite labels only, including Kafka's already sanitized command record."""
+    category = ('KAFKA_GUARD' if isinstance(error, K.Failed) else
+                'SAGA_GUARD' if isinstance(error, Failed) else
+                'SUBPROCESS_TIMEOUT' if isinstance(error, subprocess.TimeoutExpired) else
+                'INVALID_JSON' if isinstance(error, json.JSONDecodeError) else
+                'OS_ERROR' if isinstance(error, OSError) else
+                'CANCELLED' if isinstance(error, KeyboardInterrupt) else 'UNKNOWN')
+    record = {'failure_class': category, 'operation': 'unknown', 'subcommand': 'none',
+              'principal': 'none', 'node': 'none', 'exit_code': None,
+              'timeout_category': 'COMMAND_TIMEOUT' if category == 'SUBPROCESS_TIMEOUT' else 'UNKNOWN',
+              'errors': [], 'format_stage': 'UNKNOWN', 'format_reason': 'UNCLASSIFIED',
+              'storage_tool_category': 'UNKNOWN'}
+    if not isinstance(error, K.Failed):
+        return record
+    # Never publish exception prose. Only a complete known formatter shape may
+    # supply values, and every extracted value is independently allowlisted.
+    text = str(error)
+    match = re.fullmatch(r'Docker failure: phase=(\S+) operation=(\S+) subcommand=(\S+) '
+                         r'principal=(\S+) node=(\S+) exit=(-?[0-9]+|unknown) errors=(\S+)'
+                         r'(?: format_stage=(\S+) format_reason=(\S+))?'
+                         r'(?: storage_tool_category=(\S+))?', text) if len(text) <= 2048 else None
+    if match is not None:
+        phase, operation, subcommand, principal, node, code, errors, stage, reason, storage = match.groups()
+        if phase not in K.PHASES:
+            return record
+        record['operation'] = operation if operation in K.OPERATIONS else 'unknown'
+        record['subcommand'] = subcommand if subcommand in K.SUBCOMMANDS else 'none'
+        record['principal'] = principal if principal in ('admin', 'payment', 'ledger', 'denied') else 'none'
+        record['node'] = node if node in K.NODES else 'none'
+        if code != 'unknown' and -2**31 <= int(code) < 2**31:
+            record['exit_code'] = int(code)
+        record['errors'] = [value for value in errors.split(',') if value in K.ERROR_TYPES]
+        record['timeout_category'] = 'COMMAND_TIMEOUT' if 'TimeoutException' in record['errors'] else 'NOT_REPORTED'
+        record['format_stage'] = stage if stage in K.FORMAT_STAGES else 'UNKNOWN'
+        record['format_reason'] = reason if reason in set(K.FORMAT_REASONS.values()) else 'UNCLASSIFIED'
+        record['storage_tool_category'] = storage if storage in {item[0] for item in K.STORAGE_TOOL_CATEGORIES} else 'UNKNOWN'
+    elif text == 'ISR convergence timed out':
+        record['timeout_category'] = 'CONVERGENCE_TIMEOUT'
+    return record
+
+
+class DiagnosedKafka(K.Smoke):
+    """Keep a closed command cause even when Kafka's convergence loop retries it."""
+    def docker(self, *args, **kwargs):
+        try:
+            return super().docker(*args, **kwargs)
+        except K.Failed as error:
+            self.last_command_failure = closed_failure(error)
+            raise
+
+
+def execute_suite(smoke, suite):
+    """Preserve the primary failure and report cleanup separately, without raw diagnostics."""
+    primary = None
+    try:
+        smoke.prepare()
+        smoke.run_core()
+        if suite == 'network-ack':
+            smoke.network_ack_loss()
+        elif suite == 'full':
+            smoke.run_full()
+    except BaseException as error:
+        primary = error
+        # A setup checkpoint captured before cleanup cannot be replaced by its failure.
+        smoke.report.setdefault('failure', closed_failure(error))
+        raise
+    finally:
+        try:
+            smoke.cleanup()
+        except BaseException as error:
+            smoke.report['cleanup_failure'] = closed_failure(error)
+            if primary is None:
+                raise
+        finally:
+            print(json.dumps(smoke.report), flush=True)
 
 
 def need(ok):
@@ -163,7 +243,7 @@ class SagaSmoke:
         self.token = guard(project, marker, os.environ)
         self.marker = marker
         self.project = project
-        self.kafka = K.Smoke(marker['kafka_project'])
+        self.kafka = DiagnosedKafka(marker['kafka_project'])
         self.kafka.env = {k: v for k, v in self.kafka.env.items() if not k.upper().startswith('SAGA_')}
         self.known = {}
         self.owned = False
@@ -179,6 +259,23 @@ class SagaSmoke:
         self.report = {'source_revision': marker['source_revision'], 'core': {},
                        'full_boundary_matrix': {k: 'NOT_RUN' for k in BOUNDARIES},
                        'issue_33_complete': False, 'measurements': {}, 'cleanup_verified': False, 'phase': 'PREFLIGHT'}
+
+    def setup_call(self, step, action, node='none', kafka_phase='prepare'):
+        need(step in KAFKA_SETUP_STEPS and (node == 'none' or node in K.NODES))
+        checkpoint = {'step': step, 'node': node, 'status': 'STARTED'}
+        self.report['kafka_setup'] = checkpoint
+        self.kafka.last_command_failure = None
+        self.kafka.stage(kafka_phase)
+        try:
+            value = action()
+        except BaseException as error:
+            checkpoint['status'] = 'FAILED'
+            self.report['failure'] = closed_failure(error)
+            if self.kafka.last_command_failure is not None:
+                self.report['last_kafka_command_failure'] = self.kafka.last_command_failure
+            raise
+        checkpoint['status'] = 'COMPLETED'
+        return value
 
     def docker(self, *args, input=None, timeout=90, check=True):
         result = subprocess.run(['docker', '--host', HOST, *args], env=self.kafka.env,
@@ -557,7 +654,8 @@ class SagaSmoke:
             if role == 'netadmin':
                 need(NETADMIN_DIGEST in (row.get('RepoDigests') or []) and set(row['Config'].get('Volumes') or {}) <= {'/var/lib/docker'})
         self.report['phase'] = 'KAFKA_SETUP'
-        self.kafka.prepare()
+        self.setup_call('PREPARE_CREDENTIALS', self.kafka.prepare)
+        self.report['phase'] = 'BANK_CONFIGURATION'
         self.envfile = self.kafka.secret_parent / 'bank.private.env'
         self.env = {'SAGA_NONCE': self.token, 'SAGA_INTERNAL_KEY': secrets.token_urlsafe(40),
                     'SAGA_DB_PASSWORD': secrets.token_urlsafe(32), 'SAGA_TLS_DIR': str(self.kafka.secrets),
@@ -575,13 +673,13 @@ class SagaSmoke:
         rendered = self.docker('compose', '--project-directory', str(ROOT), '--env-file', str(self.envfile), '-p', self.project, '-f', str(self.compose_path), '--profile', 'faults', '--profile', 'tools', 'config', '--format', 'json').stdout
         self.render_contract(strict_json(rendered))
         self.report['phase'] = 'KAFKA_SETUP'
-        self.kafka.compose('create', *K.NODES)
-        _, _, _, self.kafka.known = self.kafka.inventory()
+        self.setup_call('CREATE_NODES', lambda: self.kafka.compose('create', *K.NODES))
+        _, _, _, self.kafka.known = self.setup_call('INVENTORY', self.kafka.inventory)
         for node in K.NODES:
-            self.kafka.compose('run', '--rm', '--no-deps', '-T', '--name', self.kafka.project + '-probe', node, 'bash', '/opt/armoney/format.sh')
-        self.kafka.compose('up', '-d', '--wait', '--wait-timeout', '240', *K.NODES, timeout=300)
-        self.kafka.compose('run', '--rm', '--no-deps', '-T', '--name', self.kafka.project + '-probe', 'kafka-init')
-        self.kafka.wait_isr({'101', '102', '103'})
+            self.setup_call('FORMAT_NODE', lambda: self.kafka.compose('run', '--rm', '--no-deps', '-T', '--name', self.kafka.project + '-probe', node, 'bash', '/opt/armoney/format.sh'), node, 'format')
+        self.setup_call('START_QUORUM', lambda: self.kafka.compose('up', '-d', '--wait', '--wait-timeout', '240', *K.NODES, timeout=300), kafka_phase='initial-start')
+        self.setup_call('INIT_TOPICS', lambda: self.kafka.compose('run', '--rm', '--no-deps', '-T', '--name', self.kafka.project + '-probe', 'kafka-init'), kafka_phase='topics')
+        self.setup_call('WAIT_ISR', lambda: self.kafka.wait_isr({'101', '102', '103'}), kafka_phase='topics')
         self.report['phase'] = 'BANK_SETUP'
         self.owned = True
         self.compose('up', '-d', *APPS, *DBS, timeout=180)
@@ -1161,18 +1259,7 @@ def main():
         smoke.fixture_artifacts = fixture_spec(args.fixture_spec, marker['source_revision'])
     else:
         need(args.fixture_spec is None)
-    try:
-        smoke.prepare()
-        smoke.run_core()
-        if args.suite == 'network-ack':
-            smoke.network_ack_loss()
-        elif args.suite == 'full':
-            smoke.run_full()
-    finally:
-        try:
-            smoke.cleanup()
-        finally:
-            print(json.dumps(smoke.report), flush=True)
+    execute_suite(smoke, args.suite)
     need(set(smoke.report['core']) == set(CORE) and smoke.report['cleanup_verified'])
     print('PASS: disposable Saga ' + args.suite + ' assertions; independent verification and issue acceptance remain required')
 
