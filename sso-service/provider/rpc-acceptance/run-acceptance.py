@@ -177,6 +177,24 @@ def manual_guard(source):
     spec.loader.exec_module(module)
     return module.admit(path, os.environ, ROOT, source)
 
+def sanitized_child_receipts(buffers):
+    phases={'rpc_acceptance_wrapper','synthetic_rpc_bundle','sso_rpc_acceptance'}
+    checkpoints={'admission','bundle_directory','generation','acceptance','cleanup','material','bundle_write','driver_distribution','pki','source_custody',
+        'custody','images','augmentation','create','inject','provision','runtime','probe','authority_budgets'}
+    categories={'command_failed','cleanup_failed','ValueError','OSError','KeyError','TimeoutExpired','FileNotFoundError','PermissionError','OtherException'}
+    records=[]
+    for line in bytes(buffers[0]).splitlines():
+        if len(line)>8192:continue
+        try: value=json.loads(line)
+        except Exception:continue
+        if type(value) is not dict or type(value.get('phase')) is not str or type(value.get('status')) is not str or value['phase'] not in phases or value['status'] not in ('not_verified','cleanup_failed'):continue
+        row={'phase':value['phase'],'status':value['status']}
+        if type(value.get('checkpoint')) is str and value['checkpoint'] in checkpoints:row['checkpoint']=value['checkpoint']
+        if type(value.get('category')) is str and value['category'] in categories:row['category']=value['category']
+        records.append(row)
+    return records[-8:]
+
+
 def classify_build_output(streams):
     """Static labels from transient bounded output; never expose matched text."""
     text=b'\n'.join(bytes(value) for value in streams).lower()
@@ -239,7 +257,7 @@ class Runner:
         self.cases = []
         self.phase = 'images'
 
-    def call(self, arguments, timeout=60, payload=None, build_diagnostics=False):
+    def call(self, arguments, timeout=60, payload=None, build_diagnostics=False, child_diagnostics=False):
         if self.manual is not None:
             admitted = manual_guard(self.source)
             require(admitted['acceptance_project'] == self.project and admitted['inner_daemon_id'] == self.manual['inner_daemon_id'])
@@ -291,6 +309,7 @@ class Runner:
                 thread.join(timeout=2)
         if code != 0 or overflow.is_set() or any(thread.is_alive() for thread in threads):
             failure=CommandFailure(code, output_overflow=overflow.is_set(), incomplete_stream=any(thread.is_alive() for thread in threads))
+            if child_diagnostics:failure.metadata['child_receipts']=sanitized_child_receipts(buffers)
             if build_diagnostics:
                 failure.metadata['build_failure_category']=classify_build_output(buffers)
                 failure.metadata['build_failure_stage']=classify_build_stage(buffers)

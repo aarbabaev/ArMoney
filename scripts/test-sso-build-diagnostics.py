@@ -48,6 +48,21 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(R.classify_build_stage([b'RUN bash sso-service/provider/package-provider.sh',b'> Task :test']), 'provider_tests')
         self.assertEqual(R.classify_build_stage([b'PRIVATE_SENTINEL arbitrary-task',b'']), 'unclassified')
 
+    def test_failed_child_receipts_are_closed_and_do_not_copy_private_fields(self):
+        payload={'phase':'synthetic_rpc_bundle','status':'not_verified','checkpoint':'pki','category':'ValueError','private':'PRIVATE_SENTINEL'}
+        script="import sys;print('PRIVATE_SENTINEL');print("+repr(json.dumps(payload))+");sys.exit(1)"
+        with self.assertRaises(R.CommandFailure) as error:
+            self.runner().call([sys.executable,'-c',script],child_diagnostics=True)
+        self.assertEqual(error.exception.metadata['child_receipts'],[{'phase':'synthetic_rpc_bundle','status':'not_verified','checkpoint':'pki','category':'ValueError'}])
+        self.assertNotIn('PRIVATE_SENTINEL',json.dumps(error.exception.metadata))
+        self.assertEqual(R.sanitized_child_receipts([b'{"phase":{},"status":[]}\n',b'']),[])
+
+    def test_wrapper_admission_failure_emits_fixed_json_without_external_calls(self):
+        import subprocess
+        value=subprocess.run(['bash',str(ROOT/'scripts/run-sso-rpc-acceptance.sh')],cwd=ROOT,env={**os.environ,'CI':'false'},capture_output=True)
+        self.assertNotEqual(value.returncode,0)
+        self.assertEqual(json.loads(value.stdout),{'phase':'rpc_acceptance_wrapper','status':'not_verified','checkpoint':'admission','category':'command_failed'})
+
     def test_checkpoint_and_terminal_failure_replace_pending_report(self):
         with tempfile.TemporaryDirectory() as directory:
             B.report = Path(directory) / 'report.json'

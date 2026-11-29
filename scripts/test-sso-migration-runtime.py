@@ -31,4 +31,16 @@ class PortsTests(unittest.TestCase):
   with patch.dict(os.environ,{'CI':'true','ARMONEY_DISPOSABLE_CI':'true'}):
    for deadline in (time.monotonic()-1,ports.deadline+1):
     with self.assertRaises(Exception):ports.require_custody(deadline)
+ def test_private_generator_helper_has_no_service_execution_or_socket_port(self):
+  import ast
+  source=(ROOT/'sso-service/provider/rpc-acceptance/generator-private-proof.py').read_text()
+  tree=ast.parse(source)
+  names={node.attr for node in ast.walk(tree) if isinstance(node,ast.Attribute)}
+  self.assertNotIn('execute',names)
+  self.assertNotIn('Popen',names)
+  self.assertNotIn('request',names)
+  self.assertIn("Path('/proof')",source)
+  self.assertIn("Path('/public/images.json')",source)
+  self.assertIn('runner.parse_manifest',source)
+  self.assertIn("image_ids_observed=False",source)
 if __name__=='__main__':unittest.main()

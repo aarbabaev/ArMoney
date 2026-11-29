@@ -20,6 +20,8 @@ SPEC = importlib.util.spec_from_file_location('production_synthetic_bundle', ROO
 B = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(B)
 ROLES = ('auth-backend', 'auth-secondary', 'user-service', 'production-controller', 'sso-service', 'auth-service', 'rpc-probe', 'edge')
+checkpoint='admission'
+
 BUILT = ('SSO', 'AUTH', 'USER', 'GATEWAY', 'SMS', 'CONTROLLER', 'DRIVER')
 
 
@@ -196,10 +198,15 @@ def material(receipt):
 
 
 def create(directory, receipts, distribution, java):
+    global checkpoint
+    checkpoint='bundle_directory'
     require(directory.is_absolute() and distribution.is_absolute() and java.is_absolute())
     root = B.private_directory(str(directory))
     try:
-        for name, raw in material(receipts).items():
+        checkpoint='material'
+        generated=material(receipts)
+        checkpoint='bundle_write'
+        for name, raw in generated.items():
             require(re.fullmatch(r'[A-Za-z0-9_.-]{1,100}', name) is not None and len(raw) <= 131072)
             descriptor = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=root)
             with os.fdopen(descriptor, 'wb') as stream:
@@ -210,7 +217,9 @@ def create(directory, receipts, distribution, java):
         os.fsync(root)
     finally:
         os.close(root)
+    checkpoint='driver_distribution'
     require((distribution / 'lib/armoney-sso-rpc-acceptance-0.1.0.jar').is_file())
+    checkpoint='pki'
     result = subprocess.run([str(java), '-cp', str(distribution / 'lib/*'),
         'com.arman.bank.sso.acceptance.FixtureKeyStores', str(directory / '.pki.properties')],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=240, check=False)
@@ -219,6 +228,7 @@ def create(directory, receipts, distribution, java):
 
 
 def main():
+    global checkpoint
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument('--images', required=True)
     parser.add_argument('--directory', required=True)
@@ -232,14 +242,16 @@ def main():
         guard_spec = importlib.util.spec_from_file_location('rpc_source_custody', HERE / 'run-acceptance.py')
         guard = importlib.util.module_from_spec(guard_spec)
         guard_spec.loader.exec_module(guard)
+        checkpoint='source_custody'
         revision, archive = guard.current_source()
         require(roles['source_revision'] == revision and roles['source_archive_sha256'] == archive)
         create(Path(args.directory), roles, Path(args.distribution), Path(os.environ['JAVA_HOME']) / 'bin/java')
         print(json.dumps({'phase': 'synthetic_rpc_bundle', 'status': 'generated',
             'source_revision': revision, 'source_archive_sha256': archive}, separators=(',', ':')))
         return 0
-    except Exception:
-        print('{"phase":"synthetic_rpc_bundle","status":"not_verified"}')
+    except Exception as error:
+        category=type(error).__name__ if type(error).__name__ in ('ValueError','OSError','KeyError','TimeoutExpired','FileNotFoundError','PermissionError') else 'OtherException'
+        print(json.dumps({'phase':'synthetic_rpc_bundle','status':'not_verified','checkpoint':checkpoint,'category':category},separators=(',',':')))
         return 1
 
 

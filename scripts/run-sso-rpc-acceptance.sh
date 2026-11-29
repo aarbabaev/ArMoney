@@ -1,6 +1,23 @@
 #!/usr/bin/env bash
 # Root-owned fresh disposable CI only. Inputs are non-secret root build receipts and a checked driver distribution.
-set -euo pipefail
+set -Eeuo pipefail
+checkpoint=admission
+diagnosed=false
+early_exit() {
+  local result=$?
+  if [[ "$result" != 0 && "$diagnosed" == false ]]; then
+    printf '{"phase":"rpc_acceptance_wrapper","status":"not_verified","checkpoint":"%s","category":"command_failed"}\n' "$checkpoint"
+  fi
+}
+trap early_exit EXIT
+failure() {
+  local result=$?
+  trap - ERR
+  diagnosed=true
+  printf '{"phase":"rpc_acceptance_wrapper","status":"not_verified","checkpoint":"%s","category":"command_failed"}\n' "$checkpoint"
+  exit "$result"
+}
+trap failure ERR
 [[ "$#" == 2 && "${CI:-}" == true ]] || { echo 'Isolated execution, root image receipts and driver distribution required' >&2; exit 1; }
 [[ -z "${DOCKER_CONTEXT:-}" && -z "${COMPOSE_FILE:-}" ]] || { echo 'Docker/Compose overrides forbidden' >&2; exit 1; }
 if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
@@ -10,10 +27,11 @@ else
   [[ -z "${GITHUB_ACTIONS:-}" && "${SSO_PROOF_CUSTODY_FILE:-}" == /work/sso-proof-custody.json ]] || { echo 'Owned manual custody required' >&2; exit 1; }
   python3 -B sso-service/provider/rpc-acceptance/manual-custody.py
 fi
+checkpoint=bundle_directory
 bundle="$(mktemp -d /tmp/armoney-rpc-ci.XXXXXXXX)"
 cleanup() {
   result=$?
-  trap - EXIT
+  trap - EXIT ERR
   if ! python3 - "$bundle" <<'PY'
 import os, pathlib, shutil, stat, sys
 path = pathlib.Path(sys.argv[1])
@@ -24,11 +42,14 @@ assert info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700
 shutil.rmtree(path)
 PY
   then
-    echo 'Private disposable bundle cleanup failed' >&2
+    printf '%s\n' '{"phase":"rpc_acceptance_wrapper","status":"not_verified","checkpoint":"cleanup","category":"cleanup_failed"}'
     result=1
   fi
   exit "$result"
 }
 trap cleanup EXIT
+checkpoint=generation
 python3 -B sso-service/provider/rpc-acceptance/generate-fixture.py --images "$1" --directory "$bundle" --distribution "$2"
+checkpoint=acceptance
 python3 -B sso-service/provider/rpc-acceptance/run-acceptance.py --manifest "$bundle/manifest.json"
+checkpoint=complete
