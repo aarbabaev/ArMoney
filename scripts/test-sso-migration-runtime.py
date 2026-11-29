@@ -9,6 +9,13 @@ ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('migration_runtime',ROOT/'sso-service/provider/rpc-acceptance/runtime-cases.py')
 R=importlib.util.module_from_spec(spec);spec.loader.exec_module(R)
 class PortsTests(unittest.TestCase):
+ def test_historical_tables_are_exact_parent_whitelists(self):
+  spec=importlib.util.spec_from_file_location('historical_diagnostic_contract',ROOT/'sso-service/provider/rpc-acceptance/historical-runtime-cases.py')
+  module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+  for code,label in module.HISTORICAL_STAGES.items():self.assertEqual(R.CHILD_CHECKPOINTS[code],label)
+  for label,code in module.HISTORICAL_CORE_LABELS.items():self.assertEqual(R.CHILD_ASSERTIONS[code],label)
+  self.assertEqual(module.HISTORICAL_HTTP_STATUSES,R.CHILD_HTTP_STATUSES)
+
  def migration_diagnostic(self):
   return dict(diagnostic='MIGRATION_DELIVERY_V1',phase='SEND',reason='SEND_REJECTED',outbox_state='LEASED',
       claim_count=1,validated_count=1,send_count=1,capture_count=0,finish_count=0,accepted_fence_count=0)

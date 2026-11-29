@@ -24,8 +24,40 @@ C=load('historical_actual_core','test_production_provider_acceptance.py')
 ORIGIN='https://fixture.local:8443'
 SELECTED='com.armoney.android:/oauth/callback'
 UNSELECTED=ORIGIN+'/oauth/callback'
+HISTORICAL_STAGES={50: 'HISTORICAL_ADMISSION', 51: 'HISTORICAL_CONFIGURATION', 52: 'HISTORICAL_PROFILE_SETUP', 53: 'HISTORICAL_PROVIDER_USER', 54: 'HISTORICAL_SMTP_SETUP', 55: 'HISTORICAL_CONTROLLER_BIND', 56: 'HISTORICAL_CONTROLLER_OBSERVE', 57: 'HISTORICAL_CONTROLLER_OUTCOMES', 58: 'HISTORICAL_WITNESS', 59: 'HISTORICAL_AUTHORIZATION', 60: 'HISTORICAL_COOKIE_AUTHORIZATION', 61: 'HISTORICAL_UNSELECTED_AUTHORIZATION', 62: 'HISTORICAL_AUTH_RESTART', 63: 'HISTORICAL_CONTACT_CHANGE', 64: 'HISTORICAL_CONTACT_UNVERIFY', 65: 'HISTORICAL_POLICY_DISABLE', 66: 'HISTORICAL_POLICY_RESTORE', 67: 'HISTORICAL_SMTP_BLOCK', 68: 'HISTORICAL_SMTP_RESTORE', 69: 'HISTORICAL_SMTP_REFUSAL', 70: 'HISTORICAL_COMPLETE_ACK'}
+HISTORICAL_HTTP_STATUSES={0,200,201,202,204,302,303,400,401,403,404,409,415,422,429,500,502,503,504}
+HISTORICAL_CORE_LABELS={'http_status':42,'token_schema':43,'inactive_token':44,'unexpected_proof':45,'missing_proof':46,
+    'proof_event':47,'proof_value':48,'jwt':49,'id_nonce':50,'id_binding':51,'id_proof':52,'missing_form':9,
+    'form_override':53,'redirect_origin':54,'redirect_bound':55,'callback_target':56,'callback_fields':57,
+    'callback_state':58,'callback_code':59,'callback_issuer':60,'body_bound':61,'json':62,'duplicate_field':63}
+historical_stage=50
+historical_http_status=0
+
+class HistoricalRejected(RuntimeError):pass
+
+def checkpoint(stage):
+    global historical_stage,historical_http_status
+    if type(stage) is not int or stage not in HISTORICAL_STAGES:raise HistoricalRejected() from None
+    historical_stage=stage;historical_http_status=0
+
+def observe_wire(wire):
+    request=wire.request
+    def observed(*args,**kwargs):
+        global historical_http_status
+        response=request(*args,**kwargs);status=response[0]
+        historical_http_status=status if type(status) is int and status in HISTORICAL_HTTP_STATUSES else 0
+        return response
+    wire.request=observed;return wire
+
+def failure_frame(error):
+    kind={C.Rejected:1,RuntimeError:2,HistoricalRejected:2,ValueError:3,KeyError:4,OSError:5,TimeoutError:6}.get(type(error),0)
+    assertion=14 if type(error) is HistoricalRejected else 0
+    if type(error) is C.Rejected and len(error.args)==1 and type(error.args[0]) is str:
+        assertion=HISTORICAL_CORE_LABELS.get(error.args[0],0)
+    return ('FAIL %d %d %d %d\n'%(historical_stage,kind,assertion,historical_http_status)).encode('ascii')
+
 def require(value):
-    if not value:raise RuntimeError('historical_runtime_rejected') from None
+    if not value:raise HistoricalRejected() from None
 def phase_bound(started,deadline):
     require(type(started) in (int,float) and type(deadline) in (int,float)
         and started<=time.monotonic()<deadline<=started+1200)
@@ -50,6 +82,7 @@ class Admin:
     def __repr__(self):return 'PrivateHistoricalAdmin[redacted]'
 
 def install_profile(deadline):
+    checkpoint(52)
     admin=Admin(deadline);realm=admin.P.REALM
     profiles=admin.call('GET',realm+'/client-policies/profiles')
     policies=admin.call('GET',realm+'/client-policies/policies')
@@ -89,6 +122,7 @@ class HistoricalPorts:
             and os.environ.get('ARMONEY_DISPOSABLE_CI')=='true' and self.wire.data['origin']==ORIGIN)
         return {'isolated':True,'actual_auth_main':True,'auth_managed':False,'provider_code_intent':False}
     def controller(self,operation,payload,deadline):
+        checkpoint({'bind':55,'observe-token':56,'outcomes':57}.get(operation,50))
         self.require_custody(deadline);require(operation in ('bind','observe-token','outcomes'))
         require(len(json.dumps(payload,separators=(',',':')).encode('ascii'))<=2048)
         original=self.wire.deadline
@@ -109,7 +143,7 @@ class HistoricalPorts:
         owner=self;recipient=self.current
         helper=load('historical_fresh_mailbox','provider-email-witness.py')
         mailbox=helper.Mailbox(recipient);self.mailboxes[recipient]=mailbox
-        browser=C.Wire(self.wire.data);browser.deadline=self.deadline
+        browser=observe_wire(C.Wire(self.wire.data));browser.deadline=self.deadline
         class EmailPorts:
             def provider_email_verified(self):
                 row=owner.admin.call('GET',owner.admin.P.REALM+'/users/'+owner.subject)
@@ -121,6 +155,7 @@ class HistoricalPorts:
                 require(method in ('GET','POST'));return browser.request(url,form=fields if method=='POST' else None)
         return EmailPorts()
     def control(self,operation,deadline):
+        checkpoint({'restart_auth':62,'change_contact':63,'unverify_contact':64,'notice_policy_disable':65,'notice_policy_restore':66,'smtp_block':67,'smtp_restore':68,'await_smtp_refusal':69}.get(operation,50))
         self.require_custody(deadline)
         if operation=='smtp_block':self.refusal_origin=self.sink.set_blocked(True)
         elif operation=='smtp_restore':self.sink.set_blocked(False)
@@ -140,6 +175,7 @@ class HistoricalPorts:
             value['policies'][0]['enabled']=operation=='notice_policy_restore';self.admin.call('PUT',path,204,value,False)
         else:raise RuntimeError('historical_control_rejected')
     def authorization(self,deadline,*,cookie=False,unselected=False):
+        checkpoint(61 if unselected else (60 if cookie else 59))
         self.require_custody(deadline);wire=self.wire
         if not cookie:wire.cookies.clear()
         verifier,challenge=C.pkce();state=secrets.token_urlsafe(32);nonce=secrets.token_urlsafe(32)
@@ -173,12 +209,14 @@ class HistoricalPorts:
 def execute(started,deadline):
     phase_bound(started,deadline)
     require(os.environ.get('CI')=='true' and os.environ.get('ARMONEY_DISPOSABLE_CI')=='true')
+    checkpoint(51)
     data=C.configuration(C.read_private('/run/armoney-rpc/acceptance.json'))
     settings=C.parse_json(C.read_private('/run/armoney-rpc/historical.json'))
     require(set(settings)=={'recipient','changed_recipient','smtp_username','smtp_password'} and settings['recipient']==data['email'])
     email=load('historical_stock_mail','provider-email-witness.py')
     smtp=load('historical_private_smtp','active-smtp-sink.py')
     witness=load('historical_frozen_assertions','historical-login-notice-witness.py')
+    checkpoint(53)
     admin=Admin(deadline);realm=admin.P.REALM
     query=realm+'/users?username='+urllib.parse.quote(data['username'],safe='')+'&exact=true'
     require(admin.call('GET',query)==[])
@@ -190,18 +228,21 @@ def execute(started,deadline):
     require(actual.get('id')==subject and actual.get('username')==data['username'] and actual.get('email')==data['email']
         and actual.get('enabled') is True and actual.get('emailVerified') is False
         and not actual.get('attributes') and not actual.get('federatedIdentities'))
+    checkpoint(54)
     admin.call('PUT',realm,204,{'smtpServer':{'host':'sandbox.smtp.mailtrap.io','port':'2525','starttls':'true','ssl':'false','auth':'true',
         'user':settings['smtp_username'],'password':settings['smtp_password'],'from':'bank@fixture.test','fromDisplayName':'ArMoney fixture'}},False)
-    wire=C.Wire(data);wire.deadline=deadline
+    wire=observe_wire(C.Wire(data));wire.deadline=deadline
     mailboxes={value:email.Mailbox(value) for value in (settings['recipient'],settings['changed_recipient'])}
     with smtp.ActiveSmtpSink('/run/armoney-rpc/smtp-sink.crt','/run/armoney-rpc/smtp-sink.key',
             settings['smtp_username'],settings['smtp_password'],tuple(mailboxes),deadline,
             {key:(lambda message,recipient=key:mailboxes[recipient].accept(message)) for key in mailboxes}) as sink:
         ports=HistoricalPorts(wire,settings,sink,mailboxes,admin,subject,deadline)
         require(ports.controller('bind',{'issuer':ORIGIN+'/sso/realms/armoney','client_id':'armoney-android','subject':subject},deadline)=={'state':'bound'})
+        checkpoint(58)
         result=witness.execute(C,wire,ports,deadline,phase_started=started,phase_seconds=1200)
         require(result['status']=='scoped_passed' and all(value=='PASS_SCOPED' for value in result['cases'].values()))
     phase_bound(started,deadline)
+    checkpoint(70)
     sys.stdout.buffer.write(b'HISTORICAL_CASES_PASSED\n');sys.stdout.buffer.flush()
     require(sys.stdin.buffer.readline(65)==b'HISTORICAL_ACK\n')
     phase_bound(started,deadline)
@@ -217,8 +258,8 @@ def main():
         if args.prepare:install_profile(args.deadline)
         else:execute(args.started,args.deadline)
         return 0
-    except Exception:
-        # Never serialize private exception messages, tokens, links or payloads.
-        sys.stdout.write('{"phase":"historical_login_notice","status":"not_verified","whole_issue_complete":false}\n')
+    except Exception as error:
+        # The duplex accepts only bounded integer failures, never private JSON/error text.
+        sys.stdout.buffer.write(failure_frame(error));sys.stdout.buffer.flush()
         return 1
 if __name__=='__main__':raise SystemExit(main())

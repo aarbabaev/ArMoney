@@ -10,6 +10,18 @@ ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('migration_runner',ROOT/'sso-service/provider/rpc-acceptance/run-acceptance.py')
 R=importlib.util.module_from_spec(spec);spec.loader.exec_module(R)
 class DuplexTests(unittest.TestCase):
+ def test_real_historical_main_failure_is_reported_without_parent_protocol_kill(self):
+  directory=ROOT/'sso-service/provider/rpc-acceptance'
+  script="import importlib.util,time;from unittest.mock import patch;from pathlib import Path;root=Path("+repr(str(directory))+");\n"
+  script+="s=importlib.util.spec_from_file_location('actual_historical',root/'historical-runtime-cases.py');h=importlib.util.module_from_spec(s);s.loader.exec_module(h);h.checkpoint(59);now=time.monotonic()\n"
+  script+="with patch.object(h.os,'environ',{'CI':'true','ARMONEY_DISPOSABLE_CI':'true'}),patch.object(h,'execute',side_effect=h.C.Rejected('id_nonce')),patch('sys.argv',['historical-runtime-cases.py','--started',str(now-1),'--deadline',str(now+2)]):\n sys.stderr.write('PRIVATE_CANARY');sys.exit(h.main())\n"
+  with self.assertRaises(R.CommandFailure) as caught:self.run_child(script,[],3)
+  value=R.closed_runtime_failure(caught.exception)
+  self.assertEqual(value['child_checkpoint'],'HISTORICAL_AUTHORIZATION');self.assertEqual(value['child_assertion'],'id_nonce')
+  self.assertEqual(value['exit_code'],1);self.assertFalse(value.get('child_forced_termination',False));self.assertNotIn('PRIVATE',repr(value))
+  for frame in (b'FAIL 999 2 110 0\n',b'FAIL 59 2 999 0\n',b'FAIL 59 2 14 999\n'):
+   self.assertIsNone(R.parse_duplex_failure(frame))
+
  def test_delivery_static_reason_preserves_actual_nonzero_and_no_private_counts(self):
   import json
   with self.assertRaises(R.CommandFailure) as caught:self.run_child("print('FAIL 30 1 80 503');sys.stderr.write('PRIVATE_CANARY');sys.exit(7)",[],3)

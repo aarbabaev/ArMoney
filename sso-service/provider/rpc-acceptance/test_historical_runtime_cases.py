@@ -9,6 +9,27 @@ spec=importlib.util.spec_from_file_location('historical_live_ports',HERE/'histor
 H=importlib.util.module_from_spec(spec);spec.loader.exec_module(H)
 
 class PortTests(unittest.TestCase):
+    def test_main_failure_is_a_bounded_integer_frame_not_private_json(self):
+        import io
+        from types import SimpleNamespace
+        output=io.BytesIO();now=time.monotonic();H.checkpoint(58)
+        with patch.object(H.os,'environ',{'CI':'true','ARMONEY_DISPOSABLE_CI':'true'}), \
+             patch.object(H,'execute',side_effect=RuntimeError('PRIVATE_CANARY')), \
+             patch('sys.argv',['historical-runtime-cases.py','--started',str(now-1),'--deadline',str(now+2)]), \
+             patch.object(H.sys,'stdout',SimpleNamespace(buffer=output)):
+            self.assertEqual(H.main(),1)
+        self.assertEqual(output.getvalue(),b'FAIL 58 2 0 0\n');self.assertLessEqual(len(output.getvalue()),64)
+    def test_wire_observer_preserves_response_and_only_closed_status(self):
+        response=(503,{'private':'header'},b'PRIVATE_CANARY')
+        wire=Mock();wire.request.return_value=response;H.checkpoint(55)
+        self.assertIs(H.observe_wire(wire).request('private-url'),response)
+        self.assertEqual(H.failure_frame(H.HistoricalRejected()),b'FAIL 55 2 14 503\n')
+        self.assertNotIn('PRIVATE',repr(H.failure_frame(RuntimeError('PRIVATE_CANARY'))))
+    def test_core_labels_are_exact_known_only_and_unknown_stays_unclassified(self):
+        H.checkpoint(59)
+        self.assertEqual(H.failure_frame(H.C.Rejected('id_nonce')),b'FAIL 59 1 50 0\n')
+        self.assertEqual(H.failure_frame(H.C.Rejected('PRIVATE_CANARY')),b'FAIL 59 1 0 0\n')
+
     def ports(self):
         ports=H.HistoricalPorts.__new__(H.HistoricalPorts)
         ports.deadline=time.monotonic()+10;ports.wire=Mock();ports.wire.data={'origin':H.ORIGIN,'controller_key':'synthetic-control'}
