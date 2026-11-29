@@ -1,0 +1,142 @@
+# Replicated runtime configuration
+
+This opt-in source transforms the operator's **complete selected and resolved**
+Compose model. It does not deploy containers, promote databases, seed funds, or
+establish acceptance of #34. Keep the original project name and owning database
+volumes. Same-host process replication does not provide PostgreSQL or host HA.
+
+Run `docker compose` with the exact existing overlay selection and external env
+files, then save `config --format json` directly into a private external file.
+That file contains resolved secrets: never print it, commit it, upload it as a
+CI artifact, or put it in the checkout. No `extends` chain or partial secondary
+environment is used. The renderer clones each selected application's full model,
+including managed authority, projection, Kafka principal, worker fencing,
+network, health and feature configuration. Unsupported fixed container names,
+network modes, preexisting replicas and application named data volumes fail
+closed pending review. Databases, Kafka resources and data volumes are retained.
+
+Generate new RPC material with
+`infra/replicated-runtime/generate-rpc-credentials.sh /absolute/external/new-rpc`.
+This separate Linux/OpenSSL/JDK offline generator creates fourteen replica leaf
+keys and a singleton SSO key under a new CA. Primary certificates also contain
+original compatibility DNS SANs. The old eight-role generator is unchanged.
+Generate dedicated admission credentials with
+`infra/replicated-runtime/generate-quota-credentials.sh /absolute/external/new-quota`;
+its CA, server key, four client keys, ACL passwords and owner HMAC are independent
+of RPC, purpose and history-cache secrets. Keep both `ca/` directories offline;
+mount only individual intended runtime files, read-only. A TLS SAN does not bind
+an authenticated Redis username; possession of both independent credentials is
+required. Redis ACL EVALSHA permission cannot restrict execution to one SHA.
+
+The generators create private files, not a finished runtime permission grant.
+Provision each exact reader without group/world exposure. Observed Java image
+UID is 999, SSO UID 1000/GID 0 and .NET UID 1654; the selected Saga services may
+override their UID to 1000:1000. Inspect actual candidate containers and prove
+read access under the effective UID before deployment; these observations are
+not candidate proof. Do not mount a parent secret directory or chmod secrets
+world-readable. The supplied quota container uses UID/GID 999:999; verify the
+selected image's actual process and file readability as part of acceptance.
+
+Supply a protected external JSON file with exactly `forward1`, `callback1`,
+`forward2`, `callback2`, each a distinct independently generated secret of at
+least 32 characters and different from every existing configuration secret.
+The renderer reads the new RPC store passwords from its protected `secrets/`
+files and replaces the selected stores and passwords together.
+
+Invoke `scripts/render-replicated-runtime.py` with `--input`, `--output`,
+`--credentials`, `--pair-keys`, `--source-revision` (40 hexadecimal characters),
+`--quota-credentials`, and `--edge-variant`. The variant must match the operator's selected default,
+web, migration, or web-migration ingress. The output must be new and outside the
+checkout in an existing protected directory. Symlinks and Windows reparse
+ancestors are refused. Unix input paths require no group/other access. Windows
+requires an already protected DACL allowing only the current principal, SYSTEM
+and Administrators; filesystem mode bits alone are not an ACL guarantee. The
+renderer never creates an unprotected parent, overwrites a file or prints its
+configuration. Capture selected overlay paths and their hashes separately in
+private custody evidence. Labels record the supplied source SHA and input model
+SHA-256; a supplied SHA alone does not attest to clean source or image contents.
+The orchestrator must record the actual source/dirty manifest and candidate image
+IDs before claiming revision custody.
+
+The original primary service names remain stable dependency targets. Existing
+explicit primary bank aliases are preserved and deduplicated; only the new b
+alias is assigned to each secondary. Explicit aliases on other networks also
+remain primary-only and are removed from the secondary clone. Custom pinned
+DNS names still require matching exact certificate SANs; preserving an alias
+does not prove TLS identity coverage. Explicit
+aliases advertise gateway-g1/gateway-g2 and auth/user/wallet/payment/ledger a/b
+replicas. Ordinary configured core clients use two-target plural lists. Purpose
+Auth/User singleton targets remain unchanged. Auth-a runs primary background
+workers; auth-b does not promote or start primary-only workers. Both retain the
+same owning database and authority dependencies. Payment/Ledger replicas retain
+the existing same owning Kafka application principal and worker configuration;
+this does not itself prove concurrent consumer correctness.
+
+Gateway-g1 is permanently paired with assistant-a and gateway-g2 with assistant-b,
+with distinct purpose credentials and fixed callback targets. Assistants share
+the existing policy-index database only. Capabilities, grounding and bearer
+material stay process-local. A lost origin ends its turn closed. Gateway public
+host ports are removed so public ingress flows through the selected edge.
+The four copied edge variants retain existing SSO/migration private filters,
+select both Gateways, check readiness with a one-second timeout every two
+seconds and have zero redispatch budget. Gateway upstream HTTP keepalive is off
+to avoid transparent connection replay. Existing non-Gateway routes are retained.
+
+`compose.quota.yaml` and `redis.conf` describe the dedicated quota server source:
+pinned Redis, private internal network, no host port/persistence, 32 MiB
+noeviction, 128 MiB container memory, nonroot read-only process, and mandatory
+client mTLS. The fragment intentionally contains no credential values. The external renderer wires the frozen Gateway quota environment, individual
+PKCS12/password/HMAC mounts and dedicated server mounts. Generated ACLs separate
+g1/g2, initializer and observer. The trusted initializer may load scripts and
+EVALSHA; it cannot be constrained to a particular SHA by Redis ACLs. Gateway
+credentials cannot load scripts. The separately reviewed `initialize.lua`
+atomically requires DB0 empty and all three fixed keys absent, uses Redis TIME,
+creates only meta/state and leaves owners absent. Concurrent initialization
+cannot reset existing state; partial failures leave state that fails closed.
+The initializer must load provenance-verified gate and initializer bytes, verify
+the returned SHA1 values, invoke the initializer with an independent 16-byte
+hex boot ID and gate SHA1, and complete before either Gateway starts. The implemented operator helper `infra/replicated-runtime/bootstrap-quota.py`
+uses fixed `redis-quota:6379`, TLS 1.3, CA and exact SAN verification, and the
+dedicated initializer identity. Before connecting, it verifies reviewed SHA-256
+values for both bounded scripts; SCRIPT LOAD replies must match their SHA1.
+DNS, connect, TLS and commands share a five-second caller deadline and one
+attempt. Its single daemon DNS resolver may outlive the wait; physical OS DNS
+cancellation is not promised. Never put the password in arguments or logs.
+
+In the private quota network, mount the reviewed helper read-only at
+`/opt/armoney/bootstrap-quota.py`, individual `gate.lua` and `initialize.lua` at
+`/run/quota-scripts/`, and only initializer `ca.crt`, `certificate.crt`, `key.pem`
+and `password` at `/run/quota-init/`. Never mount signing keys or parent secret
+directories. Use the verified immutable Python image and a UID proven able to
+read these private files:
+
+```sh
+python -B /opt/armoney/bootstrap-quota.py --mode bootstrap \
+  --gate-sha256 "$REVIEWED_GATE_SHA256" --init-sha256 "$REVIEWED_INIT_SHA256" \
+  --boot-id "$INDEPENDENT_RANDOM_32_HEX_BOOT_ID"
+```
+
+These arguments are non-secret provenance/boot values; hashes must come from
+the reviewed source artifact. `initialized_quarantined` does not assert readiness.
+For NOSCRIPT only, use `--mode restore-gate` with the same two hashes and no boot
+ID. It requires existing metadata protocol/gate SHA to match, loads only that
+gate artifact, and never executes INIT, updates counters or repairs state. A lost
+reply is unknown; do not automatically retry INIT. Inspect state through the
+reviewed operator procedure.
+
+The helper and offline TLS/provenance regressions are implemented. Actual Redis
+initialization, concurrent callers, partial/OOM faults, mounted UID access and
+startup orchestration remain integration work. A fragment alone is not a
+deployable admission service.
+
+Request-side initialization, FLUSH/reset,
+local fallback and automatic business retries are prohibited. Initialization
+must refuse partial state and quarantine a fresh empty state until the next
+strict Redis minute; NOSCRIPT restoration must not alter counters.
+
+Run `python -B scripts/test-replicated-runtime-config.py` for offline cloning,
+parity, pairing and ingress-filter regressions. These tests do not establish
+Caddy adapter validity, effective UID reads, quota script/ACL behavior, runtime
+health/failover, primary isolation, concurrent real financial recovery or bounded
+drain. Actual disposable acceptance and independent security/financial review,
+required exact-head CI and verified deployment remain completion gates.

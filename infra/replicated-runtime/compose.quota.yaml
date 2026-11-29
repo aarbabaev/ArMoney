@@ -1,0 +1,18 @@
+# Source fragment only: rendered credentials and exact gateway environment are
+# added by the reviewed external renderer; do not use with history-cache data.
+services:
+  redis-quota:
+    image: redis:8.10.3-alpine@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3
+    user: '999:999'
+    command: [redis-server, /run/quota/redis.conf]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 128m
+    networks: [quota-admission]
+    # Individual read-only bind mounts are supplied in the external model.
+    # No published ports and no persistence volume.
+networks:
+  quota-admission:
+    internal: true
