@@ -17,6 +17,11 @@ N=importlib.util.module_from_spec(spec);spec.loader.exec_module(N)
 OPENSSL=shutil.which('openssl') or (r'C:\Program Files\Git\usr\bin\openssl.exe' if Path(r'C:\Program Files\Git\usr\bin\openssl.exe').is_file() else None)
 
 class EvidenceTests(unittest.TestCase):
+    def test_real_witness_rejection_has_only_a_fixed_code(self):
+        with self.assertRaises(N.NoticeRejected) as caught:N.evidence({'PRIVATE_SENTINEL':'private recipient'})
+        self.assertEqual(caught.exception.code,2)
+        self.assertEqual(str(caught.exception),'Login notice assertion rejected')
+        self.assertNotIn('PRIVATE_SENTINEL',repr(caught.exception))
     def test_provider_only_requires_one_fixed_recipient_and_callback(self):
         arguments=('unused','unused','synthetic-user','synthetic-password','fixture@example.test',time.monotonic()+2)
         for options in ({'provider_only':True},
@@ -71,6 +76,35 @@ class ProtocolTests(unittest.TestCase):
                 self.assertEqual(client.send_message(message),{})
             self.assertEqual(sink.snapshot(),{'accepted':1,'failed':False})
             self.assertNotIn('synthetic-password',repr(sink))
+    def valid_notice(self):
+        message=EmailMessage();message['From']='bank@example.test';message['To']='fixture@example.test';message['Subject']='ArMoney successful sign-in'
+        message.set_content('ArMoney successful sign-in at 2030-01-01T00:00:00Z (UTC).')
+        message.add_alternative('<html>ArMoney successful sign-in at 2030-01-01T00:00:00Z (UTC).</html>',subtype='html')
+        return message
+    def await_connection_close(self,sink):
+        for _ in range(100):
+            if sink.active is None:return
+            time.sleep(.01)
+        self.fail('Bounded SMTP connection did not close')
+    def test_data_250_then_socket_close_without_quit_is_normal(self):
+        with self.sink() as sink:
+            client=self.client(sink.port);client.starttls(context=ssl.create_default_context(cafile=str(self.cert)))
+            client.login('synthetic-user','synthetic-password');self.assertEqual(client.send_message(self.valid_notice()),{})
+            client.close()  # Production sender closes its owned raw socket before transport.close().
+            self.await_connection_close(sink)
+            self.assertEqual(sink.snapshot(),{'accepted':1,'failed':False})
+    def test_eof_before_completed_data_or_during_new_envelope_remains_failure(self):
+        for stage in ('AUTH_ONLY','MAIL','RCPT','PARTIAL_DATA','AFTER_GOOD_MAIL'):
+            with self.subTest(stage=stage),self.sink() as sink:
+                client=self.client(sink.port);client.starttls(context=ssl.create_default_context(cafile=str(self.cert)))
+                client.login('synthetic-user','synthetic-password')
+                if stage=='AFTER_GOOD_MAIL':self.assertEqual(client.send_message(self.valid_notice()),{})
+                if stage!='AUTH_ONLY':self.assertEqual(client.mail('bank@example.test')[0],250)
+                if stage in ('RCPT','PARTIAL_DATA'):self.assertEqual(client.rcpt('fixture@example.test')[0],250)
+                if stage=='PARTIAL_DATA':
+                    self.assertEqual(client.docmd('DATA')[0],354);client.send(b'incomplete body\r\n')
+                client.close();self.await_connection_close(sink)
+                self.assertEqual(sink.snapshot(),{'accepted':1 if stage=='AFTER_GOOD_MAIL' else 0,'failed':True})
     def test_provider_mailbox_ack_cannot_satisfy_login_notice_count(self):
         spec=importlib.util.spec_from_file_location('provider_mailbox',HERE/'provider-email-witness.py')
         provider=importlib.util.module_from_spec(spec);spec.loader.exec_module(provider)

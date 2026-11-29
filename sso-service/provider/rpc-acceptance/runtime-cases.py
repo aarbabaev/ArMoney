@@ -20,13 +20,16 @@ CHILD_CHECKPOINTS={0:'ADMISSION',1:'CONFIGURATION',2:'SMTP_SETUP',3:'HISTORICAL_
     9:'BASELINE_CASES',10:'NOTICE_CASES',11:'ORDINARY_SESSION',12:'MIGRATION_DELIVERY',13:'PROVIDER_SETUP',
     14:'PROVIDER_EMAIL',15:'MIGRATION_DECISION',16:'PURPOSE_READBACK',17:'PURPOSE_OUTAGE',18:'COMPLETE'}
 CHILD_CLASSES={0:'UNKNOWN',1:'CONTRACT_REJECTED',2:'RUNTIME_ERROR',3:'VALUE_ERROR',4:'KEY_ERROR',5:'OS_ERROR',6:'TIMEOUT_ERROR',
-    7:'TLS_CA_KEY_USAGE_MISSING',8:'TLS_CERTIFICATE_ERROR'}
+    7:'TLS_CA_KEY_USAGE_MISSING',8:'TLS_CERTIFICATE_ERROR',9:'NOTICE_REJECTED'}
 CHILD_ASSERTIONS={0:'UNCLASSIFIED',1:'custody',2:'rpc_control_key',3:'original_fixture_deadline',4:'transport',
     5:'response_bound',6:'controller_status',7:'controller_schema',8:'client_redirect',9:'missing_form',
     10:'contract',11:'historical_response_bound',12:'historical_public_route',13:'migration_custody'}
+NOTICE_ASSERTION_CODES={21: 'NOTICE_SMTP_PROTOCOL', 22: 'NOTICE_EVIDENCE_SCHEMA', 23: 'NOTICE_EVIDENCE_COUNTS', 24: 'NOTICE_EVIDENCE_BINDING', 25: 'NOTICE_DEADLINE', 26: 'NOTICE_SINK_HEALTHY', 27: 'NOTICE_FIRST_EXCHANGE', 28: 'NOTICE_SESSION_SCHEMA', 29: 'NOTICE_FIRST_DELTA', 30: 'NOTICE_SESSION_VALIDATION', 31: 'NOTICE_STABLE_COUNTS', 32: 'NOTICE_REPLAY_EXCLUSION', 33: 'NOTICE_FAILED_PASSWORD', 34: 'NOTICE_CODE_REUSE', 35: 'NOTICE_REFRESH_PRESENT', 36: 'NOTICE_REFRESH_EXCLUSION', 37: 'NOTICE_LEGACY_LOGIN', 38: 'NOTICE_LEGACY_REGISTER', 39: 'NOTICE_CONCURRENT_EXCHANGE', 40: 'NOTICE_CONCURRENT_DELTA', 41: 'NOTICE_FINAL_SESSION'}
+CHILD_ASSERTIONS.update(NOTICE_ASSERTION_CODES)
 CHILD_HTTP_STATUSES={0,200,201,202,204,302,303,400,401,403,404,409,415,422,429,500,502,503,504}
 child_checkpoint=0
 child_http_status=0
+notice_rejection_type=None
 
 def checkpoint(value):
     global child_checkpoint,child_http_status
@@ -37,6 +40,8 @@ def failure_frame(error):
     # Exact known types only. Never inspect arbitrary message/cause/toString.
     kinds={C.Rejected:1,RuntimeError:2,ValueError:3,KeyError:4,OSError:5,TimeoutError:6}
     kind=kinds.get(type(error),0);assertion=0
+    if notice_rejection_type is not None and type(error) is notice_rejection_type:
+        if type(error.code) is int and 20+error.code in NOTICE_ASSERTION_CODES:kind=9;assertion=20+error.code
     reason=error.reason if type(error) is urllib.error.URLError else error
     if type(reason) is ssl.SSLCertVerificationError:
         kind=7 if getattr(reason,'verify_code',None)==92 else 8
@@ -273,11 +278,13 @@ class NoticePorts:
 
 
 def execute_phased(data,key,original_deadline):
+    global notice_rejection_type
     checkpoint(2)
     deadline=min(time.monotonic()+900,original_deadline)
     C.require(time.monotonic()<deadline,'original_fixture_deadline')
     spec=importlib.util.spec_from_file_location('genuine_login_notice',HERE/'login-notice-witness.py')
     notice=importlib.util.module_from_spec(spec);spec.loader.exec_module(notice)
+    notice_rejection_type=notice.NoticeRejected
     credentials=C.parse_json(C.read_private('/run/armoney-rpc/login-notice.json'))
     C.require(type(credentials) is dict and set(credentials)=={'smtp_username','smtp_password'},'notice_private_schema')
     email_spec=importlib.util.spec_from_file_location('stock_provider_email',HERE/'provider-email-witness.py')

@@ -215,12 +215,14 @@ both sites; only the fixture site exposes authenticated test controllers. CA
 private material is never mounted. The normal renderer, its fifteen-role PKI
 and production edge variants do not select this fixture profile.
 
-The Full profile's three Gradle-based technical roles cover the pinned image's
-inherited `/home/gradle/.gradle` volume with a fresh private 8 MiB tmpfs. The
-admission check requires the exact declared image volume and exact UID/GID 1000,
-mode 0700 and restrictive mount options; unknown inherited volumes remain an
-error. This prevents an unmodelled anonymous cache volume without changing
-application images or persistent banking resources.
+The Full profile's two Gradle-based drivers, `sso-auth-peer` and `rpc-probe`,
+cover the pinned image's inherited `/home/gradle/.gradle` volume with a fresh
+private 8 MiB tmpfs. Admission requires the exact declared image volume and
+UID/GID 1000, mode 0700 and restrictive mount options. The separately built
+`production-controller` uses the pinned JRE and must declare no image volumes
+or Gradle cache cover. Unknown inherited volumes remain an error. These checks
+prevent unmodelled anonymous volumes without changing application images or
+persistent banking resources.
 
 The disposable probe installs Git from signature-checked default Alpine package
 repositories during image build only. Its base images are pinned, but the APK

@@ -10,6 +10,17 @@ ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('migration_runner',ROOT/'sso-service/provider/rpc-acceptance/run-acceptance.py')
 R=importlib.util.module_from_spec(spec);spec.loader.exec_module(R)
 class DuplexTests(unittest.TestCase):
+ def test_actual_notice_witness_failure_propagates_without_private_values(self):
+  directory=ROOT/'sso-service/provider/rpc-acceptance'
+  script="import importlib.util;from pathlib import Path;root=Path("+repr(str(directory))+");\n"
+  script+="def load(name,file):\n s=importlib.util.spec_from_file_location(name,root/file);m=importlib.util.module_from_spec(s);s.loader.exec_module(m);return m\n"
+  script+="r=load('actual_runtime','runtime-cases.py');n=load('actual_notice','login-notice-witness.py');r.notice_rejection_type=n.NoticeRejected;r.checkpoint(10)\n"
+  script+="try:n.evidence({'PRIVATE_SENTINEL':'private recipient'})\nexcept n.NoticeRejected as error:\n sys.stderr.write('PRIVATE_STDERR');sys.stdout.buffer.write(r.failure_frame(error));sys.stdout.buffer.flush();sys.exit(7)\n"
+  with self.assertRaises(R.CommandFailure) as caught:self.run_child(script,[],3)
+  value=R.closed_runtime_failure(caught.exception)
+  self.assertEqual(value['child_checkpoint'],'NOTICE_CASES');self.assertEqual(value['child_exception_class'],'NOTICE_REJECTED')
+  self.assertEqual(value['child_assertion'],'NOTICE_EVIDENCE_SCHEMA');self.assertEqual(value['exit_code'],7)
+  self.assertNotIn('PRIVATE',repr(value));self.cleanup.assert_called_once()
  def runner(self):
   value=R.Runner.__new__(R.Runner);value.manual=None;value.data={};value.environment=dict(os.environ);return value
  def run_child(self,script,exchanges,timeout=2,cleanup_error=None):

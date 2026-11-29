@@ -9,6 +9,14 @@ ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('migration_runtime',ROOT/'sso-service/provider/rpc-acceptance/runtime-cases.py')
 R=importlib.util.module_from_spec(spec);spec.loader.exec_module(R)
 class PortsTests(unittest.TestCase):
+ def test_real_notice_witness_rejection_uses_closed_typed_code(self):
+  spec=importlib.util.spec_from_file_location('real_notice_witness',ROOT/'sso-service/provider/rpc-acceptance/login-notice-witness.py')
+  notice=importlib.util.module_from_spec(spec);spec.loader.exec_module(notice)
+  R.checkpoint(10)
+  with patch.object(R,'notice_rejection_type',notice.NoticeRejected):
+   with self.assertRaises(notice.NoticeRejected) as caught:notice.evidence({'PRIVATE_SENTINEL':'private contact'})
+   self.assertEqual(R.failure_frame(caught.exception),b'FAIL 10 9 22 0\n')
+  for code,label in notice.NOTICE_ASSERTIONS.items():self.assertEqual(R.NOTICE_ASSERTION_CODES[20+code],label)
  def test_closed_failure_frame_never_formats_private_exception_text(self):
   class PrivateFailure(Exception):
    def __str__(self):raise AssertionError('private exception must not be formatted')

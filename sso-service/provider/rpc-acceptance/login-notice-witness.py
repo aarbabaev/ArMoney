@@ -18,8 +18,20 @@ from concurrent.futures import ThreadPoolExecutor
 HOST='sandbox.smtp.mailtrap.io'
 
 
-def require(value):
-    if not value: raise RuntimeError('login_notice_witness_rejected') from None
+NOTICE_ASSERTIONS={1:'NOTICE_SMTP_PROTOCOL',2:'NOTICE_EVIDENCE_SCHEMA',3:'NOTICE_EVIDENCE_COUNTS',4:'NOTICE_EVIDENCE_BINDING',
+    5:'NOTICE_DEADLINE',6:'NOTICE_SINK_HEALTHY',7:'NOTICE_FIRST_EXCHANGE',8:'NOTICE_SESSION_SCHEMA',9:'NOTICE_FIRST_DELTA',
+    10:'NOTICE_SESSION_VALIDATION',11:'NOTICE_STABLE_COUNTS',12:'NOTICE_REPLAY_EXCLUSION',13:'NOTICE_FAILED_PASSWORD',
+    14:'NOTICE_CODE_REUSE',15:'NOTICE_REFRESH_PRESENT',16:'NOTICE_REFRESH_EXCLUSION',17:'NOTICE_LEGACY_LOGIN',
+    18:'NOTICE_LEGACY_REGISTER',19:'NOTICE_CONCURRENT_EXCHANGE',20:'NOTICE_CONCURRENT_DELTA',21:'NOTICE_FINAL_SESSION'}
+
+class NoticeRejected(RuntimeError):
+    def __init__(self,code):
+        if type(code) is not int or code not in NOTICE_ASSERTIONS:raise ValueError('notice_assertion_code_rejected') from None
+        self.code=code
+        super().__init__('Login notice assertion rejected')
+
+def require(value,code=1):
+    if not value:raise NoticeRejected(code) from None
 
 
 class SmtpSink:
@@ -60,15 +72,19 @@ class SmtpSink:
             finally:
                 if self.active is not None:self.active.close();self.active=None
     def _conversation(self,connection):
-        stream=connection.makefile('rwb',buffering=0);secure=False;authenticated=False;envelope=False;recipient=False
+        stream=connection.makefile('rwb',buffering=0);secure=False;authenticated=False;envelope=False;recipient=False;completed_transaction=False
         def send(text):stream.write((text+'\r\n').encode('ascii'))
-        def line():
-            value=stream.readline(8193);require(0<len(value)<=8192 and value.endswith(b'\r\n'));return value[:-2]
+        def line(allow_eof=False):
+            value=stream.readline(8193)
+            if value==b'' and allow_eof:return None
+            require(0<len(value)<=8192 and value.endswith(b'\r\n'));return value[:-2]
         send('220 private fixture ESMTP')
         try:
             for _ in range(40):
                 require(time.monotonic()<self.deadline)
-                command=line();verb=command.split(b' ',1)[0].upper()
+                command=line(secure and authenticated and completed_transaction and not envelope)
+                if command is None:return
+                verb=command.split(b' ',1)[0].upper()
                 if verb in (b'EHLO',b'HELO'):
                     send('250-private fixture');send('250 AUTH LOGIN PLAIN' if secure else '250 STARTTLS')
                 elif command.upper()==b'STARTTLS':
@@ -89,7 +105,7 @@ class SmtpSink:
                         pieces=raw.split(b'\0');require(len(pieces)==3 and pieces[0]==b'' and pieces[1]==self.username.encode() and pieces[2]==self.password.encode())
                     else:raise RuntimeError('login_notice_witness_rejected')
                     authenticated=True;send('235 Authentication successful')
-                elif verb==b'MAIL':require(secure and authenticated and not envelope);envelope=True;send('250 Sender accepted')
+                elif verb==b'MAIL':require(secure and authenticated and not envelope);completed_transaction=False;envelope=True;send('250 Sender accepted')
                 elif verb==b'RCPT':
                     require(envelope and not recipient)
                     address=command[8:].decode('ascii')
@@ -108,7 +124,7 @@ class SmtpSink:
                         require(self.provider_accepted<4)
                         # The trusted callback validates exact fixture issuer/action URL before ACK.
                         self.provider_mailbox(message);self.provider_accepted+=1
-                        send('250 Message accepted');envelope=False;recipient=False;continue
+                        send('250 Message accepted');envelope=False;recipient=False;completed_transaction=True;continue
                     require(message['To']==self.recipient and message.is_multipart())
                     require(message['Subject']=='ArMoney successful sign-in')
                     text=message.get_body(preferencelist=('plain',));html=message.get_body(preferencelist=('html',))
@@ -118,7 +134,7 @@ class SmtpSink:
                     stamp=re.search(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d+)?Z',plain)
                     require(stamp is not None and stamp.group(0) in markup and self.password not in plain and self.password not in markup)
                     with self.lock:require(len(self.messages)<64);self.messages.append(True)
-                    send('250 Message accepted');envelope=False;recipient=False
+                    send('250 Message accepted');envelope=False;recipient=False;completed_transaction=True
                 elif verb==b'RSET':envelope=False;recipient=False;send('250 Reset')
                 elif verb==b'QUIT':send('221 Goodbye');return
                 else:raise RuntimeError('login_notice_witness_rejected')
@@ -133,9 +149,9 @@ class SmtpSink:
 
 
 def evidence(value):
-    require(type(value) is dict and set(value)=={'intent_count','sent_count','pending_count','trusted_event_count'})
-    require(all(type(count) is int and 0<=count<=64 for count in value.values()))
-    require(value['sent_count']<=value['intent_count'] and value['pending_count']<=value['intent_count'] and value['trusted_event_count']==value['intent_count'])
+    require(type(value) is dict and set(value)=={'intent_count','sent_count','pending_count','trusted_event_count'},2)
+    require(all(type(count) is int and 0<=count<=64 for count in value.values()),3)
+    require(value['sent_count']<=value['intent_count'] and value['pending_count']<=value['intent_count'] and value['trusted_event_count']==value['intent_count'],4)
     return dict(value)
 
 
@@ -144,34 +160,34 @@ def execute(core, wire, ports, sink, deadline):
     ports.snapshot(deadline) returns counts from fixed-owner Auth outbox/proof rows.
     No timestamp/provider authority is supplied by this witness or synthesized in SQL.
     """
-    def bounded():require(time.monotonic()<deadline)
+    def bounded():require(time.monotonic()<deadline,5)
     def snapshot():bounded();return evidence(ports.snapshot(deadline))
-    def stable(before):require(snapshot()==before)
+    def stable(before):require(snapshot()==before,11)
     def exchange(token):return wire.request(wire.data['gateway_origin']+'/v1/auth/sso',document={'access_token':token})
     def settle():
         while True:
-            state=snapshot();require(not sink.snapshot()['failed'])
+            state=snapshot();require(not sink.snapshot()['failed'],6)
             if state['pending_count']==0:return state
             bounded();time.sleep(.1)
     before=settle();accepted=sink.snapshot()['accepted']
     form,nonce=core.fresh_code(wire);tokens=core.token_response(wire,form,nonce)
     core.proof(core.introspect(wire,tokens['access_token']),True)
-    status,_,raw=exchange(tokens['access_token']);require(status==200)
-    session=core.parse_json(raw);require(type(session.get('access_token')) is str and re.fullmatch(r'[A-Za-z0-9_-]{43}',session['access_token']))
-    after=settle();require(after['intent_count']==before['intent_count']+1 and after['sent_count']==before['sent_count']+1 and sink.snapshot()['accepted']==accepted+1)
-    require(wire.request(wire.data['gateway_origin']+'/v1/auth/me',headers={'Authorization':'Bearer '+session['access_token']})[0]==200);stable(after)
-    require(exchange(tokens['access_token'])[0]==401);stable(after)
+    status,_,raw=exchange(tokens['access_token']);require(status==200,7)
+    session=core.parse_json(raw);require(type(session.get('access_token')) is str and re.fullmatch(r'[A-Za-z0-9_-]{43}',session['access_token']),8)
+    after=settle();require(after['intent_count']==before['intent_count']+1 and after['sent_count']==before['sent_count']+1 and sink.snapshot()['accepted']==accepted+1,9)
+    require(wire.request(wire.data['gateway_origin']+'/v1/auth/me',headers={'Authorization':'Bearer '+session['access_token']})[0]==200,10);stable(after)
+    require(exchange(tokens['access_token'])[0]==401,12);stable(after)
     wire.cookies.clear();failed_page,_,_,_=core.authorize(wire)
     failed=core.submit(wire,failed_page,'kc-form-login',{'username':wire.data['username'],'password':'synthetic-wrong-password-never-accepted'})
-    require(failed[0]==200 and 'Location' not in failed[1]);stable(after)
-    require(wire.request(wire.data['origin']+'/sso/realms/armoney/protocol/openid-connect/token',form=form)[0]==400);stable(after)
-    require(type(tokens.get('refresh_token')) is str)
+    require(failed[0]==200 and 'Location' not in failed[1],13);stable(after)
+    require(wire.request(wire.data['origin']+'/sso/realms/armoney/protocol/openid-connect/token',form=form)[0]==400,14);stable(after)
+    require(type(tokens.get('refresh_token')) is str,15)
     refreshed=core.token_response(wire,{'grant_type':'refresh_token','client_id':core.CLIENT,'refresh_token':tokens['refresh_token']})
     core.proof(core.introspect(wire,refreshed['access_token']),False)
-    require(exchange(refreshed['access_token'])[0]==401);stable(after)
+    require(exchange(refreshed['access_token'])[0]==401,16);stable(after)
     for path,body in (('/v1/auth/login',{'email':wire.data['email'],'password':wire.data['password']}),
                       ('/v1/auth/register',{'email':wire.data['email'],'password':wire.data['password'],'phone_number':wire.data['username']})):
-        require(wire.request(wire.data['gateway_origin']+path,document=body)[0]==401);stable(after)
+        require(wire.request(wire.data['gateway_origin']+path,document=body)[0]==401,17 if path.endswith('/login') else 18);stable(after)
     form,nonce=core.fresh_code(wire);tokens=core.token_response(wire,form,nonce)
     core.proof(core.introspect(wire,tokens['access_token']),True)
     # Independent HTTP clients avoid sharing the browser cookie jar across threads.
@@ -181,7 +197,7 @@ def execute(core, wire, ports, sink, deadline):
     with ThreadPoolExecutor(max_workers=2) as executor:
         futures=[executor.submit(concurrent_exchange,i) for i in range(2)]
         statuses=[future.result(timeout=max(.1,deadline-time.monotonic())) for future in futures]
-    require(sorted(statuses)==[200,401])
-    final=settle();require(final['intent_count']==after['intent_count']+1 and final['sent_count']==after['sent_count']+1 and sink.snapshot()['accepted']==accepted+2)
-    require(wire.request(wire.data['gateway_origin']+'/v1/auth/me',headers={'Authorization':'Bearer '+session['access_token']})[0]==200)
+    require(sorted(statuses)==[200,401],19)
+    final=settle();require(final['intent_count']==after['intent_count']+1 and final['sent_count']==after['sent_count']+1 and sink.snapshot()['accepted']==accepted+2,20)
+    require(wire.request(wire.data['gateway_origin']+'/v1/auth/me',headers={'Authorization':'Bearer '+session['access_token']})[0]==200,21)
     return ['genuine_login_notice_starttls','login_notice_refresh_replay_exclusion','login_notice_concurrent_event_dedup','managed_cutover_legacy_admission_denied']
