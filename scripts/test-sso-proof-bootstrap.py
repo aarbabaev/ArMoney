@@ -1,5 +1,9 @@
 """PowerShell bootstrap guards; no Docker or builds. Requires PowerShell 7 host."""
 from pathlib import Path
+import hashlib
+import tempfile
+import tarfile
+import io
 import base64
 import shutil
 import os
@@ -30,6 +34,38 @@ class BootstrapTests(unittest.TestCase):
 
     def test_missing_reports_do_not_skip_owned_cleanup(self):
         self.powershell("$t=$null;$e=$null;$ast=[System.Management.Automation.Language.Parser]::ParseFile('" + str(SCRIPT) + "',[ref]$t,[ref]$e);foreach($name in @('Set-ProofPhase','Capture-ProofInventory','Invoke-ProofCleanup')){$fn=$ast.Find({param($n)$n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true);Invoke-Expression $fn.Extent.Text};$Project='armoney-sso-proof-'+('b'*32);$proofDaemon='a'*64;$proofRunner='c'*64;$proofOutput=[IO.Path]::GetTempPath();$proofResources=@{};$proofCleanupErrors=[Collections.Generic.List[string]]::new();$calls=[Collections.Generic.List[string]]::new();function Read-ProofRows {param($Kind) if($Kind -eq 'container'){foreach($role in @('daemon','runner')){@{Id=$(if($role -eq 'daemon'){'a'*64}else{'c'*64});Name=\"/${Project}-${role}-1\";Config=@{Labels=@{'com.docker.compose.service'=$role;'io.armoney.sso-proof'=$Project}}}}}};function Invoke-ProofDocker {param($Arguments,$Seconds,[switch]$Cleanup)$calls.Add(($Arguments -join ' '));if($Arguments[0] -eq 'cp'){throw 'reports'}};Invoke-ProofCleanup;if($proofCleanupErrors -notcontains 'REPORTS_UNAVAILABLE'){throw 'hidden'};if($calls -notcontains ('rm '+('a'*64)) -or $calls -notcontains ('rm '+('c'*64))){throw 'cleanup skipped'}")
+
+
+@unittest.skipUnless(os.name == 'posix' and Path('/mnt/c/Program Files/Git/cmd/git.exe').is_file(),
+                     'Windows Git plus Linux Git required for cross-platform archive evidence')
+class CanonicalArchiveTests(unittest.TestCase):
+    def test_windows_and_linux_archives_ignore_host_line_ending_defaults(self):
+        # Shared synthetic fixture only; never changes source repository configuration.
+        with tempfile.TemporaryDirectory(prefix='sso-archive-', dir='/mnt/d/ArMoneyWork') as directory:
+            root = Path(directory)
+            def git(*args):
+                return subprocess.check_output(['git', '-C', str(root), *args], stderr=subprocess.DEVNULL)
+            git('init', '-q')
+            git('config', 'user.name', 'Synthetic archive fixture')
+            git('config', 'user.email', 'fixture@example.invalid')
+            git('config', 'core.autocrlf', 'false')
+            (root / 'pins.properties').write_bytes(b'pin=synthetic\nnext=public\n')
+            git('add', 'pins.properties')
+            git('commit', '-qm', 'Synthetic fixture')
+            git('config', 'core.autocrlf', 'true')
+            git('config', 'core.eol', 'crlf')
+            windows_root = subprocess.check_output(['wslpath', '-w', str(root)], text=True).strip()
+            args = ['-c', 'core.autocrlf=false', '-c', 'core.eol=lf', 'archive', '--format=tar', 'HEAD']
+            linux = git(*args)
+            windows = subprocess.check_output(['/mnt/c/Program Files/Git/cmd/git.exe', '-C', windows_root, *args])
+            self.assertEqual(hashlib.sha256(linux).hexdigest(), hashlib.sha256(windows).hexdigest())
+            with tarfile.open(fileobj=io.BytesIO(windows)) as archive:
+                self.assertEqual(archive.extractfile('pins.properties').read(), b'pin=synthetic\nnext=public\n')
+            # The hostile settings remain unchanged; the command owns canonicalization.
+            self.assertEqual(git('config', 'core.autocrlf').strip(), b'true')
+            self.assertEqual(git('config', 'core.eol').strip(), b'crlf')
+            source = (ROOT / 'infra/local-ci/Start-SsoProof.ps1').read_text()
+            self.assertIn('git -c core.autocrlf=false -c core.eol=lf -C $proofRoot archive --format=tar', source)
 
 
 if __name__ == '__main__':

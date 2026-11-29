@@ -119,7 +119,7 @@ def parse_manifest(path):
 
 
 def current_source():
-    """Exact custody definition: clean worktree, HEAD40, SHA256(git archive --format=tar HEAD)."""
+    """Exact custody definition: clean worktree, HEAD40, SHA256(git -c core.autocrlf=false -c core.eol=lf archive --format=tar HEAD)."""
     def capture(arguments, limit):
         process = subprocess.Popen(['git', *arguments], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         watchdog = threading.Timer(60, process.kill)
@@ -139,7 +139,7 @@ def current_source():
     require(not capture(['status', '--porcelain', '--untracked-files=all'], 65536))
     revision = capture(['rev-parse', '--verify', 'HEAD'], 128).decode('ascii').strip()
     require(re.fullmatch(r'[0-9a-f]{40}', revision) is not None)
-    process = subprocess.Popen(['git', 'archive', '--format=tar', 'HEAD'], cwd=ROOT,
+    process = subprocess.Popen(['git', '-c', 'core.autocrlf=false', '-c', 'core.eol=lf', 'archive', '--format=tar', 'HEAD'], cwd=ROOT,
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     watchdog = threading.Timer(90, process.kill)
     watchdog.start()

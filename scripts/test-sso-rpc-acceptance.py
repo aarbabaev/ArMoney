@@ -161,7 +161,7 @@ class SourceArchiveTests(unittest.TestCase):
             commands.append(arguments)
             if arguments[1] == 'status': return Process(b'')
             if arguments[1] == 'rev-parse': return Process(b'c' * 40 + b'\n')
-            self.assertEqual(arguments, ['git', 'archive', '--format=tar', 'HEAD'])
+            self.assertEqual(arguments, ['git', '-c', 'core.autocrlf=false', '-c', 'core.eol=lf', 'archive', '--format=tar', 'HEAD'])
             return Process(b'synthetic canonical tar byte stream')
         with patch.object(R.subprocess, 'Popen', side_effect=git), patch.object(R.threading, 'Timer'):
             revision, digest = R.current_source()

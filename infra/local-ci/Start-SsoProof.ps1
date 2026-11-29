@@ -219,7 +219,7 @@ try {
     Assert-ProofCollisionFree
     Set-ProofPhase 'SOURCE_BUNDLE'
     $proofSourceTar = Join-Path $proofOutput 'tracked-head.tar'
-    & git -C $proofRoot archive --format=tar --output=$proofSourceTar HEAD
+    & git -c core.autocrlf=false -c core.eol=lf -C $proofRoot archive --format=tar --output=$proofSourceTar HEAD
     if ($LASTEXITCODE -ne 0) { throw 'Tracked source archive failed.' }
     $proofSourceArchiveSha = (Get-FileHash -LiteralPath $proofSourceTar -Algorithm SHA256).Hash.ToLowerInvariant()
     $proofBundle = Join-Path $proofOutput 'source.bundle'
