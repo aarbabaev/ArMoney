@@ -9,10 +9,13 @@ import static com.arman.bank.ledgerservice.domain.TransferResult.Outcome.*;
 public final class PostgresLedger implements LedgerStore {
     private final Database db;
     private final LedgerReads reads;
+    private final LedgerRecoveryFence recovery;
     public PostgresLedger(Database db) { this(db, null); }
-    public PostgresLedger(Database db, LedgerReads reads) { this.db = db; this.reads = reads; }
+    public PostgresLedger(Database db, LedgerReads reads) { this(db, reads, new LedgerRecoveryFence(false)); }
+    public PostgresLedger(Database db, LedgerReads reads, LedgerRecoveryFence recovery) { this.db = db; this.reads = reads; this.recovery = recovery; }
 
     @Override public Account open(UUID owner, UUID wallet, String currency) {
+        recovery.requireUnfenced();
         return confirmed(db.transaction(sql -> {
             sql.execute("insert into accounts(id, wallet_id, owner_id, currency) values (?, ?, ?, ?) on conflict(wallet_id) do nothing",
                 UUID.randomUUID(), wallet, owner, currency);
@@ -32,7 +35,11 @@ public final class PostgresLedger implements LedgerStore {
             "select * from transfer_requests where payment_id = ? and requester_id = ?", payment, requester)).map(PostgresLedger::result)));
     }
     @Override public TransferResult post(UUID requester, Transfer transfer) {
-        return confirmed(db.transaction(sql -> {
+        return confirmed(db.transaction(sql -> post(sql, requester, transfer)));
+    }
+    // Caller owns commit and the post-commit durability confirmation gate.
+    TransferResult post(DSLContext sql, UUID requester, Transfer transfer) {
+            recovery.requireUnfenced();
             // Reserve the id first. Conflicting inserts wait until the winning transaction commits or rolls back.
             int inserted = sql.execute("""
                 insert into transfer_requests(payment_id, requester_id, debit_account_id, credit_account_id, currency, amount_minor, outcome)
@@ -68,7 +75,6 @@ public final class PostgresLedger implements LedgerStore {
             }
             sql.execute("update transfer_requests set outcome = ? where payment_id = ?", outcome.name(), transfer.paymentId());
             return new TransferResult(transfer, outcome);
-        }));
     }
     private <T> T confirmed(T value) { if (reads != null) reads.confirmDurable(); return value; }
     private static Account account(org.jooq.Record r) {

@@ -14,7 +14,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 
 /** Typed directory and authoritative result reads; posting remains the HTTP compatibility command. */
-public final class GrpcPaymentPeers implements PaymentPeers, AutoCloseable {
+public final class GrpcPaymentPeers implements PaymentPeers, PaymentResultLookup {
     private final RpcChannels users, wallets, ledger;
     private final HttpPaymentPeers posting;
     private final Semaphore slots = new Semaphore(9);
@@ -79,7 +79,7 @@ public final class GrpcPaymentPeers implements PaymentPeers, AutoCloseable {
         return id(wallet.getLedgerAccountId());
     }
     /** Empty means no authoritative result exists yet; transport failure is never absence or success. */
-    public java.util.Optional<Outcome> confirmed(Payment payment) throws Exception {
+    @Override public java.util.Optional<Outcome> lookup(Payment payment) throws Exception {
         if (!slots.tryAcquire()) throw new IOException("Peer capacity exceeded");
         try {
             var reply = RpcCalls.bounded(RpcCalls.withContext(LedgerRpcGrpc.newBlockingStub(ledger.channel()), payment.requesterId(), null, null), Duration.ofSeconds(6))
@@ -113,4 +113,3 @@ public final class GrpcPaymentPeers implements PaymentPeers, AutoCloseable {
     }
     @Override public void close() { try { users.close(); } finally { try { wallets.close(); } finally { try { ledger.close(); } finally { posting.close(); } } } }
 }
-

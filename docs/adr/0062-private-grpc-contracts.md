@@ -100,6 +100,21 @@ the same authorized command ID/requester/payload; transport rollout cannot inven
 a new payment, wallet or migration operation. Unknown financial results stay
 pending and reconcile through the owning contract.
 
+## Saga integration and recovery fences
+
+Payment reconciliation selects the typed Ledger confirmed-result adapter through
+an application lookup port when RPC transport is enabled. Only an explicit
+confirmed-result absence permits the absent branch; authentication, transport or
+malformed replies remain unknown failures. There is no HTTP fallback or posting
+RPC. Persisted HTTP-mode payments retain their existing HTTP posting recovery.
+
+The same owner recovery fence applies to HTTP and RPC mutation entry points:
+Ledger account creation and new Payment admission are blocked, while scoped
+reads and exact durable payment replay remain available. Saga relays and email
+dispatch share the Payment fence. The private payment rejection is
+`RECOVERY_FENCED` (additive enum value 13); Gateway preserves its existing public
+503 `service_unavailable` response.
+
 ## #33/#34 topology and readiness
 
 Keep HTTP 8080; reserve private gRPC 9090 per container, with no private-service

@@ -34,6 +34,7 @@ enum RejectionCode {
   LEGACY_PAYMENT_UNAVAILABLE = 10;
   INVALID_MAPPING = 11;
   SERVICE_UNAVAILABLE = 12;
+  RECOVERY_FENCED = 13; // SubmitPayment: private HTTP 503 recovery_fenced; public Gateway keeps service_unavailable.
 }
 // Each code has one documented HTTP status/error pair; never a free-form tunnel.
 // retry_after_seconds is present only where the existing HTTP response sets it.

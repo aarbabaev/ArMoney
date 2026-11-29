@@ -436,14 +436,19 @@ jobs:
         run: |
           docker compose -p armoney-assistant-check -f compose.assistant-tests.yaml up -d --wait
           docker run --rm --network armoney-assistant-check_default \
-            --mount type=bind,src="$GITHUB_WORKSPACE/ai-assistant-service",dst=/source \
-            --workdir /source \
+            --mount type=bind,src="$GITHUB_WORKSPACE",dst=/source \
+            --workdir /source/ai-assistant-service \
             --env 'ASSISTANT_TEST_DATABASE_URL=Host=assistant-test-db;Database=assistant_test;Username=assistant_test_operator;Password=synthetic-assistant-check-only' \
             mcr.microsoft.com/dotnet/sdk:10.0@sha256:e70cdb7f80b0348f5cb85f19a8f670fca061f033d57eed12fa003d58b0e06317 \
             dotnet run --project tests/Assistant.Tests.csproj -c Release
+          docker run --rm --network armoney-assistant-check_default \
+            --mount type=bind,src="$GITHUB_WORKSPACE",dst=/source \
+            --workdir /source/ai-assistant-service \
+            mcr.microsoft.com/dotnet/sdk:10.0@sha256:e70cdb7f80b0348f5cb85f19a8f670fca061f033d57eed12fa003d58b0e06317 \
+            dotnet run --project rpc-tests/Assistant.Rpc.Tests.csproj -c Release
           python3 -B scripts/test-assistant-smoke.py
           python3 -B scripts/test-assistant-ready.py
-          docker build -t armoney-assistant-ci ai-assistant-service
+          docker build -t armoney-assistant-ci -f ai-assistant-service/Dockerfile .
       - name: Assistant disposable database cleanup
         if: always() && steps.isolation.outcome == 'success' && needs.impact.outputs.assistant == 'true'
         run: docker compose -p armoney-assistant-check -f compose.assistant-tests.yaml down
@@ -464,7 +469,8 @@ jobs:
     # Uses one of the existing isolated runners; never the host Docker socket.
     if: always() && !cancelled() && github.actor == 'aarbabaev' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, linux, x64, armoney-local]
-    timeout-minutes: 45
+    # Includes fresh service packaging and the full multi-instance Saga matrix.
+    timeout-minutes: 300
     steps:
       - name: Require valid component selection
         env:
@@ -493,6 +499,9 @@ jobs:
           python3 -B scripts/test-local-ci-guards.py
           python3 -B scripts/test-kafka-smoke-guards.py
           python3 -B scripts/test-kafka-snapshot.py
+          python3 -B scripts/saga-smoke.py --self-test
+          python3 -B scripts/test-saga-ci-entrypoint.py
+          bash -n scripts/run-saga-ci.sh
           for script in infra/kafka/*.sh; do bash -n "$script"; done
       - name: Verify isolated daemon before Kafka mutations
         if: needs.impact.outputs.kafka == 'true'
@@ -504,6 +513,17 @@ jobs:
           python3 -B scripts/kafka-smoke.py --project "$project"
         # The smoke runner validates owned resources before its finally cleanup.
         # Do not add unconditional Compose cleanup that bypasses its inventory gate.
+      - name: Prepare pinned disposable Saga tooling
+        if: needs.impact.outputs.kafka == 'true'
+        timeout-minutes: 20
+        run: |
+          docker --host unix:///run/inner-docker/docker.sock pull postgres@sha256:ef257d85f76e48da1c64832459b59fcaba1a4dac97bf5d7450c77753542eee94
+          docker --host unix:///run/inner-docker/docker.sock pull curlimages/curl@sha256:463eaf6072688fe96ac64fa623fe73e1dbe25d8ad6c34404a669ad3ce1f104b6
+          docker --host unix:///run/inner-docker/docker.sock pull eclipse-temurin@sha256:ccbad9e7cb84c27092b12c40a4143e5733e050db9c3784d84f632dcf423fb2ef
+          docker --host unix:///run/inner-docker/docker.sock pull docker@sha256:3f3c01aaaebf7cce837356b688b7c059a4749f10bd7660dec7c58fc454a283f0
+      - name: Full isolated multi-instance payment Saga acceptance
+        if: needs.impact.outputs.kafka == 'true'
+        run: bash scripts/run-saga-ci.sh
       - name: Record component selection
         if: always()
         env:

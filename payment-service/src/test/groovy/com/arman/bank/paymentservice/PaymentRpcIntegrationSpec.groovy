@@ -106,4 +106,25 @@ class PaymentRpcIntegrationSpec extends Specification {
         stub(bob).readNotification(NotificationIdRequest.newBuilder().setNotificationId(notificationId).build()).rejection.code == RejectionCode.NOT_FOUND
         stub().pageNotifications(PageRequest.defaultInstance).page.notificationsList*.id == [notificationId]
     }
+    def 'recovery fence preserves typed replay and reads while rejecting fresh admission before peer calls'() {
+        given:
+        def command = request()
+        def accepted = stub().submitPayment(command).payment
+        unavailable = true
+        channel.close(); host.close()
+        host = RpcServerHost.start(certificates.config('server.p12', [INTERNAL_GRPC_PORT: RpcTestCertificates.availablePort().toString()]),
+            { false }, [new PaymentRpcAdapter(new PaymentService(new PostgresPayments(db, true), peers, true), 'test-payment-key-at-least-32-characters')])
+        channel = RpcChannels.open(certificates.config('client.p12'), new RpcEndpoint('localhost', host.port()))
+        when:
+        def replay = stub().submitPayment(command).payment
+        def rejected = stub().submitPayment(command.toBuilder().setIdempotencyKey('fresh-fenced-key').build())
+        then:
+        !host.isReady()
+        replay.id == accepted.id
+        replay.status == PaymentStatus.PENDING
+        rejected.rejection.code == RejectionCode.RECOVERY_FENCED
+        stub().getPayment(PaymentIdRequest.newBuilder().setPaymentId(accepted.id).build()).payment.id == accepted.id
+        stub().listPayments(Empty.defaultInstance).payments.paymentsList*.id == [accepted.id]
+        new PostgresPayments(db).history(alice).size() == 1
+    }
 }

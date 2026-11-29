@@ -32,10 +32,10 @@ class LedgerRpcIntegrationSpec extends Specification {
         db = new Database(postgres.jdbcUrl, postgres.username, postgres.password)
         start(new LedgerService(new PostgresLedger(db)))
     }
-    def start(LedgerService application) {
+    def start(LedgerService application, LedgerRecoveryFence recovery = new LedgerRecoveryFence(false)) {
         service = application
         host = RpcServerHost.start(certificates.config('server.p12',
-            [INTERNAL_GRPC_PORT: RpcTestCertificates.availablePort().toString()]), db::ready, [new LedgerRpcAdapter(service)])
+            [INTERNAL_GRPC_PORT: RpcTestCertificates.availablePort().toString()]), db::ready, [new LedgerRpcAdapter(service, recovery)])
         channel = RpcChannels.open(certificates.config('client.p12'), new RpcEndpoint('localhost', host.port()))
     }
     def cleanup() { channel?.close(); host?.close(); reads?.close(); db?.close(); postgres?.stop() }
@@ -122,5 +122,24 @@ class LedgerRpcIntegrationSpec extends Specification {
         reply.rejection.code == RejectionCode.SERVICE_UNAVAILABLE
         new LedgerService(new PostgresLedger(db)).result(alice, command.paymentId()).get().outcome().name() == 'INSUFFICIENT_FUNDS'
     }
+    def 'shared recovery fence blocks account creation while preserving owner scoped confirmed reads'() {
+        given:
+        def debit = service.open(alice, UUID.randomUUID(), 'AED')
+        def credit = service.open(bob, UUID.randomUUID(), 'AED')
+        def command = new Transfer(UUID.randomUUID(), debit.id(), credit.id(), java.util.Currency.getInstance('AED'), 1L)
+        service.post(alice, command)
+        channel.close(); host.close()
+        def recovery = new LedgerRecoveryFence(true)
+        start(new LedgerService(new PostgresLedger(db, null, recovery)), recovery)
+        when:
+        def reply = stub().openAccount(open(UUID.randomUUID()))
+        then:
+        !reply.hasAccount()
+        reply.rejection.code == RejectionCode.SERVICE_UNAVAILABLE
+        db.transaction { it.fetchOne('select count(*) from accounts').get(0, Integer) } == 2
+        stub().getAccount(account(debit.id().toString())).account.id == debit.id().toString()
+        stub(bob).getAccount(account(debit.id().toString())).rejection.code == RejectionCode.NOT_FOUND_REJECTED
+        stub().getConfirmedResult(payment(command.paymentId())).confirmedResult.outcome == TransferOutcome.INSUFFICIENT_FUNDS
+        stub(bob).getConfirmedResult(payment(command.paymentId())).rejection.code == RejectionCode.NOT_FOUND_REJECTED
+    }
 }
-

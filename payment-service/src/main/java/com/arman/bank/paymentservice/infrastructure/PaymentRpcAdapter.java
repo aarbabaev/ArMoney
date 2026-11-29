@@ -106,6 +106,7 @@ public final class PaymentRpcAdapter extends PaymentRpcGrpc.PaymentRpcImplBase {
             case "legacy_payment_unavailable" -> RejectionCode.LEGACY_PAYMENT_UNAVAILABLE;
             case "invalid_mapping" -> RejectionCode.INVALID_MAPPING;
             case "service_unavailable" -> RejectionCode.SERVICE_UNAVAILABLE;
+            case "recovery_fenced" -> RejectionCode.RECOVERY_FENCED;
             default -> throw Status.INTERNAL.withDescription("Unrepresented payment rejection").asRuntimeException();
         };
         else if (e instanceof IllegalArgumentException) code = RejectionCode.INVALID_REQUEST;

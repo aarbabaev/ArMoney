@@ -82,6 +82,7 @@ transport boundary; it must not be translated into an invalid user session.
 | Payment | WALLET_INELIGIBLE | 409 / wallet_ineligible |
 | Payment | LEGACY_PAYMENT_UNAVAILABLE | 409 / legacy_payment_unavailable |
 | Payment | INVALID_MAPPING | 503 / invalid_mapping |
+| Payment admission | RECOVERY_FENCED | Private 503 / recovery_fenced; public Gateway 503 / service_unavailable |
 
 Method adapters must allow only their actual outcomes; this owner-level union
 does not invent new rejections for every method. The optional retry delay is

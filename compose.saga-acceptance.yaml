@@ -1,0 +1,181 @@
+# Disposable inner-CI fixture only; scripts/saga-smoke.py admits every resource.
+# Images are prebuilt/pinned by the root job. This file never builds or publishes.
+x-app: &app
+  user: "1000:1000"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  mem_limit: 512m
+  cpus: 0.5
+  pids_limit: 128
+  tmpfs: ["/tmp:uid=1000,gid=1000,mode=1770,size=67108864"]
+  labels: {io.armoney.saga-fixture: "${SAGA_NONCE:?}"}
+  networks: [bank]
+x-db: &db
+  image: ${SAGA_POSTGRES_IMAGE:?Immutable fixture image required}
+  read_only: true
+  cap_drop: [ALL]
+  cap_add: [CHOWN, FOWNER, DAC_OVERRIDE, SETUID, SETGID]
+  security_opt: [no-new-privileges:true]
+  mem_limit: 256m
+  cpus: 0.5
+  pids_limit: 128
+  tmpfs: ["/tmp:size=33554432", "/var/run/postgresql:size=16777216"]
+  labels: {io.armoney.saga-fixture: "${SAGA_NONCE:?}"}
+  environment:
+    POSTGRES_DB: bank
+    POSTGRES_USER: bank
+    POSTGRES_PASSWORD: ${SAGA_DB_PASSWORD:?}
+  healthcheck:
+    test: [CMD-SHELL, pg_isready -U bank -d bank]
+    interval: 2s
+    timeout: 3s
+    retries: 60
+  networks: [bank]
+x-payment: &payment
+  <<: *app
+  image: ${SAGA_PAYMENT_IMAGE:?}
+  environment: &payment-env
+    INTERNAL_AUTH_KEY: ${SAGA_INTERNAL_KEY:?}
+    DB_URL: jdbc:postgresql://payment-db:5432/bank
+    DB_USER: bank
+    DB_PASSWORD: ${SAGA_DB_PASSWORD:?}
+    USER_BASE_URL: http://user-service:8080
+    WALLET_BASE_URL: http://wallet-service:8080
+    LEDGER_BASE_URL: http://ledger-a:8080
+    EMAIL_DELIVERY_ENABLED: "false"
+    AUTH_BASE_URL: http://auth-not-used:8080
+    PAYMENT_KAFKA_SAGA_ENABLED: "true"
+    PAYMENT_SAGA_RECOVERY_FENCED: "false"
+    KAFKA_BOOTSTRAP_SERVERS: kafka-broker-1:9092,kafka-broker-2:9092,kafka-broker-3:9092
+    KAFKA_SSL_TRUSTSTORE_LOCATION: /run/kafka-secrets/truststore.p12
+    KAFKA_SSL_KEYSTORE_LOCATION: /run/kafka-secrets/keystore.p12
+    KAFKA_SSL_TRUSTSTORE_PASSWORD: ${SAGA_PAYMENT_TLS_PASSWORD:?}
+    KAFKA_SSL_KEYSTORE_PASSWORD: ${SAGA_PAYMENT_TLS_PASSWORD:?}
+    KAFKA_SSL_KEY_PASSWORD: ${SAGA_PAYMENT_TLS_PASSWORD:?}
+  volumes:
+    - type: bind
+      source: ${SAGA_TLS_DIR:?}/payment
+      target: /run/kafka-secrets
+      read_only: true
+      bind: {create_host_path: false}
+  depends_on: {payment-db: {condition: service_healthy}}
+  networks: [bank, kafka]
+x-ledger: &ledger
+  <<: *app
+  image: ${SAGA_LEDGER_IMAGE:?}
+  environment: &ledger-env
+    INTERNAL_AUTH_KEY: ${SAGA_INTERNAL_KEY:?}
+    DB_URL: jdbc:postgresql://ledger-db:5432/bank
+    DB_USER: bank
+    DB_PASSWORD: ${SAGA_DB_PASSWORD:?}
+    LEDGER_KAFKA_ENABLED: "true"
+    LEDGER_RECOVERY_FENCED: "false"
+    KAFKA_BOOTSTRAP_SERVERS: kafka-broker-1:9092,kafka-broker-2:9092,kafka-broker-3:9092
+    KAFKA_SSL_TRUSTSTORE_LOCATION: /run/kafka-secrets/truststore.p12
+    KAFKA_SSL_KEYSTORE_LOCATION: /run/kafka-secrets/keystore.p12
+    KAFKA_SSL_TRUSTSTORE_PASSWORD: ${SAGA_LEDGER_TLS_PASSWORD:?}
+    KAFKA_SSL_KEYSTORE_PASSWORD: ${SAGA_LEDGER_TLS_PASSWORD:?}
+    KAFKA_SSL_KEY_PASSWORD: ${SAGA_LEDGER_TLS_PASSWORD:?}
+  volumes:
+    - type: bind
+      source: ${SAGA_TLS_DIR:?}/ledger
+      target: /run/kafka-secrets
+      read_only: true
+      bind: {create_host_path: false}
+  depends_on: {ledger-db: {condition: service_healthy}}
+  networks: [bank, kafka]
+services:
+  user-db: {<<: *db, volumes: [user-db:/var/lib/postgresql/data]}
+  wallet-db: {<<: *db, volumes: [wallet-db:/var/lib/postgresql/data]}
+  payment-db: {<<: *db, volumes: [payment-db:/var/lib/postgresql/data]}
+  ledger-db: {<<: *db, volumes: [ledger-db:/var/lib/postgresql/data]}
+  user-service:
+    <<: *app
+    image: ${SAGA_USER_IMAGE:?}
+    environment:
+      INTERNAL_AUTH_KEY: ${SAGA_INTERNAL_KEY:?}
+      DB_URL: jdbc:postgresql://user-db:5432/bank
+      DB_USER: bank
+      DB_PASSWORD: ${SAGA_DB_PASSWORD:?}
+    depends_on: {user-db: {condition: service_healthy}}
+  wallet-service:
+    <<: *app
+    image: ${SAGA_WALLET_IMAGE:?}
+    environment:
+      INTERNAL_AUTH_KEY: ${SAGA_INTERNAL_KEY:?}
+      DB_URL: jdbc:postgresql://wallet-db:5432/bank
+      DB_USER: bank
+      DB_PASSWORD: ${SAGA_DB_PASSWORD:?}
+      LEDGER_BASE_URL: http://ledger-a:8080
+    depends_on: {wallet-db: {condition: service_healthy}}
+  payment-a: {<<: *payment}
+  payment-b: {<<: *payment}
+  ledger-a: {<<: *ledger}
+  ledger-b: {<<: *ledger}
+  payment-fixture:
+    <<: *payment
+    profiles: [faults]
+    entrypoint: [java]
+    command: [-cp, "/opt/saga-acceptance/fixture.jar:/opt/service/lib/*", com.arman.bank.paymentservice.infrastructure.PaymentSagaAcceptanceMain, --phase, "${SAGA_FAULT_PHASE:-consumed}", --marker, /run/saga-acceptance/marker.json, --hold-ms, "120000", --max-run-seconds, "300"]
+    environment:
+      <<: *payment-env
+      CI: "true"
+      ARMONEY_SAGA_ACCEPTANCE_ISOLATED: "true"
+    volumes:
+      - type: bind
+        source: ${SAGA_TLS_DIR:?}/payment
+        target: /run/kafka-secrets
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${SAGA_FIXTURE_JAR:-${SAGA_TLS_DIR}/unused-fixture.jar}
+        target: /opt/saga-acceptance/fixture.jar
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${SAGA_FAULT_DIR:-${SAGA_TLS_DIR}/unused-fault}
+        target: /run/saga-acceptance
+        bind: {create_host_path: false}
+  ledger-fixture:
+    <<: *ledger
+    profiles: [faults]
+    entrypoint: [java]
+    command: [-cp, "/opt/saga-acceptance/fixture.jar:/opt/service/lib/*", com.arman.bank.ledgerservice.infrastructure.LedgerSagaAcceptanceMain, --phase, "${SAGA_FAULT_PHASE:-consumed}", --marker, /run/saga-acceptance/marker.json, --hold-ms, "120000", --max-run-seconds, "300"]
+    environment:
+      <<: *ledger-env
+      CI: "true"
+      ARMONEY_SAGA_ACCEPTANCE_ISOLATED: "true"
+    volumes:
+      - type: bind
+        source: ${SAGA_TLS_DIR:?}/ledger
+        target: /run/kafka-secrets
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${SAGA_FIXTURE_JAR:-${SAGA_TLS_DIR}/unused-fixture.jar}
+        target: /opt/saga-acceptance/fixture.jar
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${SAGA_FAULT_DIR:-${SAGA_TLS_DIR}/unused-fault}
+        target: /run/saga-acceptance
+        bind: {create_host_path: false}
+  curl-client:
+    image: ${SAGA_CURL_IMAGE:?}
+    profiles: [tools]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 64m
+    pids_limit: 32
+    labels: {io.armoney.saga-fixture: "${SAGA_NONCE:?}"}
+    networks: [bank]
+networks:
+  bank: {internal: true}
+  kafka: {external: true, name: "${SAGA_KAFKA_NETWORK:?}"}
+volumes:
+  user-db:
+  wallet-db:
+  payment-db:
+  ledger-db:

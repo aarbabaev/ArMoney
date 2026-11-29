@@ -14,7 +14,7 @@ def command(raw, images):
         raise ValueError("Invalid affected module selection")
     if images not in ("true", "false"):
         raise ValueError("Invalid fixture selection")
-    tasks = [f":{module}:check" for module in sorted(selected)]
+    tasks = ["check"] if set(selected) == MODULES else [f":{module}:check" for module in sorted(selected)]
     if images == "true":
         tasks += [f":{module}:installDist" for module in BANK]
     return ["./gradlew", "--no-daemon", *tasks] if tasks else []

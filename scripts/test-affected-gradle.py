@@ -6,6 +6,12 @@ m=importlib.util.module_from_spec(s);s.loader.exec_module(m)
 class Tasks(unittest.TestCase):
     def test_module_scoped_check_includes_integration_via_check(self):
         self.assertEqual(m.command('["payment-service"]','false'),['./gradlew','--no-daemon',':payment-service:check'])
+    def test_full_selection_checks_all_subprojects_including_wire_contracts(self):
+        import json
+        args = m.command(json.dumps(sorted(m.MODULES)), 'true')
+        self.assertEqual(args[:3], ['./gradlew', '--no-daemon', 'check'])
+        self.assertFalse(any(x.endswith(':check') for x in args))
+        self.assertEqual(len([x for x in args if x.endswith(':installDist')]), 6)
     def test_empty_has_no_gradle(self):
         self.assertEqual(m.command('[]','false'),[])
     def test_fixture_distributions_do_not_expand_test_scope(self):

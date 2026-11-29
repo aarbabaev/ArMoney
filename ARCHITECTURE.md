@@ -84,12 +84,12 @@ exact-revision CI and independent review; source implementation is not deploymen
 | User | Profile, optional immutable email-prefix sharding and central unique UAE registration-phone directory | Prefixes do not guarantee uniform load; automated ownership proof requires a separate approved provider |
 | Wallet | Metadata, durable ledger provisioning, owner-scoped live balances | Lifecycle controls |
 | Ledger | Private accounts, balances, atomic postings; optional two direct physical standbys and fenced balance reads | Manual failover; production HA and backup/PITR |
-| Payment | Durable P2P, requester idempotency, recovery, history, in-app notifications and transactional Mailtrap email outbox | Email disabled until configured; real sending requires verified contact; duplicates possible after ambiguous provider acceptance |
+| Payment | Durable P2P, requester idempotency, recovery, history, in-app notifications and transactional Mailtrap email outbox; opt-in Kafka Saga candidate | Kafka admission is default-off; application broker/failure acceptance and rollout remain gates; email requires verified contact and may duplicate after ambiguous acceptance |
 | AI assistant | Implemented read-only C# service, local policy RAG, constrained bank reads and Android screen; local rollout verified on 2026-10-13 | Finite demonstration topics, English extracts, at most six wallets and first-page history of 50; physical-device/live-owner acceptance not run |
 | Gateway | Auth, profile/phone, wallets/balances, P2P and notifications | Further hardening |
 | Local SMS sandbox | Optional authenticated capture API and web inbox, bounded persistent file storage; opt-in Auth registration and migration OTP delivery; no carrier delivery | Transaction SMS producers and production carrier delivery remain unimplemented |
 | Operational metrics (#22) | Source: six-service private readiness, payment backlog counts/oldest unresolved ages, process-local worker failure counters, optional named-replica observations and local collector | Baseline and replica observations deployed with bounded independent audits on 2026-10-16; age local checks passed 272 tests; worker/age exact-head CI and rollout remain pending; counters reset and are unknown until first failure |
-| Kafka infrastructure | Optional source-defined three-controller/three-broker KRaft cluster, mutual TLS, exact service ACLs and cold snapshot helper | Real-cluster acceptance and deployment pending; service adapters and financial Saga recovery remain planned |
+| Kafka infrastructure | Optional three-controller/three-broker KRaft cluster, mutual TLS, exact service ACLs and cold snapshot helper; service-owned Payment/Ledger adapters in the current candidate | Infrastructure and application acceptance are separate; the Saga candidate is not enabled by deploying broker containers |
 
 Payment emails have HTML/plain text and a frozen optional owner-matched profile
 display name. The transaction and Auth registration-verification template slices
@@ -612,8 +612,8 @@ flowchart LR
 | user-db | Existing `profiles` remain in place; `profile_directory` pins identity/profile UUID and shard and owns authoritative globally unique non-null phone state; `registration_phone_claims` binds unique identity and UAE phone before profile creation; operator audit and persistent lookup quota remain central |
 | Optional user shards | `profiles`: display name keyed by pinned profile/identity UUID; phone state is overlaid from the primary directory |
 | wallet-db | `wallets`: unique(owner_id,currency), AED, ACTIVE/CLOSED, PENDING/READY, unique ledger_account_id, durable retry lease; no balance |
-| payment-db | `payments`: unique(requester_id,idempotency_key), request_hash, wallet IDs, amount/currency, PENDING/COMPLETED/REJECTED, recipient/account snapshot, fenced lease/backoff; notifications and email outbox unique(owner,payment,type); durable email leases, attempts and delivery outcomes |
-| ledger-db | `accounts`: unique wallet_id, owner, CUSTOMER/CLEARING, balance_minor; `transfers`: payment_id PK and account/currency FKs; `transfer_requests`: durable payload/outcome; `postings`: view |
+| payment-db | `payments`: unique(requester_id,idempotency_key), request_hash, wallet IDs, amount/currency, PENDING/COMPLETED/REJECTED, recipient/account snapshot, transport ownership; notifications/email outbox; V6 adds `payment_sagas`, `payment_message_outbox`, `payment_message_inbox` and metadata-only `payment_message_quarantine`, with immutable event bytes and fenced recovery |
+| ledger-db | `accounts`: unique wallet_id, owner, CUSTOMER/CLEARING, balance_minor; `transfers`: payment_id PK and account/currency FKs; `transfer_requests`: durable payload/outcome; `postings`: view; V4 adds atomic `ledger_command_inbox`/`ledger_result_outbox` and hash/closed-metadata-only `ledger_command_quarantine` |
 | Every database | `flyway_schema_history`: technical record of applied migrations |
 
 Accounts referenced in transfer_requests do not have to exist: this table also preserves
@@ -860,6 +860,45 @@ identity across restart/logout; retry uses the same payload. Foreground/manual r
 fetches in-app notifications; no background delivery or OS push is promised.
 Existing scaffold payment rows without recipient/account mappings are not executed or
 exposed. See [M1](docs/m1.md) for acceptance and remaining scope.
+
+## Kafka payment transport candidate
+
+The current #32 integration preserves HTTP public contracts and pins payment
+transport at admission. Existing HTTP work retains its original path; Kafka work
+cannot be claimed by the old HTTP worker. Service-owned serializers and private
+adapters use the [v1 contract](docs/kafka-saga-contract.md) and
+[shared wire fixtures](contracts/kafka/v1/README.md). Domain classes remain local.
+
+```mermaid
+sequenceDiagram
+    participant P as Payment service
+    participant PD as Payment PostgreSQL
+    participant K as Private Kafka
+    participant L as Ledger service
+    participant LD as Ledger PostgreSQL
+    P->>PD: Commit payment, Saga and immutable command outbox
+    P->>K: Publish original command bytes with broker confirmation
+    K->>L: Deliver command at least once
+    L->>LD: Commit inbox, balanced posting and original result outbox atomically
+    L->>LD: Confirm configured durable replication before every publication
+    L->>K: Publish original confirmed result bytes
+    K->>P: Deliver result at least once
+    P->>PD: Match full command and commit terminal state, inbox and notification intents
+```
+
+Consumer offsets advance only after committed handling or metadata-only quarantine.
+Relays use fenced leases; lost broker acknowledgements may duplicate messages,
+never authorize another debit. Same-ID authoritative reconciliation preserves
+unknown outcomes. Startup recovery fences must be coordinated across both services
+before recovering databases behind acknowledged commits; no automatic replay can
+infer that missing restored history proves a transfer never posted.
+
+The two local SQL migrations and disabled runtime adapters are implemented
+candidates. Full affected checks, real broker/offset/process failure acceptance,
+multi-instance measurements and deployment remain separate recorded gates.
+CI-only crash-marker launchers are excluded from normal JARs/distributions and
+introduce no production debug endpoint. See
+[ADR 0061](docs/adr/0061-durable-kafka-payment-saga.md).
 
 ## Agent team
 

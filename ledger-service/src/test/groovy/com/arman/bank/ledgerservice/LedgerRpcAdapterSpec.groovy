@@ -50,4 +50,14 @@ class LedgerRpcAdapterSpec extends Specification {
         !response.hasConfirmedResult()
         response.rejection.code == RejectionCode.SERVICE_UNAVAILABLE
     }
+    def 'recovery fence rejects provisioning before application access'() {
+        given:
+        adapter = new LedgerRpcAdapter(new LedgerService(store), new com.arman.bank.ledgerservice.infrastructure.LedgerRecoveryFence(true))
+        when:
+        def response = call('openAccount', OpenAccountRequest.newBuilder().setWalletId(UUID.randomUUID().toString()).setCurrency(Currency.AED).build()).reply
+        then:
+        !response.hasAccount()
+        response.rejection.code == RejectionCode.SERVICE_UNAVAILABLE
+        0 * store._
+    }
 }

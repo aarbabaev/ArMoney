@@ -16,11 +16,17 @@ import java.util.function.Supplier;
 /** Private provisioning and confirmed reads; financial posting remains outside RPC. */
 public final class LedgerRpcAdapter extends LedgerRpcGrpc.LedgerRpcImplBase {
     private final LedgerService service;
-    public LedgerRpcAdapter(LedgerService service) { this.service = Objects.requireNonNull(service); }
+    private final LedgerRecoveryFence recovery;
+    public LedgerRpcAdapter(LedgerService service) { this(service, new LedgerRecoveryFence(false)); }
+    public LedgerRpcAdapter(LedgerService service, LedgerRecoveryFence recovery) {
+        this.service = Objects.requireNonNull(service);
+        this.recovery = Objects.requireNonNull(recovery);
+    }
 
     @Override public void openAccount(OpenAccountRequest request, StreamObserver<AccountReply> observer) {
         invoke(observer, () -> {
             var owner = RpcIdentity.requireRequester();
+            recovery.requireUnfenced();
             require(request.hasWalletId() && request.hasCurrency());
             if (request.getCurrency() != Currency.AED) throw new IllegalArgumentException("Unsupported currency");
             return account(service.open(owner, uuid(request.getWalletId()), "AED"));

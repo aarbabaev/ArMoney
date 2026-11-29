@@ -80,4 +80,24 @@ class PaymentContractSpec extends Specification {
         }
     }
 
+    def "additive recovery fence code retains published enum numbers and a typed rejection fixture"() {
+        given:
+        // Rejection code field 1 = 13, with additive unknown field 100.
+        byte[] fixture = java.util.HexFormat.of().parseHex('080da00601')
+        when:
+        def rejection = Rejection.parseFrom(fixture)
+        def reply = PaymentReply.parseFrom(PaymentReply.newBuilder().setRejection(rejection).build().toByteArray())
+        then:
+        RejectionCode.RECOVERY_FENCED.number == 13
+        RejectionCode.SERVICE_UNAVAILABLE.number == 12
+        RejectionCode.INVALID_MAPPING.number == 11
+        RejectionCode.IDEMPOTENCY_CONFLICT.number == 7
+        rejection.hasCode() && rejection.code == RejectionCode.RECOVERY_FENCED
+        !rejection.hasRetryAfterSeconds()
+        rejection.unknownFields.hasField(100)
+        rejection.toByteArray() == fixture
+        reply.hasRejection() && !reply.hasPayment()
+        reply.rejection.codeValue == 13
+    }
+
 }

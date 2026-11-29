@@ -233,7 +233,7 @@ final class GatewayRpcClients implements AutoCloseable {
             var r = stub.submitPayment(com.arman.bank.rpc.payment.v1.SubmitPaymentRequest.newBuilder()
                 .setSourceWalletId(source).setRecipientId(recipient).setRecipientPhone(body.get("recipient_phone").textValue())
                 .setCurrency(com.arman.bank.rpc.payment.v1.Currency.AED).setAmountMinor(body.get("amount_minor").longValue()).setIdempotencyKey(key).build());
-            if (r.hasRejection()) return paymentRejected(r.getRejection());
+            if (r.hasRejection()) return paymentRejected(r.getRejection(), true);
             require(r.hasPayment()); return new Reply(r.getPayment().getStatus() == com.arman.bank.rpc.payment.v1.PaymentStatus.PENDING ? 202 : 200, RpcJsonViews.payment(r.getPayment(), actor.owner()));
         }
         if (path.startsWith("/v1/payments/page") || path.startsWith("/v1/notifications/page")) {
@@ -293,6 +293,9 @@ final class GatewayRpcClients implements AutoCloseable {
         } catch (com.fasterxml.jackson.core.JsonProcessingException e) { return null; }
     }
     private static Reply paymentRejected(com.arman.bank.rpc.payment.v1.Rejection r) {
+        return paymentRejected(r, false);
+    }
+    private static Reply paymentRejected(com.arman.bank.rpc.payment.v1.Rejection r, boolean admission) {
         require(r.hasCode() && !r.hasRetryAfterSeconds());
         return switch(r.getCode()) {
             case INVALID_REQUEST -> error(400, "invalid_request");
@@ -307,6 +310,11 @@ final class GatewayRpcClients implements AutoCloseable {
             case LEGACY_PAYMENT_UNAVAILABLE -> error(409, "legacy_payment_unavailable");
             case INVALID_MAPPING -> error(503, "service_unavailable");
             case SERVICE_UNAVAILABLE -> error(503, "service_unavailable");
+            case RECOVERY_FENCED -> {
+                require(admission);
+                // ProtectedProxy normalizes private HTTP 503 responses at the public boundary.
+                yield error(503, "service_unavailable");
+            }
             default -> throw new InvalidReply();
         };
     }

@@ -119,6 +119,15 @@ class WorkflowGuards(unittest.TestCase):
                               cwd=cwd, env=dict(os.environ, **environment),
                               capture_output=True, text=True, timeout=20)
 
+    def test_assistant_checks_include_database_and_rpc_with_root_proto_context(self):
+        source = WORKFLOW.read_text(encoding='utf-8')
+        for project in ('tests/Assistant.Tests.csproj', 'rpc-tests/Assistant.Rpc.Tests.csproj'):
+            self.assertIn('dotnet run --project ' + project + ' -c Release', source)
+        self.assertIn('ASSISTANT_TEST_DATABASE_URL=Host=assistant-test-db;', source)
+        self.assertIn('src="$GITHUB_WORKSPACE",dst=/source', source)
+        self.assertIn('--workdir /source/ai-assistant-service', source)
+        self.assertIn('docker build -t armoney-assistant-ci -f ai-assistant-service/Dockerfile .', source)
+
     def test_required_jobs_run_after_impact_failure_but_stop_on_workflow_cancellation(self):
         self.assertEqual(set(self.jobs), {'impact', *JOBS})
         expected = ("always() && !cancelled() && github.actor == 'aarbabaev' && "

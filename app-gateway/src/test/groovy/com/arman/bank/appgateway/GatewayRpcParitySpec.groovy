@@ -29,12 +29,14 @@ class GatewayRpcParitySpec extends Specification {
     final UUID owner = UUID.randomUUID()
     final UUID profileId = UUID.randomUUID()
     final UUID walletId = UUID.randomUUID()
+    final UUID replayPaymentId = UUID.randomUUID()
     final AtomicInteger validations = new AtomicInteger()
     final AtomicInteger commands = new AtomicInteger()
     final List<Map> observed = Collections.synchronizedList([])
     String authMode = 'valid'
     String userMode = 'valid'
     String walletMode = 'valid'
+    String paymentMode = 'uncertain'
     String providerToken
     long remainingNanos
 
@@ -110,7 +112,7 @@ class GatewayRpcParitySpec extends Specification {
             @Override void getPayment(com.arman.bank.rpc.payment.v1.PaymentIdRequest request, io.grpc.stub.StreamObserver<com.arman.bank.rpc.payment.v1.PaymentReply> out) {
                 commands.incrementAndGet()
                 respond(out, com.arman.bank.rpc.payment.v1.PaymentReply.newBuilder().setRejection(com.arman.bank.rpc.payment.v1.Rejection.newBuilder()
-                    .setCode(com.arman.bank.rpc.payment.v1.RejectionCode.NOT_FOUND)).build())
+                    .setCode(paymentMode == 'fenced' ? com.arman.bank.rpc.payment.v1.RejectionCode.RECOVERY_FENCED : com.arman.bank.rpc.payment.v1.RejectionCode.NOT_FOUND)).build())
             }
             @Override void listPayments(com.arman.bank.rpc.payment.v1.Empty request, io.grpc.stub.StreamObserver<com.arman.bank.rpc.payment.v1.PaymentsReply> out) {
                 commands.incrementAndGet()
@@ -133,6 +135,20 @@ class GatewayRpcParitySpec extends Specification {
             @Override void submitPayment(com.arman.bank.rpc.payment.v1.SubmitPaymentRequest request, io.grpc.stub.StreamObserver<com.arman.bank.rpc.payment.v1.PaymentReply> out) {
                 commands.incrementAndGet(); remainingNanos = Context.current().deadline.timeRemaining(java.util.concurrent.TimeUnit.NANOSECONDS)
                 observed.add([owner: RpcIdentity.requireRequester(), source: request.sourceWalletId, recipient: request.recipientId, amount: request.amountMinor, key: request.idempotencyKey])
+                if (paymentMode.startsWith('fenced')) {
+                    def rejection = com.arman.bank.rpc.payment.v1.Rejection.newBuilder().setCode(com.arman.bank.rpc.payment.v1.RejectionCode.RECOVERY_FENCED)
+                    if (paymentMode == 'fenced-invalid-retry') rejection.setRetryAfterSeconds(1)
+                    respond(out, com.arman.bank.rpc.payment.v1.PaymentReply.newBuilder().setRejection(rejection).build())
+                    return
+                }
+                if (paymentMode == 'completed-replay') {
+                    respond(out, com.arman.bank.rpc.payment.v1.PaymentReply.newBuilder().setPayment(com.arman.bank.rpc.payment.v1.Payment.newBuilder()
+                        .setId(replayPaymentId.toString()).setRequesterId(owner.toString()).setRecipientId(request.recipientId)
+                        .setSourceWalletId(request.sourceWalletId).setDestinationWalletId(walletId.toString()).setRecipientPhone(request.recipientPhone)
+                        .setCurrency(request.currency).setAmountMinor(request.amountMinor).setStatus(com.arman.bank.rpc.payment.v1.PaymentStatus.COMPLETED)
+                        .setCreatedAt('2026-01-01T00:00:00Z').setUpdatedAt('2026-01-01T00:00:01Z')).build())
+                    return
+                }
                 out.onError(Status.UNAVAILABLE.asRuntimeException())
             }
             @Override void pagePayments(com.arman.bank.rpc.payment.v1.PageRequest request, io.grpc.stub.StreamObserver<com.arman.bank.rpc.payment.v1.PaymentsPageReply> out) {
@@ -239,6 +255,45 @@ class GatewayRpcParitySpec extends Specification {
         commands.get() == 1
         observed == [[owner:owner, source:walletId.toString(), recipient:recipient.toString(), amount:123L, key:'stable_command']]
         remainingNanos > 0 && remainingNanos <= java.time.Duration.ofSeconds(20).toNanos()
+    }
+    def 'typed recovery fence preserves public HTTP unavailability policy and an authorized completed replay remains successful'() {
+        given:
+        def body = InternalHttp.JSON.writeValueAsString([source_wallet_id:walletId.toString(), recipient_id:UUID.randomUUID().toString(),
+            recipient_phone:'+971501234567', currency:'AED', amount_minor:123L])
+        paymentMode = 'fenced'
+        when: def fenced = request('POST', '/v1/payments', body, ['Idempotency-Key':'stable_replay'])
+        then:
+        fenced.statusCode() == 503
+        fenced.body() == '{"error":"service_unavailable"}'
+        !fenced.headers().firstValue('Retry-After').present
+        commands.get() == 1 && validations.get() == 1
+        when:
+        // Synthetic owning-service reply establishes gateway parity, not durable replay correctness.
+        paymentMode = 'completed-replay'
+        def replay = request('POST', '/v1/payments', body, ['Idempotency-Key':'stable_replay'])
+        then:
+        replay.statusCode() == 200
+        InternalHttp.JSON.readTree(replay.body()).get('id').textValue() == replayPaymentId.toString()
+        InternalHttp.JSON.readTree(replay.body()).get('status').textValue() == 'COMPLETED'
+        commands.get() == 2 && validations.get() == 2
+        observed[0] == observed[1]
+    }
+    def 'recovery fence cannot authorize reads or malformed retry semantics'() {
+        given:
+        paymentMode = 'fenced'
+        when: def read = request('GET', "/v1/payments/${replayPaymentId}")
+        then:
+        read.statusCode() == 503
+        read.body() == '{"error":"service_unavailable"}'
+        when:
+        paymentMode = 'fenced-invalid-retry'
+        def body = InternalHttp.JSON.writeValueAsString([source_wallet_id:walletId.toString(), recipient_id:UUID.randomUUID().toString(),
+            recipient_phone:'+971501234567', currency:'AED', amount_minor:123L])
+        def malformed = request('POST', '/v1/payments', body, ['Idempotency-Key':'stable_replay'])
+        then:
+        malformed.statusCode() == 503
+        malformed.body() == '{"error":"service_unavailable"}'
+        !malformed.headers().firstValue('Retry-After').present
     }
     def 'page request and explicit null cursor retain public shape'() {
         when: def response = request('GET', '/v1/payments/page?limit=17&cursor=signed_cursor')

@@ -39,12 +39,12 @@ class GrpcPaymentPeersSpec extends Specification {
             }
         })
         when:
-        client.confirmed(p)
+        ((com.arman.bank.paymentservice.application.PaymentResultLookup) client).lookup(p)
         then:
         thrown(io.grpc.StatusRuntimeException)
         seen == [[p.id().toString(), p.requesterId()]]
         when:
-        client.confirmed(p)
+        ((com.arman.bank.paymentservice.application.PaymentResultLookup) client).lookup(p)
         then:
         thrown(io.grpc.StatusRuntimeException)
         seen == [[p.id().toString(), p.requesterId()], [p.id().toString(), p.requesterId()]]
@@ -71,7 +71,7 @@ class GrpcPaymentPeersSpec extends Specification {
             }
         })
         when:
-        client.confirmed(p)
+        ((com.arman.bank.paymentservice.application.PaymentResultLookup) client).lookup(p)
         then:
         thrown(IOException)
         where:
@@ -85,7 +85,7 @@ class GrpcPaymentPeersSpec extends Specification {
             }
         })
         expect:
-        client.confirmed(payment()).empty
+        ((com.arman.bank.paymentservice.application.PaymentResultLookup) client).lookup(payment()).empty
     }
     def 'directory resolution verifies recipient and wallet ownership readiness and account mapping'() {
         given:
@@ -137,5 +137,84 @@ class GrpcPaymentPeersSpec extends Specification {
         where:
         invalid << ['valid', 'foreign', 'pending', 'missing account']
     }
+    def 'application lookup port treats nonabsence rejection and empty reply as unknown without HTTP fallback'() {
+        given:
+        def scenario = rejection
+        int calls = 0
+        connect(new LedgerRpcGrpc.LedgerRpcImplBase() {
+            @Override void getConfirmedResult(PaymentIdRequest r, StreamObserver<ConfirmedResultReply> o) {
+                calls++
+                def reply = ConfirmedResultReply.newBuilder()
+                if (scenario != null) reply.setRejection(Rejection.newBuilder().setCode(scenario))
+                o.onNext(reply.build()); o.onCompleted()
+            }
+        })
+        com.arman.bank.paymentservice.application.PaymentResultLookup lookup = client
+        when:
+        lookup.lookup(payment())
+        then:
+        thrown(IOException)
+        calls == 1
+        where:
+        rejection << [RejectionCode.SERVICE_UNAVAILABLE, RejectionCode.IDEMPOTENCY_CONFLICT,
+            RejectionCode.BAD_REQUEST_REJECTED, RejectionCode.REJECTION_CODE_UNSPECIFIED, null]
+    }
+    def 'application lookup port returns only a complete ledger confirmed result'() {
+        given:
+        def p = payment()
+        connect(new LedgerRpcGrpc.LedgerRpcImplBase() {
+            @Override void getConfirmedResult(PaymentIdRequest r, StreamObserver<ConfirmedResultReply> o) {
+                assert RpcIdentity.requireRequester() == p.requesterId()
+                assert r.paymentId == p.id().toString()
+                o.onNext(ConfirmedResultReply.newBuilder().setConfirmedResult(ConfirmedResult.newBuilder()
+                    .setPaymentId(p.id().toString()).setDebitAccountId(p.debitAccountId().toString())
+                    .setCreditAccountId(p.creditAccountId().toString()).setCurrency(Currency.AED)
+                    .setAmountMinor(p.request().amountMinor()).setOutcome(TransferOutcome.INSUFFICIENT_FUNDS)).build())
+                o.onCompleted()
+            }
+        })
+        com.arman.bank.paymentservice.application.PaymentResultLookup lookup = client
+        expect:
+        lookup.lookup(p).get() == com.arman.bank.paymentservice.application.PaymentPeers.Outcome.INSUFFICIENT_FUNDS
+    }
+    def 'compatibility posting remains HTTP with the original payment id and never invokes result RPC'() {
+        given:
+        def p = payment()
+        int rpcCalls = 0
+        connect(new LedgerRpcGrpc.LedgerRpcImplBase() {
+            @Override void getConfirmedResult(PaymentIdRequest r, StreamObserver<ConfirmedResultReply> o) {
+                rpcCalls++
+                o.onError(io.grpc.Status.UNAVAILABLE.asRuntimeException())
+            }
+        })
+        client.close()
+        def http = com.sun.net.httpserver.HttpServer.create(new InetSocketAddress('localhost', 0), 0)
+        def seen = new java.util.concurrent.atomic.AtomicReference()
+        http.createContext('/v1/ledger/transfers') { exchange ->
+            try {
+                seen.set([owner: exchange.requestHeaders.getFirst('X-Identity-Id'),
+                    body: com.arman.bank.runtime.InternalHttp.JSON.readTree(exchange.requestBody)])
+                byte[] body = com.arman.bank.runtime.InternalHttp.JSON.writeValueAsBytes([
+                    payment_id: p.id().toString(), debit_account_id: p.debitAccountId().toString(),
+                    credit_account_id: p.creditAccountId().toString(), currency: 'AED', amount_minor: 125,
+                    outcome: 'INSUFFICIENT_FUNDS'])
+                exchange.responseHeaders.set('Content-Type', 'application/json')
+                exchange.sendResponseHeaders(409, body.length); exchange.responseBody.write(body)
+            } finally { exchange.close() }
+        }
+        http.start()
+        def endpoint = new RpcEndpoint('localhost', host.port())
+        client = new GrpcPaymentPeers(certificates.config('client.p12'), endpoint, endpoint, endpoint,
+            HttpPaymentPeers.postingOnly("http://localhost:${http.address.port}", 'test-payment-key-at-least-32-characters'))
+        when:
+        def result = client.post(p)
+        then:
+        result == com.arman.bank.paymentservice.application.PaymentPeers.Outcome.INSUFFICIENT_FUNDS
+        rpcCalls == 0
+        seen.get().owner == p.requesterId().toString()
+        seen.get().body.payment_id.textValue() == p.id().toString()
+        seen.get().body.amount_minor.longValue() == p.request().amountMinor()
+        cleanup:
+        http?.stop(0)
+    }
 }
-
