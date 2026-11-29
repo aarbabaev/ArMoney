@@ -85,9 +85,10 @@ GRADLE
 artifact="$module_dir/build/libs/armoney-keycloak-provider-0.1.0-isolated.jar"
 test -s "$artifact"
 
-# Exact production SPI allowlist: no historical proof factories, fixture providers or token mappers.
+# Exact nine-SPI production allowlist: notice grant guard is not a historical proof factory.
+# Fixture providers, direct historical proof factories and token mappers remain forbidden.
 services="$module_dir/src/main/resources/META-INF/services"
-test "$(find "$services" -type f | wc -l | tr -d ' ')" = 8
+test "$(find "$services" -type f | wc -l | tr -d ' ')" = 9
 printf '%s\n' com.arman.bank.sso.EmailVerificationFactory com.arman.bank.sso.PhoneVerificationFactory com.arman.bank.sso.MigrationEmailVerificationFactory | cmp - "$services/org.keycloak.authentication.RequiredActionFactory"
 printf '%s\n' com.arman.bank.sso.StrictMailtrapEmailSenderFactory | cmp - "$services/org.keycloak.email.EmailSenderProviderFactory"
 printf '%s\n' com.arman.bank.sso.PasswordProofFactory | cmp - "$services/org.keycloak.authentication.AuthenticatorFactory"
@@ -96,6 +97,7 @@ printf '%s\n' com.arman.bank.sso.CodeIntentLoginProtocolFactory | cmp - "$servic
 printf '%s\n' com.arman.bank.sso.CodeIntentTokenPolicyFactory | cmp - "$services/org.keycloak.services.clientpolicy.executor.ClientPolicyExecutorProviderFactory"
 printf '%s\n' com.arman.bank.sso.CodeIntentIntrospectionFactory | cmp - "$services/org.keycloak.protocol.oidc.TokenIntrospectionProviderFactory"
 printf '%s\n' com.arman.bank.sso.CodeIntentRegistrationFactory | cmp - "$services/org.keycloak.authentication.FormActionFactory"
+printf '%s\n' com.arman.bank.sso.HistoricalNoticeGrantFactory | cmp - "$services/org.keycloak.protocol.oidc.grants.OAuth2GrantTypeFactory"
 
 audit_dir="$(mktemp -d "$module_dir/build/package-audit.XXXXXX")"
 (cd -- "$audit_dir" && jar --extract --file "$artifact" META-INF/services)
@@ -116,6 +118,10 @@ fi
 for name in CodeIntentLoginProtocol CodeIntentLoginProtocolFactory CodeIntentTokenPolicy CodeIntentTokenPolicyFactory \
   CodeIntentIntrospection CodeIntentIntrospectionFactory CodeIntentRegistrationAction CodeIntentRegistrationFactory \
   CodeIntentRegistrationGuard CodeIntentRegistrationContinuation CodeIntentProviderConfiguration \
+  HistoricalNoticeCandidate HistoricalNoticeClient HistoricalNoticeConfiguration HistoricalNoticeContactRpc \
+  HistoricalNoticeCrypto HistoricalNoticeFlow HistoricalNoticeGrant HistoricalNoticeGrantFactory \
+  'HistoricalNoticeConfiguration$Source' 'HistoricalNoticeCrypto$Binding' 'HistoricalNoticeCrypto$Snapshot' \
+  'HistoricalNoticeCrypto$Unavailable' 'HistoricalNoticeFlow$Completion' 'HistoricalNoticeGrant$Expected' 'HistoricalNoticeGrant$1' \
   MigrationEmailVerificationFactory MigrationReadinessObservation StrictMailtrapEmailSenderFactory \
   StrictMailtrapEmailSender StrictMailtrapSmtpTransport smtp/QuietSmtpTransport \
   'smtp/QuietSmtpTransport$DataWriteObserver' 'smtp/QuietSmtpTransport$1'; do

@@ -1,4 +1,7 @@
-"""Offline build-tool selection checks. No Gradle tasks, Docker or network runs."""
+"""Offline build-tool and archive-guard checks. No Gradle, Docker or network runs.
+
+Synthetic ZIP entries exercise packaging guards only; they are not provider-runtime proof.
+"""
 import os
 from pathlib import Path
 import shlex
@@ -6,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import zipfile
 
 ROOT=Path(__file__).resolve().parents[1]
 PACKAGE=ROOT/'sso-service/provider/package-provider.sh'
@@ -65,5 +69,98 @@ class BuildGradle(unittest.TestCase):
         self.assertIn('"gradle_execution=$gradle_execution"',source)
         self.assertIn('wrapper-properties-pin; installed mode uses the pinned builder tool',source)
         self.assertNotIn('--exclude-task',source)
+
+
+SERVICES = {
+    'org.keycloak.authentication.RequiredActionFactory': ['EmailVerificationFactory', 'PhoneVerificationFactory', 'MigrationEmailVerificationFactory'],
+    'org.keycloak.email.EmailSenderProviderFactory': ['StrictMailtrapEmailSenderFactory'],
+    'org.keycloak.authentication.AuthenticatorFactory': ['PasswordProofFactory'],
+    'org.keycloak.services.resource.RealmResourceProviderFactory': ['StatusResourceFactory'],
+    'org.keycloak.protocol.LoginProtocolFactory': ['CodeIntentLoginProtocolFactory'],
+    'org.keycloak.services.clientpolicy.executor.ClientPolicyExecutorProviderFactory': ['CodeIntentTokenPolicyFactory'],
+    'org.keycloak.protocol.oidc.TokenIntrospectionProviderFactory': ['CodeIntentIntrospectionFactory'],
+    'org.keycloak.authentication.FormActionFactory': ['CodeIntentRegistrationFactory'],
+    'org.keycloak.protocol.oidc.grants.OAuth2GrantTypeFactory': ['HistoricalNoticeGrantFactory'],
+}
+DESCRIPTORS = {name: ''.join('com.arman.bank.sso.'+factory+'\n' for factory in factories) for name,factories in SERVICES.items()}
+GRANT = 'org.keycloak.protocol.oidc.grants.OAuth2GrantTypeFactory'
+HISTORICAL_CLASSES = (
+    'HistoricalNoticeCandidate', 'HistoricalNoticeClient', 'HistoricalNoticeConfiguration', 'HistoricalNoticeContactRpc',
+    'HistoricalNoticeCrypto', 'HistoricalNoticeFlow', 'HistoricalNoticeGrant', 'HistoricalNoticeGrantFactory',
+    'HistoricalNoticeConfiguration$Source', 'HistoricalNoticeCrypto$Binding', 'HistoricalNoticeCrypto$Snapshot',
+    'HistoricalNoticeCrypto$Unavailable', 'HistoricalNoticeFlow$Completion', 'HistoricalNoticeGrant$Expected', 'HistoricalNoticeGrant$1',
+)
+OLD_CLASSES = (
+    'CodeIntentLoginProtocol', 'CodeIntentLoginProtocolFactory', 'CodeIntentTokenPolicy', 'CodeIntentTokenPolicyFactory',
+    'CodeIntentIntrospection', 'CodeIntentIntrospectionFactory', 'CodeIntentRegistrationAction', 'CodeIntentRegistrationFactory',
+    'CodeIntentRegistrationGuard', 'CodeIntentRegistrationContinuation', 'CodeIntentProviderConfiguration',
+    'MigrationEmailVerificationFactory', 'MigrationReadinessObservation', 'StrictMailtrapEmailSenderFactory',
+    'StrictMailtrapEmailSender', 'StrictMailtrapSmtpTransport', 'smtp/QuietSmtpTransport',
+    'smtp/QuietSmtpTransport$DataWriteObserver', 'smtp/QuietSmtpTransport$1',
+)
+JAR = str(Path(os.environ['JAVA_HOME'])/'bin'/('jar.exe' if os.name=='nt' else 'jar')) if os.environ.get('JAVA_HOME') else shutil.which('jar')
+
+
+@unittest.skipUnless(BASH and Path(BASH).exists() and JAR and Path(JAR).exists(), 'Bash and JDK jar required')
+class PackageInventory(unittest.TestCase):
+    def audit(self, source=None, packaged=None, missing_class=None, extra_class=None):
+        source=dict(DESCRIPTORS if source is None else source)
+        packaged=dict(DESCRIPTORS if packaged is None else packaged)
+        text=PACKAGE.read_text()
+        snippet=text[text.index('# Exact nine-SPI production allowlist:'):text.index('\nmkdir -p -- "$(dirname -- "$output")"')]
+        self.assertNotIn('${gradle_command[@]}', snippet)
+        with tempfile.TemporaryDirectory(prefix='armoney-package-audit-') as temp:
+            module=Path(temp)/'module'; services=module/'src/main/resources/META-INF/services'
+            services.mkdir(parents=True); (module/'build').mkdir()
+            for name,body in source.items(): (services/name).write_bytes(body.encode())
+            artifact=Path(temp)/'synthetic.jar'
+            with zipfile.ZipFile(artifact,'w') as archive:
+                for name,body in packaged.items(): archive.writestr('META-INF/services/'+name,body)
+                # The four relocated descriptors remain permitted; no transport is loaded.
+                prefix='com.arman.bank.sso.privategrpc.io.grpc.'
+                for name in ('NameResolverProvider','LoadBalancerProvider','ManagedChannelProvider','ServerProvider'):
+                    archive.writestr('META-INF/services/'+prefix+name, prefix+'SyntheticTransportProvider\n')
+                classes=set(OLD_CLASSES+HISTORICAL_CLASSES)
+                if missing_class: classes.remove(missing_class)
+                if extra_class: classes.add(extra_class)
+                for name in classes: archive.writestr('com/arman/bank/sso/'+name+'.class',b'')
+            script='set -euo pipefail\nexport LC_ALL=C\nmodule_dir='+shlex.quote(module.as_posix())+'\nartifact='+shlex.quote(artifact.as_posix())+'\n'
+            script+='jar() { '+shlex.quote(Path(JAR).as_posix())+' "$@"; }\n'+snippet
+            return subprocess.run([BASH,'-c',script],capture_output=True,text=True,timeout=15)
+
+    def test_exact_nine_source_and_archive_descriptors_are_accepted(self):
+        result=self.audit(); self.assertEqual(result.returncode,0,result.stderr)
+
+    def test_missing_wrong_or_duplicate_notice_grant_registration_is_rejected(self):
+        for body in (None,'com.arman.bank.sso.HistoricalNoticeAuthorizationCodeGrantFactory\n',DESCRIPTORS[GRANT]*2):
+            source=dict(DESCRIPTORS)
+            if body is None: del source[GRANT]
+            else: source[GRANT]=body
+            with self.subTest(body=body): self.assertNotEqual(self.audit(source=source).returncode,0)
+
+    def test_unknown_tenth_source_and_archive_spi_are_rejected(self):
+        source=dict(DESCRIPTORS); source['org.keycloak.unknown.TenthFactory']='com.arman.bank.sso.UnknownFactory\n'
+        self.assertNotEqual(self.audit(source=source).returncode,0)
+        packaged=dict(DESCRIPTORS); packaged['org.keycloak.unknown.TenthFactory']='com.arman.bank.sso.UnknownFactory\n'
+        self.assertNotEqual(self.audit(packaged=packaged).returncode,0)
+
+    def test_archive_must_match_exact_notice_grant_descriptor(self):
+        for body in (None,'com.arman.bank.sso.CodeIntentLoginProtocolFactory\n',DESCRIPTORS[GRANT]*2):
+            packaged=dict(DESCRIPTORS)
+            if body is None: del packaged[GRANT]
+            else: packaged[GRANT]=body
+            with self.subTest(body=body): self.assertNotEqual(self.audit(packaged=packaged).returncode,0)
+
+    def test_every_new_historical_production_class_is_required(self):
+        for name in HISTORICAL_CLASSES:
+            with self.subTest(name=name): self.assertNotEqual(self.audit(missing_class=name).returncode,0)
+
+    def test_fixture_and_direct_historical_proof_factories_remain_forbidden(self):
+        for name in ('SyntheticFixture','VisibilityProbe','ObserverProbe','ProofFactory','ProofHistoricalFactory'):
+            with self.subTest(name=name): self.assertNotEqual(self.audit(extra_class=name).returncode,0)
+
+    def test_unrelocated_transport_descriptor_is_rejected(self):
+        packaged=dict(DESCRIPTORS); packaged['io.grpc.NameResolverProvider']='io.grpc.internal.DnsNameResolverProvider\n'
+        self.assertNotEqual(self.audit(packaged=packaged).returncode,0)
 
 if __name__=='__main__':unittest.main()
