@@ -71,7 +71,7 @@ for role in gateway-g1 gateway-g2 initializer observer; do
 done
 openssl rand -base64 32 | tr -d '\n' > "$secrets/owner-hmac"
 # Password hashes avoid plaintext passwords in the server ACL file.
-{ 
+{
   echo 'user default off'
   for role in gateway-g1 gateway-g2; do
     hash=$(openssl dgst -sha256 -r "$secrets/$role-password" | cut -d ' ' -f 1)

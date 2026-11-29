@@ -1,8 +1,12 @@
 # ADR 0066: Replicated Gateway admission and readiness
 
-Status: proposed design for #34; implementation waits for the actual #33
-multi-handler recovery proof and independent security review. Nothing in this
-ADR establishes implemented replication, runtime acceptance or deployment.
+Status: accepted design and opt-in implementation candidate for #34. The actual
+#33 multi-handler recovery proof passed independent financial/security review at
+revision 9fc4eb2. Ordinary RPC pools, Auth maintenance roles, Gateway admission
+and draining, and runtime preparation are implemented candidates. Actual Redis
+protocol/ACL/UID checks, multi-Gateway failover acceptance, required exact-head
+CI and verified deployment remain gates. This ADR is not evidence of deployed
+replication or PostgreSQL HA.
 
 ## Required topology and trust
 
