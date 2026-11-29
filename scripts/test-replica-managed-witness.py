@@ -16,6 +16,22 @@ spec.loader.exec_module(W)
 
 
 class Witness(unittest.TestCase):
+    def test_provision_failure_retains_closed_stage_http_and_omits_body(self):
+        for response,stage in ((503,'create'),(200,'readback')):
+            class Refused(Exception):pass
+            class Transport:
+                def request(self,*args,**kwargs):return response,b'private-token-body'
+            class Provisioner:
+                def __init__(self,transport):self.transport=transport;self.stage=stage
+                def run(self,config):
+                    self.transport.request('POST','private-path');raise Refused('private-token')
+            fake=SimpleNamespace(Transport=Transport,Provisioner=Provisioner,STAGES={'config','create','readback'},configuration=lambda raw:{})
+            with patch.object(W,'module',return_value=fake),patch.object(Path,'read_bytes',return_value=b'{}'):
+                try:W.provision_phase({'provision':'private-path'})
+                except Refused as error:value=W.failure_diagnostic(error,'provision')
+            self.assertEqual(value['provision_stage'],stage);self.assertEqual(value['http_status'],response)
+            self.assertNotIn('private',json.dumps(value))
+
     def test_failure_metadata_never_serializes_private_error_or_unknown_phase(self):
         error=W.urllib.error.HTTPError('https://private.invalid/token',403,'private-token',{},None)
         value=W.failure_diagnostic(error,'historical')

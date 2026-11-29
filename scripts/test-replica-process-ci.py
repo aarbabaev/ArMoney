@@ -18,6 +18,14 @@ spec=importlib.util.spec_from_file_location('replica_builder',ROOT/'scripts/prep
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 
 class ReplicaBuilder(unittest.TestCase):
+    def test_provision_metadata_requires_exact_stage_and_keeps_original_180_second_budget(self):
+        value={'phase':'provision','exception_type':'OTHER','http_status':409,'trace':[],'provision_stage':'create'}
+        def envelope(v):return json.dumps({'managed_failure':v})+'\nManaged replica preparation non-PASS; private diagnostics withheld'
+        self.assertEqual(m.managed_failure_metadata(envelope(value)),value)
+        self.assertIsNone(m.managed_failure_metadata(envelope(dict(value,provision_stage='private'))))
+        self.assertIsNone(m.managed_failure_metadata(envelope(dict(value,body='private'))))
+        self.assertIn("timeout=180 if name=='provision' else 360",(ROOT/'scripts/prepare-replica-process.py').read_text())
+
     def test_managed_child_failure_closed_metadata_survives_tool_and_report(self):
         value={'phase':'historical','exception_type':'HTTPError','http_status':401,'trace':[{'function':'prepare_phase','line':512}]}
         stderr=json.dumps({'managed_failure':value})+'\nManaged replica preparation non-PASS; private diagnostics withheld'

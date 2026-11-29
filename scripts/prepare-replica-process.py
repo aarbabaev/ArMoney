@@ -780,8 +780,12 @@ def managed_failure_metadata(stderr):
     except (ValueError,TypeError):return None
     if type(value) is not dict or set(value)!={'managed_failure'}:return None
     value=value['managed_failure']
-    if type(value) is not dict or set(value)!={'phase','exception_type','http_status','trace'}:return None
-    if value['phase'] not in ('historical','enroll_sender','enroll_recipient','migration','OTHER'):return None
+    if type(value) is not dict:return None
+    expected={'phase','exception_type','http_status','trace'}
+    if value.get('phase')=='provision':expected.add('provision_stage')
+    if set(value)!=expected:return None
+    if value.get('phase')=='provision' and value['provision_stage'] not in ('config','token','absent','create','clients','roles','flows','actions','profiles','policies','activate','readback'):return None
+    if value['phase'] not in ('provision','historical','enroll_sender','enroll_recipient','migration','OTHER'):return None
     if value['exception_type'] not in ('RuntimeError','ValueError','KeyError','TypeError','AssertionError','HTTPError','URLError','TimeoutError','KeyboardInterrupt','OTHER'):return None
     status=value['http_status']
     if status is not None and (type(status) is not int or not 100<=status<=599):return None
@@ -919,7 +923,7 @@ def prepare_managed_authority(runtime,profile,images,directory,helper_env):
     mounts=managed_mounts(profile);profile_path=Path(profile.inputs['provision']).parent/'profile.json'
     def phase(name,original=None,barrier=None):
         global managed_subphase
-        need(name in ('historical','enroll_sender','enroll_recipient','migration'));managed_subphase=name
+        need(name in ('provision','historical','enroll_sender','enroll_recipient','migration'));managed_subphase=name
         args=['python3','-B',str(ROOT/'scripts/replica-managed-witness.py'),'--profile',str(profile_path),'--phase',name]
         current=list(mounts)
         if original is not None:args+=['--original',str(original)];current.append((original,str(original),True))
@@ -934,15 +938,13 @@ def prepare_managed_authority(runtime,profile,images,directory,helper_env):
                 runtime.transition_managed_phase('decision_primary')
                 managed_ready(runtime,images['probe'],'auth-service',helper_env,mounts)
                 private(barrier/'ack.json',{'phase':'decision_primary','ready':True})
-        _,raw=tool(runtime,images['probe'],args,current,environment=helper_env,timeout=360,barrier=callback)
+        _,raw=tool(runtime,images['probe'],args,current,environment=helper_env,timeout=180 if name=='provision' else 360,barrier=callback)
         need(len(raw)<=131072);return json.loads(raw)
     historical=private(directory/'historical-context.json',phase('historical'))
     need('original_session' not in json.loads(historical.read_text()))
     # Provider realm provisioning creates no banking grants or bank sessions.
     # The actual provisioner runs inside the admitted network helper.
-    script=('import importlib.util,json; s=importlib.util.spec_from_file_location("provision",'+repr(str(ROOT/'scripts/provision-production-provider-fixture.py'))+');m=importlib.util.module_from_spec(s);s.loader.exec_module(m);c=m.configuration(open('+repr(profile.inputs['provision'])+',"rb").read());r=m.Provisioner(m.Transport()).run(c);assert r["status"]=="configured"')
-    managed_subphase='provision'
-    tool(runtime,images['probe'],('python3','-B','-c',script),mounts,environment=helper_env,timeout=180)
+    need(phase('provision')=={'state':'provider_configured'})
     managed_subphase='managed_sender'
     runtime.transition_managed_phase('managed_sender')
     for role in ('auth-service','auth-b','production-controller'):managed_ready(runtime,images['probe'],role,helper_env,mounts)

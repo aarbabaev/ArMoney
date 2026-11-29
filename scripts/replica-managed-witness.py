@@ -496,11 +496,34 @@ def initialize_migration_provider(core, target, provision_path, deadline, provid
     bounded(deadline)
 
 
+def provision_phase(profile):
+    provision=module(ROOT/'scripts/provision-production-provider-fixture.py','replica_provision')
+    last_status=None
+    class ObservedTransport(provision.Transport):
+        def request(self,*args,**kwargs):
+            nonlocal last_status
+            last_status=None
+            status,raw=super().request(*args,**kwargs);last_status=status
+            return status,raw
+    runner=provision.Provisioner(ObservedTransport())
+    try:
+        config=provision.configuration(Path(profile['provision']).read_bytes())
+        result=runner.run(config)
+        require(result['status']=='configured')
+        return {'state':'provider_configured'}
+    except Exception as failure:
+        failure.provision_stage=runner.stage if runner.stage in provision.STAGES else 'config'
+        failure.provision_http_status=last_status if type(last_status) is int and 100<=last_status<=599 else None
+        raise
+
+
 def prepare_phase(profile, phase, original=None, barrier=None):
     """Called only by an admitted fresh-daemon parent helper, before final seal."""
     core, migration = drivers()
     profile = profile_inputs(profile)
     deadline = time.monotonic() + 300
+    if phase=='provision':
+        return provision_phase(profile)
     role = {'historical': 'migration', 'enroll_sender': 'sender', 'enroll_recipient': 'recipient', 'migration': 'migration'}[phase]
     target = core.configuration(core.read_private(profile['acceptance'][role]))
     wire = core.Wire(target); wire.deadline = deadline; wire.control_pacer = core.ControlPacer(deadline)
@@ -529,7 +552,7 @@ def prepare_phase(profile, phase, original=None, barrier=None):
 
 def failure_diagnostic(error, phase):
     """Closed metadata only; never exception messages, bodies or private values."""
-    phases=('historical','enroll_sender','enroll_recipient','migration')
+    phases=('provision','historical','enroll_sender','enroll_recipient','migration')
     names=('RuntimeError','ValueError','KeyError','TypeError','AssertionError','HTTPError','URLError','TimeoutError','KeyboardInterrupt')
     frames=[];tb=error.__traceback__
     while tb is not None:
@@ -538,14 +561,18 @@ def failure_diagnostic(error, phase):
             frames.append({'function':code.co_name,'line':tb.tb_lineno})
         tb=tb.tb_next
     status=error.code if isinstance(error,urllib.error.HTTPError) else None
-    return {'phase':phase if phase in phases else 'OTHER','exception_type':type(error).__name__ if type(error).__name__ in names else 'OTHER',
+    result={'phase':phase if phase in phases else 'OTHER','exception_type':type(error).__name__ if type(error).__name__ in names else 'OTHER',
             'http_status':status if type(status) is int and 100<=status<=599 else None,'trace':frames[-6:]}
+    if phase=='provision':
+        result['provision_stage']=getattr(error,'provision_stage','config')
+        result['http_status']=getattr(error,'provision_http_status',None)
+    return result
 
 
 def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument('--profile', required=True)
-    parser.add_argument('--phase', required=True, choices=('historical', 'enroll_sender', 'enroll_recipient', 'migration'))
+    parser.add_argument('--phase', required=True, choices=('provision', 'historical', 'enroll_sender', 'enroll_recipient', 'migration'))
     parser.add_argument('--original')
     parser.add_argument('--barrier', type=Path)
     args = parser.parse_args()
