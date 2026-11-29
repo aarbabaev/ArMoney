@@ -12,6 +12,8 @@ public final class CodeIntentLoginProtocolFactory extends OIDCLoginProtocolFacto
     private CodeIntentProviderConfiguration configuration;
     private CodeIntentResources resources;
     private boolean closed;
+    private org.keycloak.models.KeycloakSessionFactory sessionFactory;
+    @Override public void postInit(org.keycloak.models.KeycloakSessionFactory factory){super.postInit(factory);sessionFactory=factory;}
     public CodeIntentLoginProtocolFactory(){}
     /** Package-private synthetic collaborator seam; the supplied resources transfer ownership. */
     CodeIntentLoginProtocolFactory(CodeIntentProviderConfiguration configuration,CodeIntentResources resources){this.configuration=java.util.Objects.requireNonNull(configuration);this.resources=resources;}
@@ -23,7 +25,12 @@ public final class CodeIntentLoginProtocolFactory extends OIDCLoginProtocolFacto
     synchronized CodeIntentProviderConfiguration configuration(){if(closed||configuration==null)throw new IllegalStateException("Code-intent provider unavailable");return configuration;}
     synchronized CodeIntentResources resources(){
         var settings=configuration();if(!settings.enabled())throw new IllegalStateException("Code-intent provider unavailable");
-        if(resources==null)resources=CodeIntentResources.open(settings.environment(),settings.keyMaterial()).orElseThrow(()->new IllegalStateException("Code-intent provider unavailable"));
+        if(resources==null){
+            if("grpc".equals(settings.environment().get("INTERNAL_RPC_TRANSPORT"))){
+                if(sessionFactory==null)throw new IllegalStateException("Code-intent runtime unavailable");
+                resources=CodeIntentResources.openRpc(settings,StatusResourceFactory.owner(sessionFactory).resources().client());
+            }else resources=CodeIntentResources.open(settings.environment(),settings.keyMaterial()).orElseThrow(()->new IllegalStateException("Code-intent provider unavailable"));
+        }
         return resources;
     }
     static CodeIntentLoginProtocolFactory owner(KeycloakSession session){

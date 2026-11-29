@@ -7,3 +7,14 @@ Policy source/chunks stage in a separate PostgreSQL transaction. Digest and immu
 Delegation handle stays request-local and is never persisted or sent to a provider. Direction-specific keys authenticate fixed gateway callbacks; authoritative sessions remain in gateway. Typed financial facts are rendered by the service, while provider output can choose only validated read specialists and cite local policy evidence. Request budgets/cancellation and final authorization checks live outside prompts. Conversations are not stored; external retention remains governed by provider/account controls despite store=false.
 
 Policy prose is extractive: the structured planner selects a finite approved policy intent; the server derives a specific generic question and retrieval phrase, filters approved demonstration sections, then quotes exact selected source excerpts. The model cannot introduce factual answer prose. Unsupported policy categories return fixed insufficient evidence. This trades open-ended answering for traceability and faithful question categories; new categories require explicit intent/section extension and evaluation. Independent model evaluation still checks relevance and intent selection.
+
+The optional private transport uses purpose-specific unary gRPC adapters and the
+authoritative versioned assistant/gateway proto artifacts. It preserves the
+existing HTTP endpoint and domain/application ports. Generated SDK types stay in
+adapters. Dedicated credentials plus mTLS authenticate transport; only the
+origin gateway's live request-local delegation authorizes owner-scoped reads.
+Standard private Health.Check shares local readiness, without peer probes or a
+turn handle. Startup rejects unsupported TLS configuration rather than silently
+weakening trust. Rollout defaults to HTTP and never falls back after an RPC is
+sent. No persistence, policy-ingestion, egress or financial authority changes are
+introduced. See repository ADR 0062 for the integrated transport boundary.

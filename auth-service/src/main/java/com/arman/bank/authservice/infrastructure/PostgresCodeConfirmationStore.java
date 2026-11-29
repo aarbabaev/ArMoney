@@ -41,7 +41,7 @@ public final class PostgresCodeConfirmationStore implements CodeConfirmationStor
         private boolean admitted,completed;
         private Scoped(PostgresLoginRequestScope.Request owned){this.owned=owned;}
         @Override public Admission admit(LoginProof.Resolve code){
-            owned.check();if(admitted)throw CodeConfirmation.unavailable();admitted=true;long monotonicStart=System.nanoTime();LoginProof.validate(code,policy);
+            owned.check();if(admitted)throw CodeConfirmation.unavailable();admitted=true;long monotonicStart=AuthSsoRpcBudget.originalStartedOrNow();LoginProof.validate(code,policy);
             var anchored=owned.transaction(sql->{
                 var context=intents.confirmationContext(sql,owned.actor(),code);
                 if(context.isMigration()&&userCurrent==null)throw CodeConfirmation.unavailable();

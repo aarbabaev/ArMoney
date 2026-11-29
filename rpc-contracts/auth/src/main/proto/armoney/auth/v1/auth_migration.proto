@@ -1,0 +1,138 @@
+syntax = "proto3";
+package armoney.auth.v1;
+option java_package = "com.arman.bank.rpc.auth.v1";
+option java_multiple_files = true;
+option java_outer_classname = "AuthMigrationContract";
+
+// Dedicated purpose credentials and server-mapped writers are metadata, never payload authority.
+service AuthMigrationRpc {
+  rpc GetDecision(MigrationDecisionRequest) returns (MigrationDecisionReply);
+  rpc GetPublicationEvidence(MigrationEvidenceRequest) returns (MigrationEvidenceReply);
+  rpc SuspendUserMutation(MigrationMutationRequest) returns (MigrationMutationReply);
+}
+enum MigrationRejectionCode {
+  MIGRATION_REJECTION_CODE_UNSPECIFIED = 0;
+  MIGRATION_BAD_INPUT = 1;
+  MIGRATION_UNAUTHORIZED = 2;
+  MIGRATION_CONFLICT = 3;
+  MIGRATION_RATE_LIMITED = 4;
+  MIGRATION_UNAVAILABLE = 5;
+}
+message MigrationRejection {
+  optional MigrationRejectionCode code = 1;
+  optional int32 retry_after_seconds = 2;
+}
+enum MigrationPublicationState {
+  MIGRATION_PUBLICATION_STATE_UNSPECIFIED = 0;
+  PUBLICATION_AUTHORIZED = 1;
+  PUBLICATION_COMPLETED = 2;
+}
+message MigrationDecisionRequest {
+  optional string migration_id = 1;
+  optional string stage_operation_id = 2;
+  optional string command_id = 3;
+  optional string payload_hash = 4;
+}
+message MigrationEvidenceRequest {
+  optional string migration_id = 1;
+  optional string decision_id = 2;
+  optional string stage_operation_id = 3;
+  optional string command_id = 4;
+  optional string payload_hash = 5;
+}
+message MigrationDecision {
+  optional string decision_id = 1;
+  optional string migration_id = 2;
+  optional string stage_operation_id = 3;
+  optional string payload_hash = 4;
+  optional MigrationPublicationState state = 5;
+}
+message MigrationEvidence {
+  optional int64 protocol_version = 1;
+  optional string migration_id = 2;
+  optional string decision_id = 3;
+  optional string stage_operation_id = 4;
+  optional string identity_id = 5;
+  optional string baseline_hash = 6;
+  optional string stage_ack_hash = 7;
+  optional int64 email_contact_version = 8;
+  optional string email_digest = 9;
+  optional string email_receipt_id = 10;
+  optional int64 email_receipt_generation = 11;
+  optional string phone_receipt_id = 12;
+  optional int64 phone_receipt_generation = 13;
+  optional string receipt_snapshot_hash = 14;
+  optional int64 policy_version = 15;
+  optional string payload_hash = 16;
+  optional MigrationPublicationState state = 17;
+}
+message MigrationBaseline {
+  optional string migration_id = 1;
+  optional string decision_id = 2;
+  optional int64 publication_revision = 3;
+  optional string final_ack_hash = 4;
+}
+message MigrationBefore {
+  optional string profile_id = 1;
+  optional string shard_id = 2;
+  optional int64 baseline_generation = 3;
+  optional int64 contact_mutation_revision = 4;
+  optional bool projection_present = 5;
+  // Absent iff projection_present is explicitly false; otherwise all three required positive.
+  optional int64 projection_revision = 6;
+  optional int64 phone_contact_version = 7;
+  optional int64 verification_epoch = 8;
+}
+message MigrationAfter {
+  optional int64 expected_version = 1;
+  optional int64 version = 2;
+  optional int64 phone_contact_version = 3;
+  optional int64 verification_epoch = 4;
+  optional string projection_payload_hash = 5;
+}
+message MigrationMutationRequest {
+  optional int64 protocol_version = 1;
+  optional string operation_id = 2;
+  optional string identity_id = 3;
+  MigrationBaseline baseline = 4; // Absent maps to explicit domain null, never an empty object.
+  MigrationBefore before = 5; // Absent maps to explicit domain null.
+  MigrationAfter after = 6;
+  optional string payload_hash = 7;
+}
+enum MigrationMutationOutcome {
+  MIGRATION_MUTATION_OUTCOME_UNSPECIFIED = 0;
+  MUTATION_NOT_MIG = 1;
+  MUTATION_SUSPENDED = 2;
+}
+enum MigrationBindingSource {
+  MIGRATION_BINDING_SOURCE_UNSPECIFIED = 0;
+  BINDING_MIG = 1;
+}
+message MigrationBinding {
+  optional MigrationBindingSource source_kind = 1;
+  optional string migration_id = 2;
+  optional string decision_id = 3;
+  optional int64 classification_generation = 4;
+  optional int64 previous_epoch = 5;
+  optional int64 previous_source_revision = 6;
+  optional int64 resulting_epoch = 7;
+  optional int64 resulting_source_revision = 8;
+}
+message MigrationMutationResult {
+  optional int64 protocol_version = 1;
+  optional string operation_id = 2;
+  optional string identity_id = 3;
+  optional string payload_hash = 4;
+  optional MigrationMutationOutcome outcome = 5;
+  MigrationBinding binding = 6; // Required exactly for SUSPENDED, absent exactly for NOT_MIG.
+  optional int64 recorded_at_us = 7;
+}
+message MigrationDecisionReply {
+  oneof result { MigrationDecision decision = 1; MigrationRejection rejection = 2; }
+}
+message MigrationEvidenceReply {
+  oneof result { MigrationEvidence evidence = 1; MigrationRejection rejection = 2; }
+}
+message MigrationMutationReply {
+  oneof result { MigrationMutationResult mutation = 1; MigrationRejection rejection = 2; }
+}

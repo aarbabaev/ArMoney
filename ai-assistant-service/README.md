@@ -59,3 +59,63 @@ dotnet run --project evaluations/Assistant.Evaluation.csproj -c Release
 Tests require an explicitly disposable PostgreSQL connection and fail if absent; transport/mock tests are not provider quality evidence. Actual evaluation fixture/report procedure is in evaluations/README.md. Repository Gradle checks, Android checks, isolated Compose smoke and independent QA/security/review remain integration gates. Do not mark delivery complete on health or mocked tests alone.
 
 OpenAI is external even when application/index are local. Responses use `store=false`, no server conversation objects. It does not imply zero retention: official [data controls](https://developers.openai.com/api/docs/guides/your-data) describe abuse monitoring retention up to30 days, subject to account controls. No zero-retention account setup is claimed. Source APIs: [Responses structured output](https://developers.openai.com/api/docs/guides/structured-outputs), [.NET support](https://learn.microsoft.com/en-us/dotnet/core/releases-and-support), [Npgsql10](https://www.npgsql.org/doc/release-notes/10.0.html), [pgvector exact retrieval](https://github.com/pgvector/pgvector).
+
+## Optional private gRPC transport
+
+`INTERNAL_GRPC_ENABLED=true` adds a private HTTP/2 mTLS listener on
+`INTERNAL_GRPC_BIND_ADDRESS` (default `0.0.0.0`) and `INTERNAL_GRPC_PORT`
+(default `9090`). HTTP health remains on port 8080. The default is disabled.
+`INTERNAL_RPC_TRANSPORT=grpc` independently selects typed gateway read callbacks;
+its default is `http`. Enabled callbacks require `GATEWAY_GRPC_TARGET=host:port`
+pointing to the gateway instance that created the request-local delegation.
+There are no automatic RPC retries, hedging or HTTP fallback after dispatch.
+
+Both opt-ins require PKCS12 files in `RPC_TLS_KEYSTORE_LOCATION` and
+`RPC_TLS_TRUSTSTORE_LOCATION`, their `RPC_TLS_KEYSTORE_PASSWORD` and
+`RPC_TLS_TRUSTSTORE_PASSWORD`, and `RPC_TLS_KEY_PASSWORD`. The .NET loader requires
+the key password to equal the keystore password; unequal values fail startup.
+The key store contains exactly one private-key certificate. Trust stores contain
+CA certificates only. Private PKI chains, explicit client/server EKUs and server
+SAN/hostname are validated; no system-root substitution or acceptance callback
+bypasses certificate checks. Certificate downloads and external CRL fetching are
+disabled; certificate rotation/revocation provisioning remains an operator duty.
+No certificate material or password belongs in the image or repository. Linux uses ephemeral in-memory private keys. Windows uses the current-user key set without PersistKeySet because Schannel rejects ephemeral keys; certificate disposal releases imported keys. The original PKCS12 files remain operator-provisioned.
+
+The authoritative versioned wire contracts live in
+`rpc-contracts/assistant/.../assistant.proto` and
+`rpc-contracts/gateway/.../gateway_assistant.proto`. Generated types remain in
+adapters. Respond requires exactly one `x-gateway-assistant-key` and one opaque
+43-character `x-assistant-delegation`; callbacks use the opposite purpose key.
+Bearer, global bank service and identity metadata are rejected. Standard private
+`grpc.health.v1.Health/Check` uses the inbound purpose key with no delegation and
+the same configuration/database/effective-index readiness predicate as HTTP.
+It does not call gateway or provider. Health Watch/reflection are not exposed.
+
+Requests are capped at 4 KiB, Respond replies at 32 KiB, callback replies at
+64 KiB and request metadata at 16 KiB. Existing JSON response limits are retained
+as well. Four shared HTTP/RPC turn permits and a 30-second turn cancellation
+budget remain; callbacks use at most ten seconds and propagate turn cancellation.
+Typed optional fields distinguish missing monetary zero from explicit zero.
+The wallet-facts wrapper preserves JSON null versus an empty list. Unknown
+currency/direction/status values, missing required callback fields, duplicates,
+invalid history order and uncertain reads fail closed.
+
+Build from repository-root Docker context using `ai-assistant-service/Dockerfile`
+and its restrictive Dockerfile-specific ignore file. The build consumes the two
+authoritative proto trees directly, without schema copies. Runtime has no Java
+service implementation dependency and never receives `INTERNAL_AUTH_KEY`.
+
+A focused synthetic transport suite is available under a serialized build lease:
+
+```sh
+dotnet run --project ai-assistant-service/rpc-tests/Assistant.Rpc.Tests.csproj -c Release
+```
+
+It generates temporary certificates and uses real local HTTP/2 mTLS sockets with
+synthetic application/provider fixtures. It establishes transport and mapping
+behavior only. Existing mandatory disposable PostgreSQL tests, independent Java
+interop/gateway revocation and evidence checks, exact-head CI and Compose
+acceptance remain separate integration gates. No actual provider quality result
+is implied by this transport suite.
+
+Vendor references for this adapter: [Microsoft gRPC configuration](https://learn.microsoft.com/en-us/aspnet/core/grpc/configuration?view=aspnetcore-10.0), [certificate authentication](https://learn.microsoft.com/en-us/aspnet/core/grpc/authn-and-authz?view=aspnetcore-10.0), [SslStream platform/key limitations](https://learn.microsoft.com/en-us/dotnet/core/extensions/sslstream-troubleshooting), [X509CertificateLoader](https://learn.microsoft.com/en-us/dotnet/api/system.security.cryptography.x509certificates.x509certificateloader?view=net-10.0). Package pins are Grpc.AspNetCore.Server, Grpc.Net.Client, Grpc.Tools and Grpc.HealthCheck 2.76.0, plus Google.Protobuf 3.33.1. These are explicit verified compatible pins, without a claim that they are the newest releases. Audit resolved direct/transitive packages against the official NuGet feed during integration; vendor documentation and package availability alone do not establish vulnerability clearance.

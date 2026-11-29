@@ -1,10 +1,18 @@
-plugins { id 'java-library' }
+plugins {
+    id 'java-library'
+    id 'com.gradleup.shadow' version '9.2.2'
+}
 group = 'com.arman.bank'
 version = '0.1.0'
 repositories { mavenCentral() }
 java { toolchain { languageVersion = JavaLanguageVersion.of(21) } }
 def keycloakVersion = '26.7.4'
 dependencies {
+    implementation('com.arman.bank:platform-runtime:0.1.0') {
+        capabilities { requireCapability('com.arman.bank:armoney-private-rpc-transport') }
+    }
+    implementation 'com.arman.bank.rpc:sso:0.1.0'
+    implementation 'com.arman.bank.rpc:auth:0.1.0'
     compileOnly "org.keycloak:keycloak-server-spi:${keycloakVersion}"
     compileOnly "org.keycloak:keycloak-server-spi-private:${keycloakVersion}"
     compileOnly "org.keycloak:keycloak-services:${keycloakVersion}"
@@ -16,3 +24,50 @@ dependencies {
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 }
 tasks.withType(Test).configureEach { useJUnitPlatform() }
+
+// Added transport libraries stay in a provider-private namespace.
+tasks.named('shadowJar') {
+    archiveClassifier = 'isolated'
+    relocate 'io.grpc', 'com.arman.bank.sso.privategrpc.io.grpc'
+    relocate 'com.google', 'com.arman.bank.sso.privategrpc.com.google'
+    relocate 'io.netty', 'com.arman.bank.sso.privategrpc.io.netty'
+    relocate 'io.perfmark', 'com.arman.bank.sso.privategrpc.io.perfmark'
+    relocate 'javax.annotation', 'com.arman.bank.sso.privategrpc.javax.annotation'
+    relocate 'android.annotation', 'com.arman.bank.sso.privategrpc.android.annotation'
+    relocate 'org.codehaus.mojo.animal_sniffer', 'com.arman.bank.sso.privategrpc.org.codehaus.mojo.animal_sniffer'
+    relocate 'org.jspecify.annotations', 'com.arman.bank.sso.privategrpc.org.jspecify.annotations'
+    relocate 'com.arman.bank.runtime.rpc', 'com.arman.bank.sso.privategrpc.transport'
+    mergeServiceFiles { exclude 'META-INF/services/org.keycloak.*' }
+    // Netty's optional BlockHound integration is not part of the provider contract.
+    exclude 'META-INF/services/reactor.blockhound.integration.BlockHoundIntegration'
+    exclude 'META-INF/*.SF', 'META-INF/*.RSA', 'META-INF/*.DSA'
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
+}
+
+tasks.register('verifyIsolatedProvider') {
+    dependsOn tasks.named('shadowJar')
+    doLast {
+        def archive = tasks.named('shadowJar').get().archiveFile
+        def expected = file('src/main/resources/META-INF/services').listFiles().collectEntries { [(it.name): it.text] }
+        def found = [:]
+        zipTree(archive).visit { entry ->
+            if (entry.directory) return
+            def name = entry.path
+            if (name.endsWith('.class') && !name.startsWith('com/arman/bank/sso/') && !name.startsWith('com/arman/bank/rpc/sso/') && !name.startsWith('com/arman/bank/rpc/auth/')) {
+                throw new GradleException('Class outside isolated provider namespace rejected')
+            }
+            if (name.startsWith('META-INF/services/')) {
+                def service = name.substring('META-INF/services/'.length())
+                if (expected.containsKey(service)) found[service] = entry.file.text
+                else if (!service.startsWith('com.arman.bank.sso.privategrpc.io.grpc.'))
+                    throw new GradleException('Unexpected provider service descriptor')
+            }
+        }
+        if (expected.size() != 8 || found != expected) throw new GradleException('Keycloak SPI allowlist changed')
+        def forbidden = ['javalin','HikariCP','jooq','flyway-core','postgresql','jackson-databind','keycloak-services']
+        if (configurations.runtimeClasspath.resolvedConfiguration.resolvedArtifacts.any { forbidden.contains(it.name) })
+            throw new GradleException('Host or database runtime dependency rejected')
+    }
+}
+tasks.named('check') { dependsOn tasks.named('verifyIsolatedProvider') }

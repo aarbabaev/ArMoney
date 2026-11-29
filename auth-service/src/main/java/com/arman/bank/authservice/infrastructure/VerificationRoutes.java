@@ -55,21 +55,41 @@ public final class VerificationRoutes {
             var body = body(ctx, "command_id", "purpose", "contact_version");
             Result result = authority==null?service.issue(new ChallengeCommand(uuid(body,"command_id"),uuid(ctx.pathParam("id")),binding(body),purpose(body),version(body)))
                 :authority.issue("sso-provider",new IdentityVerification.Issue(uuid(body,"command_id"),uuid(ctx.pathParam("id")),flow(body),purpose(body),version(body)));
-            if(result.challengeId()==null||!"PENDING_DELIVERY".equals(result.state()))throw new Failure(Error.UNAVAILABLE);
-            var response = new LinkedHashMap<String, Object>();
-            response.put("challenge_id", result.challengeId()); response.put("state", safeState(result.state()));
-            response.put("expires_at", result.expiresAt() == null ? null : result.expiresAt().toString());
-            response.put("resend_at", result.resendAt() == null ? null : result.resendAt().toString());
-            response.put("attempts_remaining", result.attemptsRemaining());
-            return response;
+            return challenge(result);
         }));
         config.routes.post("/internal/enrollments/{id}/challenges/{challenge}/consume", ctx -> handle(ctx, () -> {
             var body = body(ctx, "command_id", "purpose", "contact_version", "code");
             Result result = authority==null?service.consume(new ConsumeCommand(uuid(body,"command_id"),uuid(ctx.pathParam("id")),uuid(ctx.pathParam("challenge")),binding(body),purpose(body),version(body),text(body,"code",6)))
                 :authority.consume("sso-provider",new IdentityVerification.Consume(uuid(body,"command_id"),uuid(ctx.pathParam("id")),uuid(ctx.pathParam("challenge")),flow(body),purpose(body),version(body),text(body,"code",6)));
-            if(result.receiptId()==null||!"CONSUMED".equals(result.state())||result.contactVersion()!=version(body))throw new Failure(Error.UNAVAILABLE);
-            return Map.of("receipt_id", result.receiptId(), "contact_version", result.contactVersion(), "state", safeState(result.state()));
+            return consumed(result,version(body));
         }));
+    }
+    boolean rpcEnabled(){return authority!=null;}
+    com.arman.bank.runtime.rpc.RpcMethodPolicy rpcPolicy(){return AuthSsoRpcAdapter.policy("x-armoney-sso-bridge-key","sso-provider",bridgeKey);}
+    private void rpcWriter(String writer){if(authority==null||!"sso-provider".equals(writer))throw new Failure(Error.BINDING);AuthSsoRpcBudget.check();}
+    Map<String,Object> rpcEnroll(String writer,IdentityVerification.Enrollment input){
+        rpcWriter(writer);
+        if(!VerificationService.canonicalPhone(input.phone())||!input.email().equals(VerificationService.normalizeEmail(input.email())))throw new Failure(Error.BAD_INPUT);
+        var result=enrollment(authority.enroll(writer,input));AuthSsoRpcBudget.check();return result;
+    }
+    Map<String,Object> rpcStatus(String writer,UUID id,IdentityVerification.Flow flow){
+        rpcWriter(writer);var result=enrollment(authority.status(writer,id,flow));AuthSsoRpcBudget.check();return result;
+    }
+    Map<String,Object> rpcIssue(String writer,IdentityVerification.Issue input){
+        rpcWriter(writer);var result=challenge(authority.issue(writer,input));AuthSsoRpcBudget.check();return result;
+    }
+    Map<String,Object> rpcConsume(String writer,IdentityVerification.Consume input){
+        rpcWriter(writer);var result=consumed(authority.consume(writer,input),input.contactVersion());AuthSsoRpcBudget.check();return result;
+    }
+    private static Map<String,Object> challenge(Result result){
+        if(result.challengeId()==null||!"PENDING_DELIVERY".equals(result.state()))throw new Failure(Error.UNAVAILABLE);
+        var response=new LinkedHashMap<String,Object>();response.put("challenge_id",result.challengeId());response.put("state",safeState(result.state()));
+        response.put("expires_at",result.expiresAt()==null?null:result.expiresAt().toString());response.put("resend_at",result.resendAt()==null?null:result.resendAt().toString());
+        response.put("attempts_remaining",result.attemptsRemaining());return response;
+    }
+    private static Map<String,Object> consumed(Result result,int version){
+        if(result.receiptId()==null||!"CONSUMED".equals(result.state())||result.contactVersion()!=version)throw new Failure(Error.UNAVAILABLE);
+        return Map.of("receipt_id",result.receiptId(),"contact_version",result.contactVersion(),"state",safeState(result.state()));
     }
     @FunctionalInterface private interface Action { Map<String, Object> run(); }
     private void handle(Context ctx, Action action) {

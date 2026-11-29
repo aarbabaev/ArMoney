@@ -1,2 +1,7 @@
 // Application conventions are configured in the root build.
-dependencies { testImplementation 'org.flywaydb:flyway-core:11.13.2' }
+dependencies {
+    implementation project(':rpc-contracts:wallet')
+    implementation project(':rpc-contracts:ledger')
+    testImplementation(testFixtures(project(':platform-runtime')))
+    testImplementation 'org.flywaydb:flyway-core:11.13.2'
+}

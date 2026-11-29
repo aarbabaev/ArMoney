@@ -122,6 +122,8 @@ public final class AuthRoutes {
         });
     }
 
+    Semaphore hashingSlots() { return hashingSlots; }
+
     private void withHashSlot(Context ctx, Runnable action) {
         if (!hashingSlots.tryAcquire()) {
             ctx.header("Retry-After", "1");

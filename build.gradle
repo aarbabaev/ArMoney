@@ -4,7 +4,8 @@ allprojects {
     version = '0.1.0'
     repositories { mavenCentral() }
 }
-subprojects {
+def serviceProjects = subprojects.findAll { it.path != ':rpc-contracts' && !it.path.startsWith(':rpc-contracts:') }
+configure(serviceProjects) {
     apply plugin: 'java-library'
     apply plugin: 'groovy'
     java { toolchain { languageVersion = JavaLanguageVersion.of(21) } }
@@ -31,7 +32,7 @@ subprojects {
     test { exclude '**/*IntegrationSpec.class' }
     check { dependsOn integrationTest }
 }
-configure(subprojects.findAll { it.name != 'platform-runtime' }) {
+configure(serviceProjects.findAll { it.name != 'platform-runtime' }) {
     apply plugin: 'application'
     dependencies { implementation project(':platform-runtime') }
     application { mainClass = 'com.arman.bank.' + project.name.replace('-', '') + '.Main' }

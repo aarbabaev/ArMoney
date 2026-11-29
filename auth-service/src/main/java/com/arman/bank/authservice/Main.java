@@ -22,6 +22,7 @@ public final class Main {
     }
 
     public static void main(String[] args) throws Exception {
+        var rpcConfiguration = com.arman.bank.runtime.rpc.RpcConfiguration.from(System.getenv());
         var deliveryConfig = new com.arman.bank.authservice.infrastructure.VerificationDeliveryConfiguration(System.getenv());
         var projectionConfig = new com.arman.bank.authservice.infrastructure.VerificationProjectionConfiguration(System.getenv());
         var authorityConfig = new com.arman.bank.authservice.infrastructure.VerificationAuthorityConfiguration(System.getenv());
@@ -43,6 +44,7 @@ public final class Main {
         com.arman.bank.authservice.infrastructure.LegacyMigrationResources migrationResources = null;
         com.arman.bank.authservice.infrastructure.MigrationUserRevisionResources revisionResources = null;
         ServiceRuntime startedRuntime = null;
+        com.arman.bank.runtime.rpc.RpcServerHost startedRpc = null;
         try {
             authorityResources = authorityConfig.open(database);
             revisionResources = com.arman.bank.authservice.infrastructure.MigrationUserRevisionResources.open(
@@ -83,11 +85,33 @@ public final class Main {
                 selectedRoutes.add(new com.arman.bank.runtime.InternalHttp.DedicatedRoute("POST", com.arman.bank.authservice.infrastructure.LegacyMigrationFinalizationRoutes.PREFIX + "publication-evidence"));
             }
             if (revision != null) selectedRoutes.add(new com.arman.bank.runtime.InternalHttp.DedicatedRoute("POST", com.arman.bank.authservice.infrastructure.MigrationUserMutationRoutes.PATH));
+            com.arman.bank.authservice.application.SsoTokens currentSsoTokens = provider == null ? token -> {
+                throw new com.arman.bank.authservice.application.AuthFailure(com.arman.bank.authservice.application.AuthFailure.Kind.UNAVAILABLE);
+            } : provider;
             var routes = new AuthRoutes(auth,
-                    serviceKey, provider == null ? token -> {
-                        throw new com.arman.bank.authservice.application.AuthFailure(com.arman.bank.authservice.application.AuthFailure.Kind.UNAVAILABLE);
-                    } : provider);
-            java.util.function.BooleanSupplier readiness = database::ready;
+                    serviceKey, currentSsoTokens);
+            java.util.function.BooleanSupplier ownerReadiness = database::ready;
+            final com.arman.bank.runtime.rpc.RpcServerHost rpc;
+            if (rpcConfiguration.enabled()) {
+                var services = new java.util.ArrayList<io.grpc.BindableService>();
+                var core = new com.arman.bank.authservice.infrastructure.AuthRpcAdapter(auth, currentSsoTokens, routes);
+                services.add(core);
+                var policies = new java.util.HashMap<String,com.arman.bank.runtime.rpc.RpcMethodPolicy>();
+                var corePolicy = com.arman.bank.runtime.rpc.RpcMethodPolicy.core(serviceKey);
+                for (var method : core.bindService().getMethods()) policies.put(method.getMethodDescriptor().getFullMethodName(), corePolicy);
+                policies.put(io.grpc.health.v1.HealthGrpc.getCheckMethod().getFullMethodName(), corePolicy);
+                if (migration != null) {
+                    var migrationRpc = com.arman.bank.authservice.infrastructure.AuthMigrationRpcAdapter.configured(
+                        migration.decisionRoutes(), migrationConfig, revision == null ? null : revision.mutationRoutes(), revisionConfig);
+                    services.add(migrationRpc); policies.putAll(migrationRpc.policies());
+                }
+                var ssoRpc = com.arman.bank.authservice.infrastructure.AuthSsoRpcAdapter.configured(
+                    verificationAuthority == null ? null : verificationAuthority.routes(), loginProofRoutes, confirmation);
+                if (ssoRpc.isPresent()) { services.add(ssoRpc.get()); policies.putAll(ssoRpc.get().policies()); }
+                rpc = com.arman.bank.runtime.rpc.RpcServerHost.start(rpcConfiguration, ownerReadiness, services, policies);
+            } else rpc = com.arman.bank.runtime.rpc.RpcServerHost.start(rpcConfiguration, ownerReadiness, java.util.List.of());
+            startedRpc = rpc;
+            java.util.function.BooleanSupplier readiness = () -> ownerReadiness.getAsBoolean() && rpc.isReady();
             var metrics = new OperationalMetrics();
             var runtime = ServiceRuntime.start("auth-service", Integer.parseInt(System.getenv().getOrDefault("PORT", "8080")),
                     readiness, database, config -> {
@@ -106,6 +130,7 @@ public final class Main {
             if (verificationWorker != null) verificationWorker.start();
             if (projectionWorker != null) projectionWorker.start();
             Runtime.getRuntime().addShutdownHook(new Thread(() -> closeResources(null,
+                    rpc::close,
                     () -> { if (migration != null) migration.close(); },
                     managed::close,
                     () -> { if (confirmation != null) confirmation.close(); },
@@ -126,7 +151,9 @@ public final class Main {
             var registrationProfiles = profiles;
             var provider = sso;
             var runtime = startedRuntime;
+            var rpc = startedRpc;
             closeResources(failure,
+                    () -> { if (rpc != null) rpc.close(); },
                     () -> { if (migration != null) migration.close(); },
                     () -> { if (managed != null) managed.close(); },
                     () -> { if (confirmation != null) confirmation.close(); },

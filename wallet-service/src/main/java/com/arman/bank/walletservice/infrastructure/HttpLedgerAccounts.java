@@ -1,7 +1,5 @@
 package com.arman.bank.walletservice.infrastructure;
 import com.arman.bank.runtime.InternalHttp;
-import com.arman.bank.walletservice.application.LedgerAccounts;
-import com.arman.bank.walletservice.application.LedgerBalances;
 import com.arman.bank.walletservice.domain.Wallet;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.io.IOException;
@@ -14,7 +12,7 @@ import java.util.concurrent.*;
 import java.util.concurrent.Flow;
 
 /** A bounded private client. Configuration, never request data, selects the destination. */
-public final class HttpLedgerAccounts implements LedgerAccounts, LedgerBalances, AutoCloseable {
+public final class HttpLedgerAccounts implements LedgerPeer {
     private final URI endpoint;
     private final String key;
     private final HttpClient client;

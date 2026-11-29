@@ -30,17 +30,31 @@ allprojects {
     }
     tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
     tasks.register('packageDependencyProvenance') {
+        dependsOn configurations.compileClasspath, configurations.runtimeClasspath, configurations.testRuntimeClasspath
         doLast {
             def lines = new TreeSet<String>()
-            ['compileClasspath', 'testRuntimeClasspath'].each { name ->
+            ['compileClasspath', 'runtimeClasspath', 'testRuntimeClasspath'].each { name ->
                 configurations.getByName(name).resolvedConfiguration.resolvedArtifacts.each { artifact ->
-                    def digest = java.security.MessageDigest.getInstance('SHA-256')
-                    artifact.file.withInputStream { stream ->
-                        byte[] buffer = new byte[16384]
-                        int count
-                        while ((count = stream.read(buffer)) != -1) digest.update(buffer, 0, count)
+                    if (!artifact.file.exists()) {
+                        if (artifact.type != 'java-classes-directory' || !artifact.file.path.replace('\\', '/').endsWith('/classes/groovy/main'))
+                            throw new GradleException('Missing dependency artifact')
+                        lines.add("NO-SOURCE  ${artifact.moduleVersion.id}:@java-classes-directory/groovy/main")
+                        return
                     }
-                    lines.add("${digest.digest().encodeHex()}  ${artifact.moduleVersion.id}:${artifact.classifier ?: ''}@${artifact.extension}")
+                    def inputs = artifact.file.isDirectory()
+                        ? fileTree(artifact.file).files.sort { a, b -> a.path <=> b.path }
+                        : [artifact.file]
+                    inputs.each { input ->
+                        def digest = java.security.MessageDigest.getInstance('SHA-256')
+                        input.withInputStream { stream ->
+                            byte[] buffer = new byte[16384]
+                            int count
+                            while ((count = stream.read(buffer)) != -1) digest.update(buffer, 0, count)
+                        }
+                        def suffix = artifact.file.isDirectory()
+                            ? '/' + artifact.file.toPath().relativize(input.toPath()).toString().replace('\\', '/') : ''
+                        lines.add("${digest.digest().encodeHex()}  ${artifact.moduleVersion.id}:${artifact.classifier ?: ''}@${artifact.extension}${suffix}")
+                    }
                 }
             }
             layout.buildDirectory.file('package-dependencies.sha256').get().asFile.setText(lines.join('\n') + '\n', 'UTF-8')
@@ -48,9 +62,9 @@ allprojects {
     }
 }
 GRADLE
-bash "$repo_dir/gradlew" --project-dir "$module_dir" --no-daemon --max-workers=1 --init-script "$init_script" check jar packageDependencyProvenance
+bash "$repo_dir/gradlew" --project-dir "$module_dir" --no-daemon --max-workers=1 --init-script "$init_script" check shadowJar packageDependencyProvenance
 
-artifact="$module_dir/build/libs/armoney-keycloak-provider-0.1.0.jar"
+artifact="$module_dir/build/libs/armoney-keycloak-provider-0.1.0-isolated.jar"
 test -s "$artifact"
 
 # Exact production SPI allowlist: no historical proof factories, fixture providers or token mappers.
@@ -67,11 +81,20 @@ printf '%s\n' com.arman.bank.sso.CodeIntentRegistrationFactory | cmp - "$service
 
 audit_dir="$(mktemp -d "$module_dir/build/package-audit.XXXXXX")"
 (cd -- "$audit_dir" && jar --extract --file "$artifact" META-INF/services)
-test "$(find "$audit_dir/META-INF/services" -type f | wc -l | tr -d ' ')" = 8
+# Additional service descriptors must be relocated gRPC transport descriptors only.
+find "$audit_dir/META-INF/services" -type f | while IFS= read -r descriptor; do
+  name="${descriptor##*/}"
+  if [[ ! -f "$services/$name" && "$name" != com.arman.bank.sso.privategrpc.io.grpc.* ]]; then
+    printf '%s\n' 'Unexpected packaged service descriptor.' >&2; exit 1
+  fi
+done
 for descriptor in "$services"/*; do
   cmp "$descriptor" "$audit_dir/META-INF/services/${descriptor##*/}"
 done
 jar --list --file "$artifact" > "$audit_dir/classes.txt"
+if grep -E '\.class$' "$audit_dir/classes.txt" | grep -Ev '^(com/arman/bank/sso/|com/arman/bank/rpc/sso/|com/arman/bank/rpc/auth/)'; then
+  printf '%s\n' 'Non-isolated transport or host classes rejected.' >&2; exit 1
+fi
 for name in CodeIntentLoginProtocol CodeIntentLoginProtocolFactory CodeIntentTokenPolicy CodeIntentTokenPolicyFactory \
   CodeIntentIntrospection CodeIntentIntrospectionFactory CodeIntentRegistrationAction CodeIntentRegistrationFactory \
   CodeIntentRegistrationGuard CodeIntentRegistrationContinuation CodeIntentProviderConfiguration \
@@ -95,11 +118,12 @@ cp -R "$repo_dir/sso-service/themes/armoney/login/." "$output/themes/armoney/log
 # Hash precisely the allowlisted build inputs; no .git, credentials, realm exports or sibling service files.
 (
   cd -- "$repo_dir"
-  find gradlew gradle/wrapper sso-service/Dockerfile \
+  find gradlew gradle/wrapper settings.gradle build.gradle platform-runtime/build.gradle platform-runtime/src/main sso-service/Dockerfile \
     sso-service/provider/build.gradle sso-service/provider/settings.gradle \
     sso-service/provider/package-provider.sh sso-service/provider/src \
     sso-service/themes/armoney/login -type f -print0 |
     sort -z | xargs -0 sha256sum
+  find rpc-contracts -type d -name build -prune -o -type d -name .gradle -prune -o -type f -print0 | sort -z | xargs -0 sha256sum
 ) > "$output/provenance/source-files.sha256"
 (
   cd -- "$output"
@@ -120,7 +144,7 @@ cp -R "$repo_dir/sso-service/themes/armoney/login/." "$output/themes/armoney/log
     'fixture_providers_packaged=false' \
     'realm_configuration_applied=false' \
     'source_revision=unrecorded; source-files.sha256 identifies actual input bytes' \
-    'validation=standalone-provider check jar packageDependencyProvenance; not runtime acceptance'
+    'validation=standalone-provider check shadowJar packageDependencyProvenance; not runtime acceptance'
   sha256sum source-files.sha256 package-files.sha256 dependency-files.sha256
 ) > "$output/provenance/manifest.txt"
 printf '%s\n' "Provider package created: $output" 'Inspect provenance/manifest.txt and retain test reports before integration.'

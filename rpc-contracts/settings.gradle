@@ -1,0 +1,3 @@
+rootProject.name = 'armoney-private-rpc-contracts'
+include 'auth', 'user', 'wallet', 'payment', 'ledger', 'assistant', 'gateway'
+include 'sso'

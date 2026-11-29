@@ -1,0 +1,162 @@
+syntax = "proto3";
+package armoney.user.bridges.v1;
+option java_package = "com.arman.bank.rpc.user.bridges.v1";
+option java_multiple_files = true;
+option java_outer_classname = "UserBridgesContract";
+
+// Purpose credentials and server-mapped writer are authenticated metadata.
+// Identity fields identify the bound command target, never a requester grant.
+// Reconstruct the existing domain canonical hashes; never hash protobuf bytes.
+service UserVerificationRpc { rpc ProjectVerification(ProjectionCommand) returns (ProjectionReply); }
+service UserMigrationRpc {
+ rpc Stage(StageCommand) returns (StageReply);
+ rpc Publish(PublicationCommand) returns (PublicationReply);
+ rpc GetPublicationResult(PublicationCommand) returns (PublicationReply);
+ rpc Resolve(PublicationCommand) returns (ResolveReply);
+}
+service UserCurrentRpc { rpc GetCurrentUserRevision(CurrentCommand) returns (CurrentReply); }
+enum CurrentStatus { CURRENT_STATUS_UNSPECIFIED = 0; CURRENT = 1; }
+enum ResolutionState { RESOLUTION_STATE_UNSPECIFIED = 0; ABORTED = 1; RELEASED_AFTER_COMPLETION = 2; }
+enum BridgeRejectionCode {
+ BRIDGE_REJECTION_CODE_UNSPECIFIED = 0;
+ MALFORMED = 1; // 400 malformed (projection/migration).
+ REJECTED = 2; // 400 rejected (current or explicit migration store rejection).
+ PROJECTION_CREDENTIAL_REJECTED = 3; // 401 credential_rejected.
+ CREDENTIAL_REJECTED = 4; // 401 rejected.
+ CONFLICT = 5; // 409 conflict (projection/current).
+ MIGRATION_CONFLICT = 6; // 409 rejected.
+ EXPIRED_OPERATION = 7; // 410 expired_operation.
+ LOCKED = 8; // 423 rejected.
+ CAPACITY = 9; // 429 capacity; Retry-After 60.
+ MIGRATION_CAPACITY = 10; // 429 rejected; Retry-After 60.
+ UNAVAILABLE = 11; // 503 unavailable.
+}
+message BridgeRejection { optional BridgeRejectionCode code = 1; optional int32 retry_after_seconds = 2; }
+message ProjectionCommand {
+ optional string operation_id = 1;
+ optional string identity_id = 2;
+ optional int32 expected_version = 3;
+ optional int32 version = 4;
+ optional string canonical_phone = 5;
+ optional int32 phone_contact_version = 6;
+ optional int64 verification_epoch = 7;
+ optional string payload_hash = 8;
+}
+message ProjectionAck {
+ optional string operation_id = 1;
+ optional string identity_id = 2;
+ optional int32 version = 3;
+ optional int32 phone_contact_version = 4;
+ optional int64 verification_epoch = 5;
+ optional string payload_hash = 6;
+}
+message StageCommand {
+ optional int64 protocol_version = 1;
+ optional string migration_id = 2;
+ optional string stage_operation_id = 3;
+ optional string command_id = 4;
+ optional string decision_command_id = 5;
+ optional string identity_id = 6;
+ optional string profile_id = 7;
+ optional string canonical_phone = 8;
+ optional int64 email_contact_version = 9;
+ optional string email_digest = 10;
+ optional int64 policy_version = 11;
+ optional int64 created_at = 12;
+ optional int64 authorization_deadline = 13;
+ optional string payload_hash = 14;
+}
+message PublicationCommand {
+ optional string migration_id = 1;
+ optional string decision_id = 2;
+ optional string stage_operation_id = 3;
+ optional string command_id = 4;
+ optional string payload_hash = 5;
+}
+message StageAck {
+ optional int64 protocol_version = 1;
+ optional string migration_id = 2;
+ optional string stage_operation_id = 3;
+ optional string identity_id = 4;
+ optional string profile_id = 5;
+ optional int64 baseline_generation = 6;
+ optional int64 contact_mutation_revision = 7;
+ optional bool projection_present = 8;
+ optional int64 projection_revision = 9;
+ optional int64 phone_contact_version = 10;
+ optional int64 verification_epoch = 11;
+ optional int64 email_contact_version = 12;
+ optional string email_digest = 13;
+ optional string baseline_hash = 14;
+ optional int64 authorization_deadline = 15;
+ optional string payload_hash = 16;
+ optional string stage_ack_hash = 17;
+}
+message PublicationAck {
+ optional int64 protocol_version = 1;
+ optional string migration_id = 2;
+ optional string decision_id = 3;
+ optional string stage_operation_id = 4;
+ optional string command_id = 5;
+ optional string identity_id = 6;
+ optional string profile_id = 7;
+ optional int64 baseline_generation = 8;
+ optional int64 contact_mutation_revision = 9;
+ optional string baseline_hash = 10;
+ optional string stage_ack_hash = 11;
+ optional int64 publication_revision = 12;
+ optional int64 email_contact_version = 13;
+ optional string email_receipt_id = 14;
+ optional int64 email_receipt_generation = 15;
+ optional string phone_receipt_id = 16;
+ optional int64 phone_receipt_generation = 17;
+ optional string receipt_snapshot_hash = 18;
+ optional string payload_hash = 19;
+ optional string final_ack_hash = 20;
+}
+message CurrentCommand {
+ optional int64 protocol_version = 1;
+ optional string operation_id = 2;
+ optional string identity_id = 3;
+ optional string migration_id = 4;
+ optional string decision_id = 5;
+ optional int64 classification_generation = 6;
+ optional int64 auth_epoch = 7;
+ optional int64 auth_source_revision = 8;
+ optional string payload_hash = 9;
+}
+message UserRevision {
+ optional string profile_id = 1;
+ optional string shard_id = 2;
+ optional int64 baseline_generation = 3;
+ optional int64 contact_mutation_revision = 4;
+ optional bool projection_present = 5;
+ optional int64 projection_revision = 6;
+ optional int64 phone_contact_version = 7;
+ optional int64 verification_epoch = 8;
+}
+message CurrentResult {
+ optional int64 protocol_version = 1;
+ optional string operation_id = 2;
+ optional string identity_id = 3;
+ optional string payload_hash = 4;
+ optional string migration_id = 5;
+ optional string decision_id = 6;
+ optional int64 classification_generation = 7;
+ optional int64 auth_epoch = 8;
+ optional int64 auth_source_revision = 9;
+ optional CurrentStatus status = 10;
+ optional UserRevision current = 11;
+ optional int64 observed_at_us = 12;
+}
+message ResolveResult {
+ optional string migration_id = 1;
+ optional string decision_id = 2;
+ optional ResolutionState state = 3;
+}
+message ProjectionReply { oneof result { ProjectionAck success = 1; BridgeRejection rejection = 2; } }
+message StageReply { oneof result { StageAck success = 1; BridgeRejection rejection = 2; } }
+message PublicationReply { oneof result { PublicationAck success = 1; BridgeRejection rejection = 2; } }
+message ResolveReply { oneof result { ResolveResult success = 1; BridgeRejection rejection = 2; } }
+message CurrentReply { oneof result { CurrentResult success = 1; BridgeRejection rejection = 2; } }
+

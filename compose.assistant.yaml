@@ -23,7 +23,8 @@ services:
     networks: [assistant-data]
   ai-assistant-service:
     build:
-      context: ./ai-assistant-service
+      context: .
+      dockerfile: ai-assistant-service/Dockerfile
     environment:
       ASPNETCORE_URLS: http://+:8080
       ASSISTANT_DATABASE_URL: Host=assistant-db;Database=assistant;Username=assistant_runtime;Password=${ASSISTANT_RUNTIME_DB_PASSWORD:?Set runtime database password};Timeout=5;Command Timeout=5
@@ -55,7 +56,8 @@ services:
   assistant-ingestion:
     profiles: [assistant-operator]
     build:
-      context: ./ai-assistant-service
+      context: .
+      dockerfile: ai-assistant-service/Dockerfile
     environment:
       ASSISTANT_INGESTION_DATABASE_URL: Host=assistant-db;Database=assistant;Username=assistant_operator;Password=${ASSISTANT_DB_PASSWORD:?Set operator database password};Timeout=5;Command Timeout=10
       OPENAI_API_KEY: ${OPENAI_API_KEY:?Set OPENAI_API_KEY locally}

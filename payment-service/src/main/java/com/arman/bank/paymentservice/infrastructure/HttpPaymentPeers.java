@@ -21,6 +21,10 @@ public final class HttpPaymentPeers implements PaymentPeers, AutoCloseable {
     private final Semaphore requests = new Semaphore(9);
     private final HttpClient client;
 
+    /** Compatibility command-only client for configurations whose directory reads use RPC. */
+    public static HttpPaymentPeers postingOnly(String ledger, String key) {
+        return new HttpPaymentPeers(ledger, ledger, ledger, key);
+    }
     public HttpPaymentPeers(String users, String wallets, String ledger, String key) {
         this.users = origin(users); this.wallets = origin(wallets); this.ledger = origin(ledger);
         if (key == null || key.length() < 32 || key.length() > 256) throw new IllegalArgumentException("Invalid internal key");

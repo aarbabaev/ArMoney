@@ -5,6 +5,11 @@ USER root
 WORKDIR /workspace
 COPY gradlew ./gradlew
 COPY gradle/wrapper/ ./gradle/wrapper/
+# Composite dependency build: explicit technical and wire inputs only, no environment or realm files.
+COPY settings.gradle build.gradle ./
+COPY platform-runtime/build.gradle ./platform-runtime/
+COPY platform-runtime/src/main/ ./platform-runtime/src/main/
+COPY rpc-contracts/ ./rpc-contracts/
 COPY sso-service/Dockerfile ./sso-service/Dockerfile
 COPY sso-service/provider/build.gradle sso-service/provider/settings.gradle sso-service/provider/package-provider.sh ./sso-service/provider/
 COPY sso-service/provider/src/ ./sso-service/provider/src/

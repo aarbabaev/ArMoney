@@ -19,6 +19,19 @@ public final class CodeIntentKeyLookupRoutes {
         LoginProof.writer(actor,policy);this.actor=actor;this.credential=LoginProofRoutes.credential(credential);
     }
     public void configure(JavalinConfig config){config.routes.post("/internal/sso-code-intents/key",this::handle);}
+    String rpcWriter(){return actor;}
+    com.arman.bank.runtime.rpc.RpcMethodPolicy rpcPolicy(){return AuthSsoRpcAdapter.policy("x-armoney-code-intent-lookup-key",actor,credential);}
+    CodeIntentKeyLookup.Result rpcLookup(String writer,java.util.function.Supplier<CodeIntentKeyLookup.Input> body){
+        if(!actor.equals(writer))throw CodeIntentHttp.failure(LoginProof.Error.UNAUTHORIZED);
+        var result=store.inRequest(actor,request->{
+            AuthSsoRpcBudget.check();var input=body.get();CodeIntentKeyLookup.validate(input,policy.codeKeyIds());
+            if(scopes.classify(input.issuer(),input.clientId())!=CodeIntentPairScopes.Classification.MANAGED)throw CodeIntentHttp.failure(LoginProof.Error.CONFLICT);
+            var selected=request.lookup(input);
+            if(selected==null||input.candidates().stream().noneMatch(c->c.codeKeyId().equals(selected.codeKeyId())))throw CodeIntentHttp.failure(LoginProof.Error.UNAVAILABLE);
+            return selected;
+        });
+        AuthSsoRpcBudget.check();return result;
+    }
     private void handle(Context ctx){
         ctx.header("Cache-Control","no-store");
         try{

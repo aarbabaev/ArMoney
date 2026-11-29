@@ -36,6 +36,20 @@ public final class CodeIntentRoutes {
         this.credential=LoginProofRoutes.credential(credential);
     }
     public void configure(JavalinConfig config) { config.routes.post("/internal/sso-code-intents",this::handle); }
+    String rpcWriter(){return actor;}
+    com.arman.bank.runtime.rpc.RpcMethodPolicy rpcPolicy(){return AuthSsoRpcAdapter.policy("x-armoney-login-proof-write-key",actor,credential);}
+    CodeIntent.Snapshot rpcStage(String writer,java.util.function.Supplier<Write> body){
+        if(!actor.equals(writer))throw new Failure(Error.UNAUTHORIZED);
+        var result=store.inRequest(actor,request->{
+            AuthSsoRpcBudget.check();var input=body.get();CodeIntent.validate(input,actor,policy);
+            if(composedScopes!=null&&composedScopes.classify(input.issuer(),input.clientId())!=CodeIntentPairScopes.Classification.MANAGED)throw new Failure(Error.CONFLICT);
+            var snapshot=request.stage(input);
+            if(snapshot==null||snapshot.intentId()==null||!input.codeKeyId().equals(snapshot.codeKeyId())||!input.issuedAt().equals(snapshot.issuedAt())
+                ||!input.expiresAt().equals(snapshot.expiresAt()))throw new Failure(Error.UNAVAILABLE);
+            return snapshot;
+        });
+        AuthSsoRpcBudget.check();return result;
+    }
     private void handle(Context ctx) {
         ctx.header("Cache-Control","no-store");
         try {

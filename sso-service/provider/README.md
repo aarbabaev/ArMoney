@@ -530,3 +530,57 @@ independent runtime security/QA verification remain required. Broader registrati
 ACTIVE eligibility and proof-factory activation are not established by the
 Windows package checks. Gradle/heavy builds require the orchestrator's serialized
 lease. Neither current nor historical evidence authorizes runtime activation.
+
+## Private typed observation source slice
+
+The standalone provider includes a default-off private gRPC listener for the three
+custom observations: enrollment, code-session and migration readiness v2. Standard
+OIDC and the existing HTTP observation routes retain their contracts. Base status
+POST has no new caller. The nine custom Auth bridge operations also have typed
+outbound adapters; historical proof providers remain unregistered.
+
+Only explicit `INTERNAL_GRPC_ENABLED=true` enables the listener. The default
+`INTERNAL_RPC_TRANSPORT=http` preserves existing outbound HTTP. Explicit `grpc`
+selects the private Auth adapter for already enabled enrollment/code-intent features.
+Supply the standard private RPC PKCS12 trust/key store settings, the dedicated
+`AUTH_TO_SSO_STATUS_KEY`, and `ARMONEY_SSO_RPC_ISSUER` as the exact HTTPS
+`/sso/realms/armoney` issuer. Keycloak must have a full frontend hostname that
+resolves that issuer without an HTTP request. Existing verification and
+code-session feature flags still gate their respective methods. The provider
+never reads `INTERNAL_AUTH_KEY` for this listener. TLS authenticates a trusted
+certificate chain; purpose keys map callers to the Auth writer. This does not
+implement per-service certificate URI pinning.
+
+The factory opens the listener only following Keycloak 26.7.4's runtime
+`PostMigrationEvent`, after checking its own realm and issuer. It creates one
+transaction/session per observation, uses a bounded worker pool, and fences
+responses after cancellation. Private gRPC health and the provider-local
+`GET armoney-status/rpc-ready` view share the listener owner's readiness state.
+Readiness does not establish end-to-end banking eligibility. The method cap is
+four seconds, with 12,288-byte request and reply limits. Preserve explicit false
+flags, explicit nullable contacts and exact binding checks.
+
+The isolated artifact relocates transport dependencies; packaging audits must
+reject unrelocated dependencies and unexpected Keycloak SPI registrations.
+Source configuration does not establish packaged runtime, TLS or realm acceptance.
+No realm or persistent stack is activated by these source changes.
+
+Outbound gRPC requires `AUTH_PRIMARY_GRPC_TARGET` (normally `auth-service:9090`)
+whose host exactly matches the existing validated `ARMONEY_AUTH_BRIDGE_URL`.
+There is no alternate target, round-robin routing, retry or HTTP fallback.
+Conflicting active configuration fails startup. Each method uses its existing
+purpose credential header, with 12,288-byte requests/replies and a four-second
+maximum. Stage retains its authorization-response invocation deadline. The later
+lookup and confirmation share their token-response invocation deadline; no
+four-second budget spans the browser redirect. Only an explicit typed missing
+proof reply to historical resolve permits the bounded previous-code-key attempt.
+Transport, credential and deadline errors never imply proof absence.
+
+One factory owns the reusable outbound channel and optional inbound listener.
+Client-only mode is supported without opening a listener or requiring observation
+credentials. Resources open after the runtime post-migration event, never during
+augmentation; before initialization and after close, enabled RPC calls fail
+closed. Existing feature flags, managed/legacy pairs, purpose manifest, immutable
+commands, PKCE and proof claim policies retain their existing authority. No new
+historical proof SPI is registered. The package includes generated Auth wire
+classes only, never Auth service business classes.

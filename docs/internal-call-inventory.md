@@ -11,9 +11,11 @@ client APIs remain HTTP. The [Kafka/Saga contract](kafka-saga-contract.md) is a
 proposed business transport contract, not evidence of running service consumers.
 Existing broker infrastructure does not establish a migrated payment workflow.
 
-Auth-service and SSO implementation, introspection and registration are covered
-by their separate owner. The payment caller's auth email lookup is included below
-so that the cross-owner boundary is not omitted from both inventories.
+Auth/User and custom SSO boundaries below were additionally inspected at
+`201fdef5a36b6b06d96460632ffeaa2bd18242e0`. Standard OIDC remains provider HTTP.
+This refresh does not certify the concurrent, uncommitted #32 implementation.
+The planned synchronous adapter/discovery contract is [ADR 0062](adr/0062-private-grpc-contracts.md);
+no gRPC implementation or load-balancing acceptance is established here.
 Gateway session validation is a prerequisite to the calls below, not permission
 to accept client-supplied identity. PostgreSQL connections are listed separately
 from service RPCs. No runtime tests or network probes were performed for this
@@ -127,6 +129,28 @@ owns its Saga; no debit/credit split, cross-service database query or synchronou
 gRPC chain replaces it. Quorum confirmation remains required before exposing a
 confirmed ledger result. These are planned requirements, not current consumers.
 
+## Auth, User and custom SSO callbacks
+
+These are existing HTTP adapters, not new gRPC methods. Auth/User remain the
+owners of their respective stores; neither caller reads the peer database.
+
+| Caller -> destination | Actual HTTP boundary / source | Authority to preserve |
+| --- | --- | --- |
+| Gateway -> Auth | [AuthProxy](../app-gateway/src/main/java/com/arman/bank/appgateway/AuthProxy.java): register/login/SSO exchange/me/logout; [ProtectedProxy](../app-gateway/src/main/java/com/arman/bank/appgateway/ProtectedProxy.java): `/v1/auth/me` before protected forwarding. [MigrationBrowserProxy](../app-gateway/src/main/java/com/arman/bank/appgateway/MigrationBrowserProxy.java) forwards allowlisted migration browser routes. | Opaque session revalidation, dedicated browser credentials/cookies, upstream status/body and no-store rules. Browser callbacks are not generic profile RPCs. |
+| Auth -> User | [HttpRegistrationProfiles](../auth-service/src/main/java/com/arman/bank/authservice/infrastructure/HttpRegistrationProfiles.java): `/internal/registrations/me`; [HttpVerificationProjection](../auth-service/src/main/java/com/arman/bank/authservice/infrastructure/HttpVerificationProjection.java): `/v1/internal/verification-projections`. | Registration identity, persisted operation/version/hash and dedicated projection credentials; transport failure does not prove rollback. |
+| Auth -> User | [HttpLegacyMigrationStage](../auth-service/src/main/java/com/arman/bank/authservice/infrastructure/HttpLegacyMigrationStage.java): profile GET and POST `/v1/internal/migrations/legacy/user-stage`; [HttpMigrationUserCurrent](../auth-service/src/main/java/com/arman/bank/authservice/infrastructure/HttpMigrationUserCurrent.java): POST `.../user-current`. | Frozen stage tuple, current-source checks, contact/generation witnesses and dedicated credentials, not general service-key permission. |
+| Auth -> User | [PostgresMigrationFinalAckStore](../auth-service/src/main/java/com/arman/bank/authservice/infrastructure/PostgresMigrationFinalAckStore.java): POST `.../user-publish`, `.../user-publication-result`, `.../user-resolve`. | Retained publication/final/release evidence, same command identities, bounded uncertainty and fenced primary checks. Release is not a fresh banking proof. |
+| User -> Auth | [PrimaryMigrationDecisionClient](../user-service/src/main/java/com/arman/bank/userservice/infrastructure/PrimaryMigrationDecisionClient.java): POST `.../decision`, `.../publication-evidence`; 3 s request, 4 s wait, 12,288-byte response, eight calls. [HttpUserMutationSuspension](../user-service/src/main/java/com/arman/bank/userservice/infrastructure/HttpUserMutationSuspension.java): POST `.../user-mutation-suspend`. | Fixed configured Auth primary and distinct decision/mutation keys. Unavailable evidence fails closed; no ordinary session credentials or automatic alternate primary. |
+| Auth -> SSO | `HttpVerificationObservations`, `HttpCodeSessionObservations`, `HttpMigrationProviderReadiness`: `/sso/realms/armoney/armoney-status/enrollment`, `/code-session`, `/code-session/v2` under that status prefix. Token/introspection/JWKS clients remain standard provider HTTP. | Actual issuer/session/client/context binding, dedicated observation credentials, expiry and bounded decoding. A readiness observation is not verification authority or a compare-and-swap. |
+| SSO -> Auth | `Bridge`, `ProofClient`, [CodeIntentHttp](../sso-service/provider/src/main/java/com/arman/bank/sso/CodeIntentHttp.java): verification/login-proof operations and `/internal/sso-code-intents`, `/key`, `/confirm` beneath that code-intent prefix. | Distinct stage/write/lookup/confirm credentials and purpose/session/subject bindings. Do not replace them with the shared internal service key. |
+
+All route suffixes abbreviated with `.../` above use
+`/v1/internal/migrations/legacy/`. Provider status `/code-session` suffixes use
+`/sso/realms/armoney/armoney-status`. Each adapter retains its own existing
+deadline, size and admission checks; they are not a universal 6-second contract.
+Auth/SSO owners must freeze equivalent method contracts before custom bridge
+migration; standard OIDC endpoints are not candidates for replacement.
+
 ## Assistant delegation and read-only tool calls
 
 Implementation: [AssistantProxy.message/tool/send](../app-gateway/src/main/java/com/arman/bank/appgateway/AssistantProxy.java),
@@ -136,6 +160,10 @@ Implementation: [AssistantProxy.message/tool/send](../app-gateway/src/main/java/
 [assistant OpenAPI](../ai-assistant-service/openapi.yaml).
 Owners: gateway_owner and ai_assistant_owner, with wallet/payment owners retaining
 their underlying data contracts.
+`AssistantDelegations` stores turn capabilities in a gateway-local map. A callback
+must reach its originating gateway instance throughout that turn. Randomly
+balancing callbacks between gateways would reject valid capabilities; planned
+#34 must preserve origin/sticky turn routing before replicating this path.
 
 | Caller -> destination | Actual request | Trust, wire and bounds | Classification |
 | --- | --- | --- | --- |
@@ -235,13 +263,14 @@ resolver lifecycle and failure behavior before a migration can rely on them.
 
 - Java [ServiceRuntime](../platform-runtime/src/main/java/com/arman/bank/runtime/ServiceRuntime.java)
   exposes `/health/live` and `/health/ready`; readiness uses the service's passed
-  predicate/database checks, not universal peer reachability. Gateway readiness
-  must not be presented as auth, ledger, Kafka or provider workflow readiness.
+  predicate/database checks, not universal peer reachability. Gateway `Main`
+  currently supplies `() -> true`; it does not test Auth, ledger, Kafka or provider
+  workflow readiness. The edge currently targets a single gateway service origin.
 - User [ProfileShards](../user-service/src/main/java/com/arman/bank/userservice/infrastructure/ProfileShards.java)
   and [PostgresProfiles](../user-service/src/main/java/com/arman/bank/userservice/infrastructure/PostgresProfiles.java)
   use owner-service JDBC connections to configured primary/profile shards and
-  pinned placement. No outbound service HTTP client was found in user-service.
-  This is not an authorization to query peer databases or replace SQL with gRPC.
+  pinned placement. Its two outbound Auth clients are listed above; these do not
+  replace the User-owned primary/shard JDBC connections or authorize peer SQL.
 - Ledger [PostgresLedger](../ledger-service/src/main/java/com/arman/bank/ledgerservice/infrastructure/PostgresLedger.java)
   and [LedgerReads](../ledger-service/src/main/java/com/arman/bank/ledgerservice/infrastructure/LedgerReads.java)
   own primary posting and configured standby reads/confirmation. No outbound

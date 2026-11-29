@@ -1,1 +1,3 @@
 rootProject.name = 'armoney-keycloak-provider'
+
+includeBuild('../..')

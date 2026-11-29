@@ -37,6 +37,25 @@ public final class LoginProofRoutes {
         config.routes.post("/internal/sso-login-proofs", ctx -> handle(ctx, true));
         config.routes.post("/internal/sso-login-proofs/resolve", ctx -> handle(ctx, false));
     }
+    String rpcWriter(){return writer;}
+    com.arman.bank.runtime.rpc.RpcMethodPolicy rpcPolicy(boolean write){return AuthSsoRpcAdapter.policy(
+        write?"x-armoney-login-proof-write-key":"x-armoney-login-proof-resolve-key",writer,write?writeKey:resolveKey);}
+    Snapshot rpcWrite(String authenticatedWriter,java.util.function.Supplier<Write> body){
+        if(!writer.equals(authenticatedWriter))throw new Failure(Error.UNAUTHORIZED);
+        var result=store.inRequest(writer,request->{AuthSsoRpcBudget.check();var input=body.get();LoginProof.validate(input,writer,policy);return request.write(input);});
+        AuthSsoRpcBudget.check();return checked(result);
+    }
+    Snapshot rpcResolve(String authenticatedWriter,java.util.function.Supplier<Resolve> body){
+        if(!writer.equals(authenticatedWriter))throw new Failure(Error.UNAUTHORIZED);
+        var result=store.inRequest(writer,request->{AuthSsoRpcBudget.check();var input=body.get();LoginProof.validate(input,policy);return request.resolve(input);});
+        AuthSsoRpcBudget.check();return checked(result);
+    }
+    private static Snapshot checked(Snapshot result){
+        if(result==null||result.proofId()==null||result.kind()==null||result.issuedAt()==null||result.expiresAt()==null
+            ||result.kind()==Kind.INTERACTIVE&&(result.eventId()==null||!result.loginNoticeEligible())
+            ||result.kind()==Kind.REUSE&&(result.eventId()!=null||result.loginNoticeEligible()))throw new Failure(Error.UNAVAILABLE);
+        return result;
+    }
     private void handle(Context ctx, boolean write) {
         ctx.header("Cache-Control", "no-store");
         try {
@@ -64,9 +83,7 @@ public final class LoginProofRoutes {
             return scopedResult;
             });
             }
-            if (result == null || result.proofId() == null || result.kind() == null || result.issuedAt() == null || result.expiresAt() == null
-                    || (result.kind() == Kind.INTERACTIVE && (result.eventId() == null || !result.loginNoticeEligible()))
-                    || (result.kind() == Kind.REUSE && (result.eventId() != null || result.loginNoticeEligible()))) throw new Failure(Error.UNAVAILABLE);
+            result=checked(result);
             var response = new LinkedHashMap<String, Object>();
             response.put("proof_id", result.proofId()); response.put("event_id", result.eventId()); response.put("kind", result.kind().wire());
             response.put("login_notice_eligible", result.loginNoticeEligible()); response.put("issued_at", result.issuedAt().toString()); response.put("expires_at", result.expiresAt().toString());

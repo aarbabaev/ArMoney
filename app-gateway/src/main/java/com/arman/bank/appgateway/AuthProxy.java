@@ -17,11 +17,17 @@ public final class AuthProxy implements AutoCloseable {
     private final String serviceKey;
     private final Clock clock;
     private final HttpClient client;
+    private final GatewayRpcClients rpc;
     private final Semaphore requests = new Semaphore(16);
     private long window;
     private int attempts;
 
     public AuthProxy(URI upstream, String serviceKey, Clock clock) {
+        this(upstream, serviceKey, clock, null);
+    }
+
+    AuthProxy(URI upstream, String serviceKey, Clock clock, GatewayRpcClients rpc) {
+        this.rpc = rpc;
         if (!("http".equals(upstream.getScheme()) || "https".equals(upstream.getScheme())) ||
                 upstream.getHost() == null || upstream.getUserInfo() != null || upstream.getQuery() != null ||
                 upstream.getFragment() != null || !(upstream.getPath().isEmpty() || upstream.getPath().equals("/")))
@@ -85,6 +91,12 @@ public final class AuthProxy implements AutoCloseable {
             }
             request.method(ctx.method().name(), credentials ? HttpRequest.BodyPublishers.ofByteArray(ctx.bodyAsBytes())
                     : HttpRequest.BodyPublishers.noBody());
+            if (rpc != null) {
+                try { rpc.auth(ctx, path, authorization).write(ctx); }
+                catch (io.javalin.http.BadRequestResponse invalid) { error(ctx, 400, "request_rejected"); }
+                catch (RuntimeException unavailable) { error(ctx, 503, "auth_unavailable"); }
+                return;
+            }
             var response = client.send(request.build(), HttpResponse.BodyHandlers.ofString());
             response.headers().firstValue("Retry-After").ifPresent(value -> ctx.header("Retry-After", value));
             ctx.status(response.statusCode());

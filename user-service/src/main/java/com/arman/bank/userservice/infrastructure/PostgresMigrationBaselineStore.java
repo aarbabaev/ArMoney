@@ -117,9 +117,9 @@ public final class PostgresMigrationBaselineStore implements MigrationBaselineSt
   if(!Objects.equals(s.get("stage_operation_id"),c.text("stage_operation_id"))||!Objects.equals(s.get("payload_hash"),c.text("payload_hash"))) throw new Rejected(409);
   if(r.get("publication_command")!=null&&!map(r.get("publication_command")).equals(c.fields())) throw new Rejected(409);
  }
- private Map<String,Object> decision(MigrationBaseline.Value stage,MigrationBaseline.Value c) {
+ private Map<String,Object> decision(MigrationBaseline.Value stage,MigrationBaseline.Value c,long originalStartedNanos) {
   Map<String,Object> d;
-  try { d=decisions.decision(stage); } catch(RuntimeException e) { throw new Rejected(503); }
+  try { d=decisions.decision(stage,originalStartedNanos); } catch(RuntimeException e) { throw new Rejected(503); }
   try {
    MigrationBaseline.exact(d,List.of("decision_id","migration_id","stage_operation_id","payload_hash","state")); MigrationBaseline.uuid(d.get("decision_id"));
    for(String k:List.of("decision_id","migration_id","stage_operation_id","payload_hash")) if(!Objects.equals(d.get(k),c.fields().get(k))) throw new Rejected(409);
@@ -128,11 +128,12 @@ public final class PostgresMigrationBaselineStore implements MigrationBaselineSt
   } catch(IllegalArgumentException e) { throw new Rejected(503); }
  }
  @Override public Map<String,Object> publish(String writer,MigrationBaseline.Value c) {
+  long originalStartedNanos=System.nanoTime();
   Record original=load(writer,c); if(original.get("publication_ack")!=null) return immutable(map(original.get("publication_ack")));
   var s=stageCommand(original); var a=map(original.get("stage_ack"));
-  var d=decision(s,c); if("ABORTED".equals(d.get("state"))) throw new Rejected(409);
+  var d=decision(s,c,originalStartedNanos); if("ABORTED".equals(d.get("state"))) throw new Rejected(409);
   if("COMPLETED".equals(d.get("state"))) throw new Rejected(503); // Completion without our durable ACK is inconsistent.
-  MigrationPublicationEvidence proof; try { proof=evidence.evidence(s,c); } catch(RuntimeException e) { throw new Rejected(503); }
+  MigrationPublicationEvidence proof; try { proof=evidence.evidence(s,c,originalStartedNanos); } catch(RuntimeException e) { throw new Rejected(503); }
   var e=proof.fields();
   for(String k:List.of("migration_id","stage_operation_id","identity_id","baseline_hash","stage_ack_hash","email_contact_version","email_digest","payload_hash"))
    if(!same(e.get(k),a.get(k))) throw new Rejected(409);
@@ -163,8 +164,9 @@ public final class PostgresMigrationBaselineStore implements MigrationBaselineSt
   Record r=load(writer,c); if(r.get("publication_ack")==null) throw new Rejected(503); return immutable(map(r.get("publication_ack")));
  }
  @Override public Map<String,Object> resolve(String writer,MigrationBaseline.Value c) {
+  long originalStartedNanos=System.nanoTime();
   Record original=load(writer,c); var s=new MigrationBaseline.Value(map(original.get("stage_command")));
-  var d=decision(s,c); String state=(String)d.get("state");
+  var d=decision(s,c,originalStartedNanos); String state=(String)d.get("state");
   return tx(sql->{
    lock(sql); Record r=row(sql,c.id("migration_id")); binding(r,c);
    String old=r.get("state",String.class);

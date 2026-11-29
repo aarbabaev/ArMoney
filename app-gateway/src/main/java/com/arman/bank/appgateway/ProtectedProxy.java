@@ -20,6 +20,7 @@ import java.util.concurrent.Semaphore;
 public final class ProtectedProxy implements AutoCloseable {
     private final URI auth, users, wallets, payments;
     private final String key;
+    private final GatewayRpcClients rpc;
     private final HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2))
         .followRedirects(HttpClient.Redirect.NEVER).build();
     private final Semaphore slots = new Semaphore(16);
@@ -28,6 +29,10 @@ public final class ProtectedProxy implements AutoCloseable {
         this(auth, users, wallets, null, key);
     }
     public ProtectedProxy(URI auth, URI users, URI wallets, URI payments, String key) {
+        this(auth, users, wallets, payments, key, null);
+    }
+    ProtectedProxy(URI auth, URI users, URI wallets, URI payments, String key, GatewayRpcClients rpc) {
+        this.rpc = rpc;
         this.auth = origin(auth); this.users = origin(users); this.wallets = origin(wallets);
         this.payments = payments == null ? null : origin(payments);
         if (key == null || key.length() < 32) throw new IllegalArgumentException("Internal key required");
@@ -99,6 +104,10 @@ public final class ProtectedProxy implements AutoCloseable {
             boolean createPayment = path.equals("/v1/payments") && ctx.method().name().equals("POST");
             String idempotencyKey = ctx.header("Idempotency-Key");
             if (createPayment && (idempotencyKey == null || !idempotencyKey.matches("[A-Za-z0-9_-]{1,128}"))) { error(ctx, 400); return; }
+            if (rpc != null) {
+                forwardRpc(ctx, path, hasBody, token, idempotencyKey);
+                return;
+            }
             var identity = send(HttpRequest.newBuilder(auth.resolve("/v1/auth/me")).timeout(Duration.ofSeconds(5))
                 .header("X-Service-Key", key).header("Authorization", token).GET().build(), 4096, 6);
             if (identity.statusCode() == 401) { error(ctx, 401); return; }
@@ -140,6 +149,19 @@ public final class ProtectedProxy implements AutoCloseable {
         } catch (java.io.IOException e) { error(ctx, 503); }
         catch (InterruptedException e) { Thread.currentThread().interrupt(); error(ctx, 503); }
         finally { slots.release(); }
+    }
+    private void forwardRpc(Context ctx, String path, boolean hasBody, String token, String idempotencyKey) {
+        try {
+            var actor = rpc.validate(token);
+            if (hasBody) {
+                String type = ctx.contentType();
+                if (type == null || !type.split(";", 2)[0].strip().equalsIgnoreCase("application/json")) { error(ctx, 400); return; }
+            }
+            rpc.business(ctx, path, actor, idempotencyKey).write(ctx);
+        } catch (GatewayRpcClients.InvalidSession invalid) { error(ctx, 401); }
+        catch (io.javalin.http.BadRequestResponse invalid) {
+            InternalHttp.reply(ctx, 400, Map.of("error", "request_rejected"));
+        } catch (RuntimeException unavailable) { error(ctx, 503); }
     }
     private static void error(Context ctx, int code) {
         InternalHttp.reply(ctx, code, Map.of("error", switch(code) {

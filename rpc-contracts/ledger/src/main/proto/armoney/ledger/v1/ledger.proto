@@ -1,0 +1,71 @@
+syntax = "proto3";
+package armoney.ledger.v1;
+option java_package = "com.arman.bank.rpc.ledger.v1";
+option java_multiple_files = true;
+option java_outer_classname = "LedgerContract";
+
+// Wire artifacts only. Trusted requester, service credentials and bearer context
+// are authenticated metadata, never authority inferred from request fields.
+// Optional scalars distinguish absence from default values. Adapters must reject
+// missing required values, UNSPECIFIED/unknown enums and noncanonical UUIDs.
+// All monetary int64 values are AED fils; no conversion is defined.
+
+service LedgerRpc {
+  rpc OpenAccount(OpenAccountRequest) returns (AccountReply);
+  rpc GetAccount(AccountIdRequest) returns (AccountReply);
+  rpc GetConfirmedResult(PaymentIdRequest) returns (ConfirmedResultReply);
+}
+// No PostTransfer RPC: financial command execution belongs to the asynchronous
+// Saga contract. These reads must never turn uncertain transport into POSTED.
+message Empty {}
+enum RejectionCode {
+  REJECTION_CODE_UNSPECIFIED = 0;
+  INVALID_REQUEST = 1;
+  BAD_REQUEST_REJECTED = 2;
+  NOT_FOUND_REJECTED = 3;
+  IDEMPOTENCY_CONFLICT = 4;
+  PAYLOAD_TOO_LARGE_REJECTED = 5;
+  SERVICE_UNAVAILABLE = 6;
+}
+// Each code has one documented HTTP status/error pair; never a free-form tunnel.
+// retry_after_seconds is present only where the existing HTTP response sets it.
+message Rejection {
+  optional RejectionCode code = 1;
+  optional int32 retry_after_seconds = 2;
+}
+
+enum Currency { CURRENCY_UNSPECIFIED = 0; AED = 1; }
+enum TransferOutcome {
+  TRANSFER_OUTCOME_UNSPECIFIED = 0;
+  POSTED = 1;
+  INSUFFICIENT_FUNDS = 2;
+  INVALID_ACCOUNT = 3;
+  BALANCE_LIMIT = 4;
+}
+message OpenAccountRequest {
+  optional string wallet_id = 1;
+  optional Currency currency = 2;
+}
+message AccountIdRequest { optional string account_id = 1; }
+message PaymentIdRequest { optional string payment_id = 1; }
+message Account {
+  optional string id = 1;
+  optional string wallet_id = 2;
+  optional string owner_id = 3;
+  optional Currency currency = 4;
+  optional int64 balance_minor = 5;
+}
+message ConfirmedResult {
+  optional string payment_id = 1;
+  optional string debit_account_id = 2;
+  optional string credit_account_id = 3;
+  optional Currency currency = 4;
+  optional int64 amount_minor = 5;
+  optional TransferOutcome outcome = 6;
+}
+message AccountReply {
+  oneof result { Account account = 1; Rejection rejection = 2; }
+}
+message ConfirmedResultReply {
+  oneof result { ConfirmedResult confirmed_result = 1; Rejection rejection = 2; }
+}

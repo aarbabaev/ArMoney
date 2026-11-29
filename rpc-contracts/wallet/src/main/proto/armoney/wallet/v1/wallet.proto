@@ -1,0 +1,70 @@
+syntax = "proto3";
+package armoney.wallet.v1;
+option java_package = "com.arman.bank.rpc.wallet.v1";
+option java_multiple_files = true;
+option java_outer_classname = "WalletContract";
+
+// Wire artifacts only. Trusted requester, service credentials and bearer context
+// are authenticated metadata, never authority inferred from request fields.
+// Optional scalars distinguish absence from default values. Adapters must reject
+// missing required values, UNSPECIFIED/unknown enums and noncanonical UUIDs.
+// All monetary int64 values are AED fils; no conversion is defined.
+
+service WalletRpc {
+  rpc OpenWallet(CurrencyRequest) returns (WalletReply);
+  rpc ListWallets(Empty) returns (WalletsReply);
+  rpc GetWallet(WalletIdRequest) returns (WalletReply);
+  rpc FindWallet(FindWalletRequest) returns (WalletReply);
+  rpc GetBalance(WalletIdRequest) returns (BalanceReply);
+}
+message Empty {}
+enum RejectionCode {
+  REJECTION_CODE_UNSPECIFIED = 0;
+  INVALID_REQUEST = 1;
+  BAD_REQUEST_REJECTED = 2;
+  NOT_FOUND_REJECTED = 3;
+  CONFLICT_REJECTED = 4;
+  PAYLOAD_TOO_LARGE_REJECTED = 5;
+  SERVICE_UNAVAILABLE = 6;
+}
+// Each code has one documented HTTP status/error pair; never a free-form tunnel.
+// retry_after_seconds is present only where the existing HTTP response sets it.
+message Rejection {
+  optional RejectionCode code = 1;
+  optional int32 retry_after_seconds = 2;
+}
+
+enum Currency { CURRENCY_UNSPECIFIED = 0; AED = 1; }
+enum WalletStatus { WALLET_STATUS_UNSPECIFIED = 0; ACTIVE = 1; CLOSED = 2; }
+enum ProvisioningStatus { PROVISIONING_STATUS_UNSPECIFIED = 0; PENDING = 1; READY = 2; }
+message CurrencyRequest { optional Currency currency = 1; }
+message WalletIdRequest { optional string wallet_id = 1; }
+message FindWalletRequest {
+  optional string target_owner_id = 1; // Internal lookup subject, not requester authority.
+  optional Currency currency = 2;
+}
+message Wallet {
+  optional string id = 1;
+  optional string owner_id = 2;
+  optional Currency currency = 3;
+  optional WalletStatus status = 4;
+  optional ProvisioningStatus provisioning_status = 5;
+  optional string ledger_account_id = 6; // Required for READY; absent for PENDING.
+}
+message Wallets { repeated Wallet wallets = 1; }
+message Balance {
+  optional string wallet_id = 1;
+  optional Currency currency = 2;
+  optional int64 balance_minor = 3;
+}
+// PENDING provisioning returns existing HTTP 202 only for OpenWallet;
+// directory reads and lists retain their existing HTTP 200 behavior.
+message WalletReply {
+  oneof result { Wallet wallet = 1; Rejection rejection = 2; }
+}
+message WalletsReply {
+  oneof result { Wallets wallets = 1; Rejection rejection = 2; }
+}
+message BalanceReply {
+  oneof result { Balance balance = 1; Rejection rejection = 2; }
+}

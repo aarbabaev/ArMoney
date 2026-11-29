@@ -10,3 +10,8 @@ dependencies { testImplementation 'org.flywaydb:flyway-core:11.13.2' }
 // Registration-readiness acceptance uses real isolated UserMain and SMS sandbox processes.
 // Task-only fixture dependencies add no service classes to Auth's runtime or test classpath.
 tasks.named('integrationTest') { dependsOn tasks.named('installDist'), ':user-service:installDist', ':sms-sandbox:installDist' }
+
+dependencies {
+    implementation project(':rpc-contracts:auth')
+    testImplementation testFixtures(project(':platform-runtime'))
+}

@@ -3,6 +3,17 @@
 > Source map for main and the current managed-banking integration in PR #96.
 > Exact-head checks and deployment evidence are recorded separately in the delivery PR.
 > Describes the source code, not the guaranteed state of running containers.
+
+The #25 candidate adds service-owned protobuf wire libraries and private unary
+mTLS transport, with default-off core service listeners and opt-in Gateway
+callers. Named purpose-credential policies are implemented but business bridge
+migration is still pending. Public HTTP contracts,
+standard OIDC and the dedicated migration/custom SSO/assistant bridges remain
+HTTP. No posting RPC is defined: asynchronous financial execution remains the
+Saga responsibility. This is source implementation, not verified deployment or
+whole-issue completion. See [ADR 0062](docs/adr/0062-private-grpc-contracts.md) for
+limits, trust boundaries and remaining #25/#34 work.
+
 > This revision adds the #30 Saga design and #31 optional Kafka infrastructure
 > source; Kafka cluster acceptance and deployment remain unverified.
 

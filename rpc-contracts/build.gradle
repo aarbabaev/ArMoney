@@ -1,0 +1,7 @@
+// Standalone wire verification; the application build includes the same leaf projects.
+plugins { id 'base' }
+allprojects {
+    group = 'com.arman.bank.rpc'
+    version = '0.1.0'
+    repositories { mavenCentral() }
+}

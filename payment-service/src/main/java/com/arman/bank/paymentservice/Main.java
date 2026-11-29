@@ -1,6 +1,7 @@
 package com.arman.bank.paymentservice;
 
 import com.arman.bank.runtime.*;
+import com.arman.bank.runtime.rpc.*;
 import com.arman.bank.paymentservice.application.*;
 import com.arman.bank.paymentservice.infrastructure.*;
 
@@ -24,8 +25,19 @@ public final class Main {
 
     public static void main(String[] args) throws Exception {
         var emailConfig = new EmailConfiguration(System.getenv());
-        var peers = new HttpPaymentPeers(ServiceRuntime.required("USER_BASE_URL"), ServiceRuntime.required("WALLET_BASE_URL"),
+        var configuration = RpcConfiguration.from(System.getenv());
+        var httpPeers = configuration.outboundEnabled()
+            ? HttpPaymentPeers.postingOnly(ServiceRuntime.required("LEDGER_BASE_URL"), ServiceRuntime.required("INTERNAL_AUTH_KEY"))
+            : new HttpPaymentPeers(ServiceRuntime.required("USER_BASE_URL"), ServiceRuntime.required("WALLET_BASE_URL"),
                 ServiceRuntime.required("LEDGER_BASE_URL"), ServiceRuntime.required("INTERNAL_AUTH_KEY"));
+        PaymentPeers peers;
+        try {
+            peers = configuration.outboundEnabled() ? new GrpcPaymentPeers(configuration,
+                RpcEndpoint.parse(ServiceRuntime.required("USER_GRPC_TARGET")),
+                RpcEndpoint.parse(ServiceRuntime.required("WALLET_GRPC_TARGET")),
+                RpcEndpoint.parse(ServiceRuntime.required("LEDGER_GRPC_TARGET")), httpPeers) : httpPeers;
+        } catch (Exception e) { httpPeers.close(); throw e; }
+        RpcServerHost rpc = null;
         MailtrapDelivery delivery = null;
         EmailWorker emailWorker = null;
         Database db = null;
@@ -34,9 +46,13 @@ public final class Main {
         try {
             db = new Database(ServiceRuntime.required("DB_URL"), ServiceRuntime.required("DB_USER"), ServiceRuntime.required("DB_PASSWORD"));
             var store = new PostgresPayments(db);
-            var routes = new PaymentRoutes(new PaymentService(store, peers), ServiceRuntime.required("INTERNAL_AUTH_KEY"));
+            var service = new PaymentService(store, peers);
+            var routes = new PaymentRoutes(service, ServiceRuntime.required("INTERNAL_AUTH_KEY"));
             var readinessDatabase = db;
-            java.util.function.BooleanSupplier readiness = () -> readinessDatabase == null || readinessDatabase.ready();
+            rpc = RpcServerHost.start(configuration, readinessDatabase::ready,
+                java.util.List.of(new PaymentRpcAdapter(service, ServiceRuntime.required("INTERNAL_AUTH_KEY"))));
+            var runningRpc = rpc;
+            java.util.function.BooleanSupplier readiness = () -> readinessDatabase.ready() && runningRpc.isReady();
             var metrics = new OperationalMetrics();
             var observations = new PaymentMetrics(db, metrics);
             runtime = ServiceRuntime.start("payment-service", Integer.parseInt(System.getenv().getOrDefault("PORT", "8080")),
@@ -57,6 +73,7 @@ public final class Main {
             var closingWorker = worker;
             var closingRuntime = runtime;
             Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                runningRpc.close();
                 try {
                     try { if (closingEmailWorker != null) closingEmailWorker.close(); }
                     finally { try { if (closingDelivery != null) closingDelivery.close(); } finally { closingWorker.close(); } }
@@ -64,6 +81,7 @@ public final class Main {
                 finally { try { peers.close(); } finally { closingRuntime.close(); } }
             }, "payment-shutdown"));
         } catch (Exception e) {
+            if (rpc != null) rpc.close();
             try {
                 try { if (emailWorker != null) emailWorker.close(); }
                 finally { try { if (delivery != null) delivery.close(); } finally { if (worker != null) worker.close(); } }

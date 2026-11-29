@@ -16,18 +16,19 @@ import org.eclipse.jetty.util.thread.Scheduler;
 public final class LiveUserCurrentRoutes implements AutoCloseable {
     public static final String PATH="/v1/internal/migrations/legacy/user-current",HEADER="X-ArMoney-Migration-User-Current-Key";
     private static final ObjectMapper JSON=new ObjectMapper().enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION).enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
-    private final LiveUserCurrentStore store;private final LiveUserRevisionConfiguration configuration;private final Semaphore slots=new Semaphore(16);private volatile boolean closed;
-    public LiveUserCurrentRoutes(LiveUserCurrentStore store,LiveUserRevisionConfiguration configuration){this.store=Objects.requireNonNull(store);this.configuration=Objects.requireNonNull(configuration);}
+    private final LiveUserCurrentStore store;private final LiveUserRevisionConfiguration configuration;private final UserBridgeAdmission admission;private volatile boolean closed;
+    public LiveUserCurrentRoutes(LiveUserCurrentStore store,LiveUserRevisionConfiguration configuration){this(store,configuration,new UserBridgeAdmission(0));}
+    LiveUserCurrentRoutes(LiveUserCurrentStore store,LiveUserRevisionConfiguration configuration,UserBridgeAdmission admission){this.store=Objects.requireNonNull(store);this.configuration=Objects.requireNonNull(configuration);this.admission=Objects.requireNonNull(admission);}
     public void configure(JavalinConfig config){if(configuration.enabled())config.routes.post(PATH,this::handle);}
     public void close(){closed=true;}
     private void handle(Context ctx){long started=System.nanoTime();boolean acquired=false;ctx.header("Cache-Control","no-store");try{
-        String writer=authenticate(ctx);acquired=slots.tryAcquire();if(closed||!acquired)throw new LiveUserCurrentStore.Rejected(503);
+        String writer=authenticate(ctx);acquired=admission.acquire();if(closed||!acquired)throw new LiveUserCurrentStore.Rejected(503);
         if(ctx.contentType()==null||!ctx.contentType().split(";",2)[0].strip().equalsIgnoreCase("application/json"))throw new IllegalArgumentException();
         byte[] bytes=readBody(ctx,started,4096);
         var response=store.current(writer,parse(bytes));HttpUserMutationSuspension.remaining(started);reply(ctx,200,response);
     }catch(LiveUserCurrentStore.Rejected e){int status=Set.of(400,401,409,503).contains(e.status())?e.status():503;reply(ctx,status,Map.of("error",status==409?"conflict":status==503?"unavailable":"rejected"));}
     catch(IllegalArgumentException|ArithmeticException e){reply(ctx,400,Map.of("error","rejected"));}
-    catch(Exception e){reply(ctx,503,Map.of("error","unavailable"));}finally{if(acquired)slots.release();}}
+    catch(Exception e){reply(ctx,503,Map.of("error","unavailable"));}finally{if(acquired)admission.release();}}
     private String authenticate(Context ctx){if(Collections.list(ctx.req().getHeaders(HEADER)).size()!=1)throw new LiveUserCurrentStore.Rejected(401);String supplied=ctx.header(HEADER);if(supplied==null||!supplied.matches("[!-~]{32,256}"))throw new LiveUserCurrentStore.Rejected(401);String match=null;for(var e:configuration.currentWriters().entrySet())for(String key:e.getValue())if(MessageDigest.isEqual(supplied.getBytes(StandardCharsets.US_ASCII),key.getBytes(StandardCharsets.US_ASCII)))match=e.getKey();if(match==null)throw new LiveUserCurrentStore.Rejected(401);return match;}
     public static Map<String,Object> parse(byte[] bytes){if(bytes==null||bytes.length>4096)throw new IllegalArgumentException("Live User body rejected");try(var p=JSON.getFactory().createParser(bytes)){while(p.nextToken()!=null)if(p.currentToken().isNumeric()){if(p.currentToken()!=JsonToken.VALUE_NUMBER_INT||!p.getText().matches("0|[1-9][0-9]*"))throw new IllegalArgumentException();p.getLongValue();}Map<String,Object> result=JSON.readValue(bytes,new TypeReference<LinkedHashMap<String,Object>>(){});if(result==null)throw new IllegalArgumentException();return result;}catch(Exception e){throw new IllegalArgumentException("Live User body rejected");}}
     public static byte[] encode(Object value){try{byte[] bytes=JSON.writeValueAsBytes(value);if(bytes.length>4096)throw new IllegalArgumentException("Live User body rejected");return bytes;}catch(com.fasterxml.jackson.core.JsonProcessingException e){throw new IllegalArgumentException("Live User body rejected");}}

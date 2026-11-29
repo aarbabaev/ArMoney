@@ -15,6 +15,14 @@ import com.arman.bank.userservice.infrastructure.LiveUserRevisionConfiguration;
 import com.arman.bank.userservice.infrastructure.LiveUserCurrentRoutes;
 import com.arman.bank.userservice.infrastructure.PostgresLiveUserCurrentStore;
 import com.arman.bank.userservice.infrastructure.HttpUserMutationSuspension;
+import com.arman.bank.userservice.infrastructure.UserRpcAdapter;
+import com.arman.bank.runtime.rpc.RpcConfiguration;
+import com.arman.bank.runtime.rpc.RpcServerHost;
+import com.arman.bank.runtime.rpc.RpcMethodPolicy;
+import com.arman.bank.userservice.infrastructure.UserBridgeBindings;
+import com.arman.bank.userservice.infrastructure.UserAuthRpcTarget;
+import com.arman.bank.userservice.infrastructure.GrpcPrimaryMigrationDecisionClient;
+import com.arman.bank.userservice.infrastructure.GrpcUserMutationSuspension;
 public final class Main {
     private Main() {}
     static void configureMetrics(io.javalin.config.JavalinConfig config,
@@ -30,20 +38,37 @@ public final class Main {
         var projection = VerificationProjectionConfiguration.from(System.getenv());
         var migration = MigrationBaselineConfiguration.from(System.getenv());
         var live = LiveUserRevisionConfiguration.from(System.getenv());
+        boolean grpc = UserAuthRpcTarget.selected(System.getenv());
+        if(grpc) UserAuthRpcTarget.validatePrimaries(migration,live);
         var resources = new OwnedResources();
         try {
             var shards = resources.own(ProfileShards.open(System.getenv()));
-            var decisionClient = migration.enabled() ? resources.own(new PrimaryMigrationDecisionClient(migration)) : null;
-            var mutationClient = live.enabled() ? resources.own(new HttpUserMutationSuspension(live)) : null;
-            var currentRoutes = live.enabled()
-                ? resources.own(new LiveUserCurrentRoutes(new PostgresLiveUserCurrentStore(shards.primary()), live)) : null;
+            var decisionClient = migration.enabled() ? grpc
+                ? resources.own(new GrpcPrimaryMigrationDecisionClient(migration,System.getenv()))
+                : resources.own(new PrimaryMigrationDecisionClient(migration)) : null;
+            var mutationClient = live.enabled() ? grpc
+                ? resources.own(new GrpcUserMutationSuspension(live,System.getenv()))
+                : resources.own(new HttpUserMutationSuspension(live)) : null;
             var projectionStore = !projection.enabled() ? null : mutationClient == null
                 ? new PostgresVerificationProjectionStore(shards.primary())
                 : new PostgresVerificationProjectionStore(shards.primary(), mutationClient, live.mutationWriter());
-            var routes = new ProfileRoutes(new ProfileService(new PostgresProfiles(shards)), ServiceRuntime.required("INTERNAL_AUTH_KEY"),
+            var service = new ProfileService(new PostgresProfiles(shards));
+            var migrationStore = migration.enabled() ? new PostgresMigrationBaselineStore(shards, decisionClient, decisionClient) : null;
+            var bridges = new UserBridgeBindings(projection, projectionStore, migration, migrationStore,
+                live, live.enabled() ? new PostgresLiveUserCurrentStore(shards.primary()) : null);
+            var currentRoutes = live.enabled() ? resources.own(bridges.currentRoutes()) : null;
+            var routes = new ProfileRoutes(service, ServiceRuntime.required("INTERNAL_AUTH_KEY"),
                 projection, projectionStore,
-                migration, migration.enabled() ? new PostgresMigrationBaselineStore(shards, decisionClient, decisionClient) : null);
-            java.util.function.BooleanSupplier readiness = shards::ready;
+                migration, migrationStore, bridges);
+            var core = new UserRpcAdapter(service);
+            var rpcServices = new java.util.ArrayList<io.grpc.BindableService>();
+            rpcServices.add(core); rpcServices.addAll(bridges.services());
+            var policies = new java.util.HashMap<String,RpcMethodPolicy>(bridges.policies());
+            var corePolicy = RpcMethodPolicy.core(ServiceRuntime.required("INTERNAL_AUTH_KEY"));
+            core.bindService().getMethods().forEach(method -> policies.put(method.getMethodDescriptor().getFullMethodName(),corePolicy));
+            policies.put(io.grpc.health.v1.HealthGrpc.getCheckMethod().getFullMethodName(),corePolicy);
+            var rpc = resources.own(RpcServerHost.start(RpcConfiguration.from(System.getenv()), shards::ready,rpcServices,policies));
+            java.util.function.BooleanSupplier readiness = () -> shards.ready() && rpc.isReady();
             var metrics = new OperationalMetrics();
             var runtime = ServiceRuntime.start("user-service", Integer.parseInt(System.getenv().getOrDefault("PORT", "8080")), readiness, resources, config -> {
                 routes.configure(config, currentRoutes == null ? java.util.List.of() : java.util.List.of(

@@ -1,0 +1,125 @@
+syntax = "proto3";
+package armoney.payment.v1;
+option java_package = "com.arman.bank.rpc.payment.v1";
+option java_multiple_files = true;
+option java_outer_classname = "PaymentContract";
+
+// Wire artifacts only. Trusted requester, service credentials and bearer context
+// are authenticated metadata, never authority inferred from request fields.
+// Optional scalars distinguish absence from default values. Adapters must reject
+// missing required values, UNSPECIFIED/unknown enums and noncanonical UUIDs.
+// All monetary int64 values are AED fils; no conversion is defined.
+
+service PaymentRpc {
+  rpc SubmitPayment(SubmitPaymentRequest) returns (PaymentReply);
+  rpc GetPayment(PaymentIdRequest) returns (PaymentReply);
+  rpc ListPayments(Empty) returns (PaymentsReply);
+  rpc PagePayments(PageRequest) returns (PaymentsPageReply);
+  rpc ListNotifications(Empty) returns (NotificationsReply);
+  rpc PageNotifications(PageRequest) returns (NotificationsPageReply);
+  rpc ReadNotification(NotificationIdRequest) returns (NotificationReply);
+}
+message Empty {}
+enum RejectionCode {
+  REJECTION_CODE_UNSPECIFIED = 0;
+  INVALID_REQUEST = 1;
+  BAD_REQUEST_REJECTED = 2;
+  NOT_FOUND = 3;
+  NOT_FOUND_REJECTED = 4;
+  PAYLOAD_TOO_LARGE_REJECTED = 5;
+  INVALID_PAGE_REQUEST = 6;
+  IDEMPOTENCY_CONFLICT = 7;
+  RECIPIENT_CHANGED = 8;
+  WALLET_INELIGIBLE = 9;
+  LEGACY_PAYMENT_UNAVAILABLE = 10;
+  INVALID_MAPPING = 11;
+  SERVICE_UNAVAILABLE = 12;
+}
+// Each code has one documented HTTP status/error pair; never a free-form tunnel.
+// retry_after_seconds is present only where the existing HTTP response sets it.
+message Rejection {
+  optional RejectionCode code = 1;
+  optional int32 retry_after_seconds = 2;
+}
+
+enum Currency { CURRENCY_UNSPECIFIED = 0; AED = 1; }
+enum PaymentStatus { PAYMENT_STATUS_UNSPECIFIED = 0; PENDING = 1; COMPLETED = 2; REJECTED = 3; }
+enum PaymentRejectionReason {
+  PAYMENT_REJECTION_REASON_UNSPECIFIED = 0;
+  INSUFFICIENT_FUNDS = 1;
+  INVALID_ACCOUNT = 2;
+  BALANCE_LIMIT = 3;
+}
+enum NotificationType {
+  NOTIFICATION_TYPE_UNSPECIFIED = 0;
+  PAYMENT_COMPLETED = 1;
+  PAYMENT_REJECTED = 2;
+  PAYMENT_RECEIVED = 3;
+}
+message SubmitPaymentRequest {
+  optional string source_wallet_id = 1;
+  optional string recipient_id = 2;
+  optional string recipient_phone = 3;
+  optional Currency currency = 4;
+  optional int64 amount_minor = 5;
+  optional string idempotency_key = 6; // Requester-scoped, compare original payload hash.
+}
+message PaymentIdRequest { optional string payment_id = 1; }
+message NotificationIdRequest { optional string notification_id = 1; }
+// Default limit 50 only when absent. Present values must be 1..100.
+// Cursor is opaque, signed, owner/resource-bound; absent starts a new page.
+message PageRequest {
+  optional int32 limit = 1;
+  optional string cursor = 2; // 1..512 URL-safe characters.
+}
+message Payment {
+  optional string id = 1;
+  optional string requester_id = 2;
+  optional string recipient_id = 3;
+  optional string source_wallet_id = 4;
+  optional string destination_wallet_id = 5;
+  optional string recipient_phone = 6;
+  optional Currency currency = 7;
+  optional int64 amount_minor = 8;
+  optional PaymentStatus status = 9;
+  optional PaymentRejectionReason rejection_reason = 10; // Absent maps to JSON null.
+  optional string created_at = 11;
+  optional string updated_at = 12;
+}
+message Notification {
+  optional string id = 1;
+  optional string payment_id = 2;
+  optional NotificationType type = 3;
+  optional Currency currency = 4;
+  optional int64 amount_minor = 5;
+  optional string created_at = 6;
+  optional string read_at = 7; // Absent maps to JSON null.
+}
+message Payments { repeated Payment payments = 1; } // At most 100.
+message Notifications { repeated Notification notifications = 1; } // At most 100.
+message PaymentsPage {
+  repeated Payment payments = 1;
+  optional string next_cursor = 2; // Absent maps to JSON null.
+}
+message NotificationsPage {
+  repeated Notification notifications = 1;
+  optional string next_cursor = 2; // Absent maps to JSON null.
+}
+message PaymentReply {
+  oneof result { Payment payment = 1; Rejection rejection = 2; }
+}
+message PaymentsReply {
+  oneof result { Payments payments = 1; Rejection rejection = 2; }
+}
+message PaymentsPageReply {
+  oneof result { PaymentsPage page = 1; Rejection rejection = 2; }
+}
+message NotificationReply {
+  oneof result { Notification notification = 1; Rejection rejection = 2; }
+}
+message NotificationsReply {
+  oneof result { Notifications notifications = 1; Rejection rejection = 2; }
+}
+message NotificationsPageReply {
+  oneof result { NotificationsPage page = 1; Rejection rejection = 2; }
+}

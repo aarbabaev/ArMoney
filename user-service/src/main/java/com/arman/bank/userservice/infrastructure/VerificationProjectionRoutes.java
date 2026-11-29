@@ -28,10 +28,14 @@ public final class VerificationProjectionRoutes {
         .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     private final VerificationProjectionStore store;
     private final VerificationProjectionConfiguration configuration;
-    private final Semaphore concurrent = new Semaphore(16);
+    private final UserBridgeAdmission admission;
     public VerificationProjectionRoutes(VerificationProjectionStore store, VerificationProjectionConfiguration configuration) {
+        this(store, configuration, new UserBridgeAdmission(0));
+    }
+    VerificationProjectionRoutes(VerificationProjectionStore store, VerificationProjectionConfiguration configuration, UserBridgeAdmission admission) {
         this.store = java.util.Objects.requireNonNull(store);
         this.configuration = java.util.Objects.requireNonNull(configuration);
+        this.admission = java.util.Objects.requireNonNull(admission);
     }
     public void configure(JavalinConfig config) {
         if (configuration.enabled()) config.routes.post(PATH, this::handle);
@@ -42,7 +46,7 @@ public final class VerificationProjectionRoutes {
         ctx.header("Cache-Control", "no-store");
         try {
             String writer = authenticate(ctx);
-            acquired = concurrent.tryAcquire();
+            acquired = admission.acquire();
             if (!acquired) throw new VerificationProjectionStore.Rejected(429);
             if (!store.admit(writer)) throw new VerificationProjectionStore.Rejected(429);
             String type = ctx.contentType();
@@ -59,7 +63,7 @@ public final class VerificationProjectionRoutes {
             error(ctx, 400);
         } catch (Exception e) {
             error(ctx, 503);
-        } finally { if (acquired) concurrent.release(); }
+        } finally { if (acquired) admission.release(); }
     }
     private String authenticate(Context ctx) {
         if (Collections.list(ctx.req().getHeaders(HEADER)).size() != 1) throw new VerificationProjectionStore.Rejected(401);

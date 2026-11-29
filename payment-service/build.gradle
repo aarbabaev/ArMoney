@@ -1,4 +1,9 @@
 // Application conventions are configured in the root build.
 dependencies {
     implementation 'org.eclipse.angus:jakarta.mail:2.0.5'
+    implementation project(':rpc-contracts:payment')
+    implementation project(':rpc-contracts:user')
+    implementation project(':rpc-contracts:wallet')
+    implementation project(':rpc-contracts:ledger')
+    testImplementation(testFixtures(project(':platform-runtime')))
 }

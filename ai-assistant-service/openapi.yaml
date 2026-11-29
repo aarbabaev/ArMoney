@@ -2,7 +2,7 @@ openapi: 3.0.3
 info:
   title: ArMoney private assistant
   version: 1.0.0
-  description: Gateway-only request-local assistant. No public ingestion or mutation tools.
+  description: Gateway-only request-local assistant. No public ingestion or mutation tools. Optional private mTLS gRPC preserves this HTTP contract; versioned wire schemas are in rpc-contracts/assistant and rpc-contracts/gateway. HTTP remains the default transport.
 paths:
   /v1/assistant/messages:
     post:
@@ -118,3 +118,4 @@ components:
               source: {type: string, enum: [wallet-service, payment-service, policy-index]}
               fetched_at: {type: string, format: date-time}
               scope: {type: string, maxLength: 128}
+

@@ -23,26 +23,32 @@ public final class Main {
         var db = new Database(ServiceRuntime.required("DB_URL"), ServiceRuntime.required("DB_USER"), ServiceRuntime.required("DB_PASSWORD"));
         LedgerReads reads = null;
         LedgerReplicaObservation observation = null;
+        com.arman.bank.runtime.rpc.RpcServerHost rpc = null;
         try {
             reads = new LedgerReads(db, System.getenv().getOrDefault("LEDGER_READ_DB_URLS", ""), ServiceRuntime.required("DB_USER"), ServiceRuntime.required("DB_PASSWORD"),
                 Boolean.parseBoolean(System.getenv().getOrDefault("LEDGER_REQUIRE_SYNC_CONFIRMATION", "false")));
             var ownedReads = reads;
-            var routes = new LedgerRoutes(new LedgerService(new PostgresLedger(db, reads)), ServiceRuntime.required("INTERNAL_AUTH_KEY"));
-            java.util.function.BooleanSupplier readiness = ownedReads::ready;
+            var service = new LedgerService(new PostgresLedger(db, reads));
+            var routes = new LedgerRoutes(service, ServiceRuntime.required("INTERNAL_AUTH_KEY"));
+            rpc = com.arman.bank.runtime.rpc.RpcServerHost.start(com.arman.bank.runtime.rpc.RpcConfiguration.from(System.getenv()),
+                ownedReads::ready, java.util.List.of(new LedgerRpcAdapter(service)));
+            var ownedRpc = rpc;
+            java.util.function.BooleanSupplier readiness = () -> ownedReads.ready() && ownedRpc.isReady();
             var metrics = new OperationalMetrics();
             observation = new LedgerReplicaObservation(System.getenv(), metrics);
             var ownedObservation = observation;
             var runtime = ServiceRuntime.start("ledger-service", Integer.parseInt(System.getenv().getOrDefault("PORT", "8080")), readiness,
-                () -> { try { ownedObservation.close(); } finally {
+                () -> { try { ownedRpc.close(); } finally { try { ownedObservation.close(); } finally {
                     try { ownedReads.close(); } finally { db.close(); }
-                } }, config -> {
+                } } }, config -> {
                     routes.configure(config);
                     configureMetrics(config, System.getenv(), metrics, readiness, ownedObservation::observe);
                 });
             Runtime.getRuntime().addShutdownHook(new Thread(runtime::close, "ledger-shutdown"));
         } catch (Exception e) {
-            try { if (observation != null) observation.close(); } finally {
+            try { if (rpc != null) rpc.close(); } finally { try { if (observation != null) observation.close(); } finally {
                 try { if (reads != null) reads.close(); } finally { db.close(); }
+            }
             }
             throw e;
         }
