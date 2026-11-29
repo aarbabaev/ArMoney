@@ -3,7 +3,9 @@ services:
   app-gateway:
     build:
       context: .
+      dockerfile: ${BANK_DOCKERFILE:-Dockerfile}
       args:
+        CI_SOURCE_REVISION: ${BANK_SOURCE_REVISION:-}
         SERVICE: app-gateway
     environment:
       AUTH_BASE_URL: http://auth-service:8080
@@ -16,7 +18,9 @@ services:
   auth-service:
     build:
       context: .
+      dockerfile: ${BANK_DOCKERFILE:-Dockerfile}
       args:
+        CI_SOURCE_REVISION: ${BANK_SOURCE_REVISION:-}
         SERVICE: auth-service
     environment:
       USER_BASE_URL: http://user-service:8080
@@ -44,7 +48,9 @@ services:
   user-service:
     build:
       context: .
+      dockerfile: ${BANK_DOCKERFILE:-Dockerfile}
       args:
+        CI_SOURCE_REVISION: ${BANK_SOURCE_REVISION:-}
         SERVICE: user-service
     environment:
       INTERNAL_AUTH_KEY: ${INTERNAL_AUTH_KEY:?Set INTERNAL_AUTH_KEY in .env}
@@ -71,7 +77,9 @@ services:
   wallet-service:
     build:
       context: .
+      dockerfile: ${BANK_DOCKERFILE:-Dockerfile}
       args:
+        CI_SOURCE_REVISION: ${BANK_SOURCE_REVISION:-}
         SERVICE: wallet-service
     environment:
       LEDGER_BASE_URL: http://ledger-service:8080
@@ -99,7 +107,9 @@ services:
   payment-service:
     build:
       context: .
+      dockerfile: ${BANK_DOCKERFILE:-Dockerfile}
       args:
+        CI_SOURCE_REVISION: ${BANK_SOURCE_REVISION:-}
         SERVICE: payment-service
     environment:
       AUTH_BASE_URL: http://auth-service:8080
@@ -141,7 +151,9 @@ services:
   ledger-service:
     build:
       context: .
+      dockerfile: ${BANK_DOCKERFILE:-Dockerfile}
       args:
+        CI_SOURCE_REVISION: ${BANK_SOURCE_REVISION:-}
         SERVICE: ledger-service
     environment:
       INTERNAL_AUTH_KEY: ${INTERNAL_AUTH_KEY:?Set INTERNAL_AUTH_KEY in .env}
