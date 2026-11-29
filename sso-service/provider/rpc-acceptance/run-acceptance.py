@@ -353,7 +353,7 @@ class Runner:
     def __init__(self, manifest, directory, manual=None):
         self.data, self.directory = manifest, directory
         self.manual = manual
-        self.source = (manifest['source_revision'], manifest['source_archive_sha256'])
+        self.source_identity = (manifest['source_revision'], manifest['source_archive_sha256'])
         self.execution_kind = 'manual-owned-dind' if manual is not None else 'github-actions'
         self.project = manual['acceptance_project'] if manual is not None else 'armoney-rpc-ci-' + secrets.token_hex(16)
         self.environment = {key: value for key, value in os.environ.items()
@@ -371,7 +371,7 @@ class Runner:
 
     def call(self, arguments, timeout=60, payload=None, build_diagnostics=False, child_diagnostics=False):
         if self.manual is not None:
-            admitted = manual_guard(self.source)
+            admitted = manual_guard(self.source_identity)
             require(admitted['acceptance_project'] == self.project and admitted['inner_daemon_id'] == self.manual['inner_daemon_id'])
         # Neither successful output nor private failure text is printed automatically.
         process = subprocess.Popen(arguments, cwd=ROOT, env=self.environment,
@@ -442,7 +442,7 @@ class Runner:
         require(all(expected in allowed and answer in allowed for expected,_,answer in exchanges))
         verify_source(self.data)
         if self.manual is not None:
-            admitted=manual_guard(self.source)
+            admitted=manual_guard(self.source_identity)
             require(admitted['acceptance_project']==self.project and admitted['inner_daemon_id']==self.manual['inner_daemon_id'])
         deadline=time.monotonic()+timeout
         completed=False
@@ -485,7 +485,7 @@ class Runner:
             for expected,mutation,answer in exchanges:
                 require(messages.get(timeout=max(0.001,deadline-time.monotonic()))==expected and not invalid.is_set())
                 verify_source(self.data)
-                if self.manual is not None:manual_guard(self.source)
+                if self.manual is not None:manual_guard(self.source_identity)
                 require(time.monotonic()<deadline)
                 mutation(deadline)
                 require(time.monotonic()<deadline)

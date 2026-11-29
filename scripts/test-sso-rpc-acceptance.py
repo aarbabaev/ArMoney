@@ -356,5 +356,17 @@ class BeforeIoTests(unittest.TestCase):
         self.assertIn('RPC_ACCEPTANCE_SSO_IMAGE', source)
 
 
+class RunnerHelperCopyRegression(unittest.TestCase):
+    def test_real_constructor_keeps_helper_copy_callable_and_custody_identity_separate(self):
+        manifest={'source_revision':'a'*40,'source_archive_sha256':'b'*64,'images':{},'environments':{}}
+        runner=R.Runner(manifest,Path('/synthetic-private-fixture'))
+        self.assertTrue(callable(runner.source))
+        self.assertEqual(runner.source_identity,('a'*40,'b'*64))
+        source=Mock();source.read_bytes.return_value=b'# public fixture helper\n'
+        runner.inject_bytes=Mock()
+        runner.source(source,'provision.py')
+        runner.inject_bytes.assert_called_once_with('tools',{'provision.py':b'# public fixture helper\n'},item='provisioner')
+
+
 if __name__ == '__main__':
     unittest.main()
