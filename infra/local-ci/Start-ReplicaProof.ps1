@@ -237,18 +237,31 @@ function Capture-ProofInventory {
         }
     }
 }
+function Save-ProofReports {
+    Set-ProofPhase 'REPORT_COPY'
+    try {
+        Invoke-ProofDocker -Arguments @('cp', "${proofRunner}:/artifacts/replicas", (Join-Path $proofOutput 'reports')) -Seconds 120 -Cleanup | Out-Null
+        $script:proofReportsSaved = $true
+    } catch { $proofCleanupErrors.Add('REPORTS_UNAVAILABLE'); return }
+    # A copied report can truthfully describe failed acceptance. Keep that evidence
+    # distinct from a failed copy; rejection still prevents every success claim.
+    try {
+        Assert-ReplicaReport -Directory (Join-Path $proofOutput 'reports') -ExpectedRevision $Revision
+        $script:proofFinancialVerified = $proofFullVerified
+    } catch {
+        $script:proofAcceptedMode = $false
+        $script:proofScopedVerified = $false
+        $script:proofFullVerified = $false
+        $script:proofFinancialVerified = $false
+        $proofCleanupErrors.Add('REPORT_REJECTED')
+    }
+}
 function Invoke-ProofCleanup {
     Set-ProofPhase 'CLEANUP'
     try { Capture-ProofInventory -OwnershipOnly } catch { $proofCleanupErrors.Add('INVENTORY_REFUSED'); return }
     if ($proofRunner) {
         try { Invoke-ProofDocker -Arguments @('stop', '--time', '65', $proofRunner) -Seconds 80 -Cleanup | Out-Null } catch { $proofCleanupErrors.Add('RUNNER_STOP_FAILED') }
-        try {
-            Set-ProofPhase 'REPORT_COPY'
-            Invoke-ProofDocker -Arguments @('cp', "${proofRunner}:/artifacts/replicas", (Join-Path $proofOutput 'reports')) -Seconds 120 -Cleanup | Out-Null
-            $script:proofReportsSaved = $true
-            Assert-ReplicaReport -Directory (Join-Path $proofOutput 'reports') -ExpectedRevision $Revision
-            $script:proofFinancialVerified = $proofFullVerified
-        } catch { $proofCleanupErrors.Add('REPORTS_UNAVAILABLE') }
+        Save-ProofReports
     } else { $proofCleanupErrors.Add('REPORTS_UNAVAILABLE') }
     Set-ProofPhase 'CLEANUP'
     if ($proofDaemon) {

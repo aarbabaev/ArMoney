@@ -34,6 +34,39 @@ class ReplicaBuilder(unittest.TestCase):
         self.assertEqual(calls['AUTH_TO_SSO_STATUS_KEY'],'secrets.token_urlsafe(40)')
         self.assertNotIn('PAIR',calls['AUTH_TO_SSO_STATUS_KEY'])
 
+    def test_actual_renderer_reproduces_original_pair_alias_and_accepts_independent_placeholder(self):
+        renderer=m.module(ROOT/'scripts/render-replicated-runtime.py','actual_renderer_contract')
+        pair={name:'synthetic-final-'+name+'x'*40 for name in ('forward1','callback1','forward2','callback2')}
+        services={role:{'environment':{'INTERNAL_GRPC_ENABLED':'true','INTERNAL_RPC_TRANSPORT':'grpc'},'networks':{'bank':None},
+            'volumes':[renderer.bind('/synthetic/'+name,'/run/armoney-rpc/'+name) for name in ('keystore.p12','truststore.p12')]} for role in renderer.ROLES}
+        services['sso-service']=copy.deepcopy(services['auth-service'])
+        services['edge']={'volumes':[renderer.bind('/synthetic/Caddyfile','/etc/caddy/Caddyfile')]}
+        model={'services':services}
+        services['app-gateway']['environment']['GATEWAY_ASSISTANT_KEY']=pair['forward1']
+        services['ai-assistant-service']['environment']['ASSISTANT_GATEWAY_KEY']=pair['callback1']
+        m.private_step('RENDER_REPLICAS')
+        with self.assertRaisesRegex(RuntimeError,'^Replica renderer contract rejected; private details withheld$'):
+            m.renderer_preflight(model,pair)
+        diagnostic=m.private_failure(RuntimeError('must-not-appear'))
+        self.assertEqual(diagnostic['reason'],'PAIR_KEY_ALIAS')
+        self.assertNotIn(pair['forward1'],json.dumps(diagnostic))
+        services['app-gateway']['environment']['GATEWAY_ASSISTANT_KEY']='synthetic-original-forward-'+'z'*40
+        services['ai-assistant-service']['environment']['ASSISTANT_GATEWAY_KEY']='synthetic-original-callback-'+'q'*40
+        before=copy.deepcopy(model);m.renderer_preflight(model,pair)
+        self.assertEqual(model,before)
+        self.assertIsNone(m.private_failure(RuntimeError()).get('reason'))
+        after=renderer.transform(model,Path('/synthetic'),pair,'Caddyfile')
+        self.assertEqual(after['services']['app-gateway']['environment']['GATEWAY_ASSISTANT_KEY'],pair['forward1'])
+        self.assertEqual(after['services']['gateway-g2']['environment']['GATEWAY_ASSISTANT_KEY'],pair['forward2'])
+
+    def test_base_placeholder_credentials_are_generated_independently_of_final_pairs(self):
+        tree=ast.parse((ROOT/'scripts/prepare-replica-process.py').read_text())
+        function=next(node for node in tree.body if isinstance(node,ast.FunctionDef) and node.name=='prepare_model')
+        env_node=next(node.value for node in ast.walk(function) if isinstance(node,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='env' for t in node.targets))
+        calls={key.value:ast.unparse(value) for key,value in zip(env_node.keys,env_node.values)}
+        self.assertEqual(calls['GATEWAY_ASSISTANT_KEY'],'secrets.token_urlsafe(40)')
+        self.assertEqual(calls['ASSISTANT_GATEWAY_KEY'],'secrets.token_urlsafe(40)')
+
     @unittest.skipUnless(shutil.which('docker'),'Docker Compose CLI needed; config-only, no daemon')
     def test_actual_compose_config_reproduces_missing_key_then_accepts_synthetic_input(self):
         with tempfile.TemporaryDirectory() as temp:

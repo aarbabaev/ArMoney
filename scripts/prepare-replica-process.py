@@ -77,8 +77,8 @@ def common_functions():
     return {name: scope[name] for name in wanted}
 
 def private_step(name):
-    global private_render_step
-    need(name in PRIVATE_STEPS);private_render_step=name
+    global private_render_step,private_render_reason
+    need(name in PRIVATE_STEPS);private_render_step=name;private_render_reason=None
 
 def checked_command(args,timeout=90):
     global last_command_failure
@@ -104,10 +104,36 @@ def selected_required_inputs(env):
         required.update(re.findall(r'\$\{([A-Z][A-Z0-9_]*):\?',(ROOT/name).read_text()))
     need(all(isinstance(env.get(name),str) and bool(env[name].strip()) for name in required))
 
+def renderer_preflight(model,pair_keys):
+    # Reuse the frozen pure topology validator with synthetic/nonexistent paths;
+    # transform never reads those files or opens any service/database/socket.
+    global private_render_reason
+    private_render_reason=None
+    renderer=module(ROOT/'scripts/render-replicated-runtime.py','replica_renderer_preflight')
+    reasons={
+        'Full private-RPC, SSO, assistant and edge model required':'INCOMPLETE_TOPOLOGY',
+        'Already replicated or conflicting service model':'ALREADY_REPLICATED',
+        'Four independent purpose keys of at least 32 characters required':'PAIR_KEY_SHAPE',
+        'Replica purpose keys must be independent of existing credentials':'PAIR_KEY_ALIAS',
+        'All replicated roles require enabled private gRPC':'RPC_SELECTION',
+        'Resolved bank network mapping required':'BANK_NETWORK_MAPPING',
+        'Unsupported fixed container/network/scale selection':'FIXED_NAMESPACE',
+        'Replicated applications may not have writable named data volumes':'WRITABLE_APPLICATION_VOLUME',
+        'Individual existing private-RPC mounts required':'RPC_MOUNT_SHAPE',
+        'Edge variant must match the complete selected input model':'EDGE_VARIANT',
+    }
+    try:renderer.transform(model,Path('/synthetic-preflight-not-read'),pair_keys,'Caddyfile')
+    except (ValueError,KeyError,TypeError) as error:
+        private_render_reason=reasons.get(str(error),'RENDERER_CONTRACT')
+        raise RuntimeError('Replica renderer contract rejected; private details withheld') from None
+
+
 def private_failure(error):
     names={'RuntimeError','KeyError','ValueError','TypeError','OSError','PermissionError','FileNotFoundError','TimeoutExpired','CalledProcessError','KeyboardInterrupt'}
-    return {'step':private_render_step,'exception_type':type(error).__name__ if type(error).__name__ in names else 'OTHER',
+    result={'step':private_render_step,'exception_type':type(error).__name__ if type(error).__name__ in names else 'OTHER',
             'operation':(last_command_failure or {}).get('operation','SOURCE_GUARD'),'exit_code':(last_command_failure or {}).get('exit_code')}
+    if globals().get('private_render_reason') is not None:result['reason']=private_render_reason
+    return result
 
 def guard(env):
     need(all(env.get(key) == 'true' for key in ('CI','ARMONEY_DISPOSABLE_CI','ARMONEY_REPLICA_ACCEPTANCE_ISOLATED')))
@@ -412,11 +438,11 @@ def prepare_model(directory,revision,images,pinned,nonce,kafka_network):
     pair_path=private(directory/'pair-keys.json',pair)
     env={'INTERNAL_AUTH_KEY':secrets.token_urlsafe(40),'LOCAL_DB_PASSWORD':secrets.token_urlsafe(32),'SSO_DB_PASSWORD':secrets.token_urlsafe(32),
          'SSO_ADMIN_PASSWORD':secrets.token_urlsafe(32),'SSO_CLIENT_SECRET':secrets.token_urlsafe(40),'AUTH_TO_SSO_STATUS_KEY':secrets.token_urlsafe(40),'ASSISTANT_DB_PASSWORD':secrets.token_urlsafe(32),
-         'ASSISTANT_RUNTIME_DB_PASSWORD':secrets.token_urlsafe(32),'GATEWAY_ASSISTANT_KEY':pair['forward1'],'ASSISTANT_GATEWAY_KEY':pair['callback1'],
+         'ASSISTANT_RUNTIME_DB_PASSWORD':secrets.token_urlsafe(32),'GATEWAY_ASSISTANT_KEY':secrets.token_urlsafe(40),'ASSISTANT_GATEWAY_KEY':secrets.token_urlsafe(40),
          'OPENAI_API_KEY':'synthetic-assistant-process-only','ARMONEY_HOST':'replica.fixture.local','RPC_TLS_DIR':str(rpc),
          'RPC_TLS_KEYSTORE_PASSWORD':(rpc/'secrets/keystore-password').read_text().strip(),'RPC_TLS_TRUSTSTORE_PASSWORD':(rpc/'secrets/truststore-password').read_text().strip(),
          'INTERNAL_METRICS_KEY':secrets.token_urlsafe(40)}
-    need(len({env['AUTH_TO_SSO_STATUS_KEY'],env['INTERNAL_AUTH_KEY'],env['SSO_CLIENT_SECRET'],*pair.values()})==7)
+    need(len({env['AUTH_TO_SSO_STATUS_KEY'],env['INTERNAL_AUTH_KEY'],env['SSO_CLIENT_SECRET'],env['GATEWAY_ASSISTANT_KEY'],env['ASSISTANT_GATEWAY_KEY'],*pair.values()})==9)
     private_step('CHECK_REQUIRED_INPUTS');selected_required_inputs(env)
     envfile=private(directory/'selected.env',''.join(k+'='+v+'\n' for k,v in env.items()))
     args=['compose','--project-name','armoney-replicated-test-'+nonce,'--env-file',str(envfile)]
@@ -446,6 +472,7 @@ def prepare_model(directory,revision,images,pinned,nonce,kafka_network):
     base=private(directory/'base.json',model)
     rendered=directory/'replicated.json'
     private_step('RENDER_REPLICAS')
+    renderer_preflight(model,pair)
     command([sys.executable,'-B','scripts/render-replicated-runtime.py','--input',str(base),'--output',str(rendered),'--credentials',str(rpc),
              '--quota-credentials',str(quota),'--pair-keys',str(pair_path),'--source-revision',revision,'--edge-variant','Caddyfile'])
     model=json.loads(rendered.read_text())
