@@ -220,6 +220,11 @@ validation. Its provider gRPC target uses the same Auth Main hostname, satisfyin
 both production validators. The technical peer remains a separate control actor;
 selecting gRPC does not bypass or broaden the HTTP destination allowlist.
 
+The Full fixture starts Keycloak with only the master realm. Its guarded provider
+provisioner creates the isolated ArMoney realm after historical public Auth setup.
+Initial SSO readiness checks the master realm; ordinary Compose imports its
+configured realm.
+
 The Full SSO fixture declares UID/GID 1000 explicitly before private reader
 preparation. Its dedicated public CA copy and leaf stores remain mode 0600
 and readable by that UID, even when the image originally declares only UID

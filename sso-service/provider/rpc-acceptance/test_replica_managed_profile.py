@@ -37,7 +37,7 @@ class ProfileTests(unittest.TestCase):
    if name=='auth-service':env.update(USER_GRPC_TARGET='user-service:9090',USER_PRIMARY_GRPC_TARGET='user-service:9090',SSO_GRPC_TARGET='sso-service:9090')
    role={'auth-service':'AUTH','user-service':'USER','app-gateway':'GATEWAY'}.get(name)
    services[name]={'image':images[role] if role else 'sha256:'+'f'*64,'environment':env,'networks':{'bank':{}},'volumes':[]}
-  services['sso-service']={'image':images['SSO'],'environment':{'KC_DB_URL':'jdbc:postgresql://sso-db:5432/keycloak','KC_DB_USERNAME':'keycloak','KC_DB_PASSWORD':'independent-sso'},'networks':{'bank':{}},'volumes':[]}
+  services['sso-service']={'command':['start','--import-realm'],'image':images['SSO'],'environment':{'KC_DB_URL':'jdbc:postgresql://sso-db:5432/keycloak','KC_DB_USERNAME':'keycloak','KC_DB_PASSWORD':'independent-sso'},'networks':{'bank':{}},'volumes':[]}
   services['sso-service']['volumes']=[{'type':'bind','source':str(credentials/'sso-service'/name),'target':'/run/armoney-rpc/'+name,'read_only':True} for name in ('keystore.p12','truststore.p12')]
   services['edge']={'image':'sha256:'+'f'*64,'environment':{},'networks':{'bank':{}},'volumes':[{'source':'/public/Caddyfile','target':'/etc/caddy/Caddyfile'}]}
   return {'services':services,'networks':{'bank':{}}},images,credentials
@@ -117,6 +117,21 @@ class ProfileTests(unittest.TestCase):
    with self.assertRaises(ValueError):P.build_profile(model,root,wrong,'a'*40,'b'*64,credentials)
    store=credentials/'auth-a/keystore.p12';store.unlink();store.symlink_to(credentials/'auth-a/certificate.crt')
    with self.assertRaises(ValueError):P.build_profile(model,root,images,'a'*40,'b'*64,credentials)
+ def test_full_removes_only_realm_import_before_guarded_absent_provisioning(self):
+  with tempfile.TemporaryDirectory() as directory:
+   root=Path(directory);model,images,credentials=self.fixture(root)
+   model['services']['sso-service']['command']=['start','--import-realm']
+   profile=P.build_profile(model,root,images,'a'*40,'b'*64,credentials)
+   self.assertEqual(profile.model['services']['sso-service']['command'],['start'])
+   self.assertEqual(model['services']['sso-service']['command'],['start','--import-realm'])
+  source=(P.ROOT/'scripts/prepare-replica-process.py').read_text()
+  self.assertIn("path='/sso/realms/master' if role=='sso-service'",source)
+  self.assertIn('command: ["start", "--import-realm"]',(P.ROOT/'compose.sso.yaml').read_text())
+  for command in (None,[],['start'],['start','--import-realm','--verbose'],['start','--import-realm','--import-realm'],['start-dev','--import-realm']):
+   with tempfile.TemporaryDirectory() as directory:
+    root=Path(directory);model,images,credentials=self.fixture(root);model['services']['sso-service']['command']=command
+    with self.assertRaises(ValueError):P.build_profile(model,root,images,'a'*40,'b'*64,credentials)
+
  def test_no_arbitrary_origin_role_or_issuer_input_is_accepted(self):
   self.assertEqual(P.ROLES,{'auth_primary':'auth-service','auth_secondary':'auth-b','peer':'sso-auth-peer'})
   self.assertEqual(P.ORIGINS,{'financial':'https://replica.fixture.local:8443','sso':'https://fixture.local:8443'})

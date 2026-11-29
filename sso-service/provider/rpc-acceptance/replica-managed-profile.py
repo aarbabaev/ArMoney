@@ -74,6 +74,11 @@ def build_profile(model,directory,images,source_revision,source_archive_sha256,c
         'roles':{role:{'id':value,'source_sha256':source_archive_sha256} for role,value in images.items()}}
     material=generated.material(receipt)
     env={name:generated.environment(value) for name,value in material.items() if name.endswith('.env')}
+    # This fresh Full fixture provisions its ABSENT realm through the guarded
+    # production provisioner after legacy historical setup. Master-realm readiness
+    # is sufficient before that; importing the normal realm would violate absence.
+    sso_command=services['sso-service'].get('command')
+    need(sso_command==['start','--import-realm'])
     original_auth=services['auth-service']['environment']
     need(original_auth.get('INTERNAL_RPC_TRANSPORT')=='grpc' and original_auth.get('INTERNAL_GRPC_ENABLED')=='true')
     for name,values in env.items():
@@ -172,6 +177,7 @@ def build_profile(model,directory,images,source_revision,source_archive_sha256,c
     controller_command=['java','@/run/replica-managed/http-trust.args','-Djava.security.properties=/opt/acceptance/java-security.properties','-cp','/opt/acceptance/classes:/opt/acceptance/lib/*','com.arman.bank.authservice.infrastructure.ProductionProviderAcceptanceMain']
     additions['production-controller']['entrypoint']=controller_command;additions['production-controller']['command']=[]
     selected=copy.deepcopy(model)
+    selected['services']['sso-service']['command']=[value for value in sso_command if value!='--import-realm']
     for name,values in (('auth-service',phases['historical']['auth-service']),('user-service',env['user.env']),('app-gateway',env['gateway.env']),('sso-service',env['sso.env'])):
         if name=='auth-service':selected['services'][name]['environment']=dict(values)
         else:selected['services'][name]['environment'].update(values)
