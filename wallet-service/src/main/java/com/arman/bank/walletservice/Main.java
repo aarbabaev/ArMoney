@@ -13,10 +13,17 @@ public final class Main {
     static void configureMetrics(io.javalin.config.JavalinConfig config,
             java.util.Map<String, String> environment, OperationalMetrics metrics,
             java.util.function.BooleanSupplier readiness) {
+        configureMetrics(config, environment, metrics, readiness, java.util.Map::of);
+    }
+    static void configureMetrics(io.javalin.config.JavalinConfig config,
+            java.util.Map<String, String> environment, OperationalMetrics metrics,
+            java.util.function.BooleanSupplier readiness,
+            java.util.function.Supplier<java.util.Map<String, com.arman.bank.runtime.rpc.RpcPoolSnapshot>> pools) {
         var key = environment.get("INTERNAL_METRICS_KEY");
         if (key == null) return;
         if (key.isBlank()) throw new IllegalArgumentException("INTERNAL_METRICS_KEY must not be blank");
         OperationalMetricsHttp.configure(config, key, metrics, readiness);
+        com.arman.bank.runtime.RpcPoolDiagnosticsHttp.configure(config, key, pools);
     }
 
     public static void main(String[] args) throws Exception {
@@ -44,7 +51,9 @@ public final class Main {
             runtime = ServiceRuntime.start("wallet-service", Integer.parseInt(System.getenv().getOrDefault("PORT", "8080")),
                     readiness, database, config -> {
                         routes.configure(config);
-                        configureMetrics(config, System.getenv(), metrics, readiness);
+                        configureMetrics(config, System.getenv(), metrics, readiness,
+                            () -> ledger instanceof GrpcLedgerAccounts grpc
+                                ? java.util.Map.of("ledger", grpc.snapshot()) : java.util.Map.of());
                     });
             var worker = provisioner;
             var running = runtime;

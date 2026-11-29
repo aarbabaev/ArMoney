@@ -24,7 +24,7 @@ public final class RpcChannels implements AutoCloseable {
         var channels = new java.util.ArrayList<ManagedChannel>();
         try {
             for (RpcEndpoint endpoint : endpoints) channels.add(open(configuration, endpoint).channel());
-            return new RpcChannels(new RpcEndpointPool(channels, exactHealthServiceName));
+            return new RpcChannels(new RpcEndpointPool(channels, endpoints, exactHealthServiceName));
         } catch (IOException | RuntimeException failure) {
             channels.forEach(ManagedChannel::shutdownNow);
             throw failure;
@@ -32,6 +32,7 @@ public final class RpcChannels implements AutoCloseable {
     }
     /** Pool readiness is exact-service authenticated health; singleton behavior remains unchanged. */
     public boolean ready() { return channel instanceof RpcEndpointPool pool ? pool.ready() : !channel.isShutdown(); }
+    public RpcPoolSnapshot snapshot() { return channel instanceof RpcEndpointPool pool ? pool.snapshot() : new RpcPoolSnapshot("single_unobserved", java.util.List.of()); }
     /** Exact method allowlist. No shared service key is read, required or attached. */
     public static RpcChannels openPurpose(RpcConfiguration configuration, RpcEndpoint endpoint,
             Map<String, RpcClientMethodPolicy> methodPolicies) throws IOException {

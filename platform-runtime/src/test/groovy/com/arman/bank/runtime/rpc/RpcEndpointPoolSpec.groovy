@@ -85,6 +85,8 @@ class RpcEndpointPoolSpec extends Specification {
         when: call()
         then: def failure = thrown(StatusRuntimeException); failure.status.code == Status.Code.UNAVAILABLE
         mutations.get() == 1
+        pool.snapshot().endpoints().sum { it.started_attempts() } == 1
+        pool.snapshot().endpoints().sum { it.failed_attempts() } == 1
     }
     def 'shutdown terminates probes and all endpoints within aggregate bound'() {
         given: open([server(1), server(2)]); awaitReady()
@@ -110,5 +112,19 @@ class RpcEndpointPoolSpec extends Specification {
         when: call(100)
         then: def failure = thrown(StatusRuntimeException); failure.status.code == Status.Code.DEADLINE_EXCEEDED
         mutations.get() == 1
+        pool.snapshot().endpoints().sum { it.started_attempts() } == 1
+        pool.snapshot().endpoints().sum { it.failed_attempts() } == 1
         !pool.ready()
+    }
+    def 'health probes do not count as business attempts and snapshot membership is immutable'() {
+        given: open([server(1), server(2)]); awaitReady()
+        when: Thread.sleep(2300); def snapshot = pool.snapshot()
+        then: snapshot.mode() == 'balanced'
+        snapshot.endpoints().size() == 2
+        snapshot.endpoints().every { it.started_attempts() == 0 && it.failed_attempts() == 0 && it.lastSuccessAgeMs() >= 0 }
+        when: snapshot.endpoints().clear()
+        then: thrown(UnsupportedOperationException)
+        when: this.call()
+        then: pool.snapshot().endpoints().sum { it.started_attempts() } == 1
+        pool.snapshot().endpoints().sum { it.failed_attempts() } == 0
     }}

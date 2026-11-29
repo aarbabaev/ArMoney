@@ -66,5 +66,7 @@ public final class GrpcLedgerAccounts implements LedgerPeer {
             return result;
         } catch (IllegalArgumentException invalid) { throw new IOException("Invalid ledger UUID"); }
     }
+    /** Technical dispatch observations only; excludes health probes and financial state. */
+    public RpcPoolSnapshot snapshot() { return channel.snapshot(); }
     @Override public void close() { channel.close(); }
 }

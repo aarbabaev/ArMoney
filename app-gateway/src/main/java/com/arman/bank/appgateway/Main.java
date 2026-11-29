@@ -9,10 +9,17 @@ public final class Main {
     static void configureMetrics(io.javalin.config.JavalinConfig config,
             java.util.Map<String, String> environment, OperationalMetrics metrics,
             java.util.function.BooleanSupplier readiness) {
+        configureMetrics(config, environment, metrics, readiness, java.util.Map::of);
+    }
+    static void configureMetrics(io.javalin.config.JavalinConfig config,
+            java.util.Map<String, String> environment, OperationalMetrics metrics,
+            java.util.function.BooleanSupplier readiness,
+            java.util.function.Supplier<java.util.Map<String, com.arman.bank.runtime.rpc.RpcPoolSnapshot>> snapshots) {
         var key = environment.get("INTERNAL_METRICS_KEY");
         if (key == null) return;
         if (key.isBlank()) throw new IllegalArgumentException("INTERNAL_METRICS_KEY must not be blank");
         OperationalMetricsHttp.configure(config, key, metrics, readiness);
+        com.arman.bank.runtime.RpcPoolDiagnosticsHttp.configure(config, key, snapshots);
     }
 
     public static void main(String[] args) throws Exception {
@@ -57,7 +64,7 @@ public final class Main {
                     drain.configure(config);
                     proxy.configure(config); protectedProxy.configure(config); assistantProxy.configure(config);
                     if (migration != null) migration.configure(config);
-                    configureMetrics(config, env, metrics, readiness);
+                    configureMetrics(config, env, metrics, readiness, rpc == null ? java.util.Map::of : rpc::snapshot);
                 });
             resources.add(runtime);
             Runtime.getRuntime().addShutdownHook(new Thread(() -> {

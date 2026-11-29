@@ -343,5 +343,11 @@ final class GatewayRpcClients implements AutoCloseable {
         throw new IllegalArgumentException("Unlisted assistant read");
     }
     boolean ready() { return channels.stream().allMatch(RpcChannels::ready); }
+    /** Fixed operator labels only; reading a snapshot performs no peer call. */
+    Map<String,RpcPoolSnapshot> snapshot() {
+        if (channels.isEmpty()) return Map.of();
+        return Map.of("auth", channels.get(0).snapshot(), "user", channels.get(1).snapshot(),
+            "wallet", channels.get(2).snapshot(), "payment", channels.get(3).snapshot());
+    }
     @Override public void close() { channels.forEach(RpcChannels::close); }
 }
