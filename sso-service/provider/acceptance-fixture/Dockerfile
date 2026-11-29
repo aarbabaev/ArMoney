@@ -9,7 +9,8 @@ COPY sso-service/Dockerfile ./sso-service/Dockerfile
 COPY sso-service/provider/build.gradle sso-service/provider/settings.gradle sso-service/provider/package-provider.sh ./sso-service/provider/
 COPY sso-service/provider/src/ ./sso-service/provider/src/
 COPY sso-service/themes/armoney/login/ ./sso-service/themes/armoney/login/
-COPY sso-service/provider/acceptance-fixture/build.gradle sso-service/provider/acceptance-fixture/settings.gradle sso-service/provider/acceptance-fixture/Dockerfile ./sso-service/provider/acceptance-fixture/
+COPY sso-service/themes/armoney/email/ ./sso-service/themes/armoney/email/
+COPY sso-service/provider/acceptance-fixture/build.gradle sso-service/provider/acceptance-fixture/settings.gradle sso-service/provider/acceptance-fixture/Dockerfile sso-service/provider/acceptance-fixture/Dockerfile.code-intent sso-service/provider/acceptance-fixture/Dockerfile.visibility ./sso-service/provider/acceptance-fixture/
 COPY sso-service/provider/acceptance-fixture/src/ ./sso-service/provider/acceptance-fixture/src/
 RUN bash sso-service/provider/package-provider.sh /provider-package \
     && bash gradlew -p sso-service/provider/acceptance-fixture check jar --no-daemon --max-workers=1 \
