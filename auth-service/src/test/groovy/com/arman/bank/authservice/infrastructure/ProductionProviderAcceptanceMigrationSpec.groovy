@@ -14,11 +14,13 @@ class ProductionProviderAcceptanceMigrationSpec extends Specification {
     ProductionProviderAcceptanceController controller
     HttpClient client=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(1)).build()
     AtomicInteger calls=new AtomicInteger()
+    Map failureFacts
     def setup(){
         controller=new ProductionProviderAcceptanceController(KEY,PHONE,new ProductionProviderAcceptanceController.MigrationOperations(){
             Map delivery(String p,UUID issue,ProductionProviderAcceptanceController.Deadline d){calls.incrementAndGet();throw new ProductionProviderAcceptanceController.Rejected(503)}
             Map journal(ProductionProviderAcceptanceController.Deadline d){calls.incrementAndGet();throw new ProductionProviderAcceptanceController.Rejected(503)}
             void closeDelivery(){calls.incrementAndGet()}
+            Map deliveryDiagnostic(){failureFacts}
         })
         controller.start('127.0.0.1',0)
     }
@@ -64,4 +66,27 @@ class ProductionProviderAcceptanceMigrationSpec extends Specification {
         post('bind_migration_context',[owner_id:1,profile_id:UUID.randomUUID().toString(),email:'historical@example.test',phone:PHONE]).statusCode()==400
         calls.get()==0
     }
+    def 'only an authenticated exact migration delivery failure returns bounded closed diagnostic facts'(){
+        given:
+        failureFacts=new LinkedHashMap(ProductionProviderAcceptanceMigration.emptyDiagnostic(ProductionProviderAcceptanceMigration.DeliveryPhase.CLAIM))
+        failureFacts.reason='CLAIM_FAILED';failureFacts.claim_count=64
+        when:def response=post('migration_read_delivery',[username:PHONE,purpose:'LEGACY_MIGRATION_EMAIL',issue_command_id:UUID.randomUUID().toString()])
+        then:response.statusCode()==503
+        response.headers().firstValue('Content-Type').orElse('').startsWith('application/json')
+        new JsonSlurper().parseText(response.body())==failureFacts
+        when:def unauthenticated=post('migration_read_delivery',[username:PHONE,purpose:'LEGACY_MIGRATION_EMAIL',issue_command_id:UUID.randomUUID().toString()],null)
+        then:unauthenticated.statusCode()==401;unauthenticated.body().empty
+        when:def unrelated=post('migration_journal')
+        then:unrelated.statusCode()==503;unrelated.body().empty
+    }
+    def 'unknown diagnostic fields enums and noninteger out of bounds counts stay opaque'(){
+        given:
+        failureFacts=new LinkedHashMap(ProductionProviderAcceptanceMigration.emptyDiagnostic(ProductionProviderAcceptanceMigration.DeliveryPhase.CLAIM))
+        failureFacts.putAll(mutation)
+        when:def response=post('migration_read_delivery',[username:PHONE,purpose:'LEGACY_MIGRATION_EMAIL',issue_command_id:UUID.randomUUID().toString()])
+        then:response.statusCode()==503;response.body().empty
+        where:mutation << [[diagnostic:'PRIVATE_SENTINEL'],[phase:'PRIVATE_SENTINEL'],[reason:'PRIVATE_SENTINEL'],[outbox_state:'PRIVATE_SENTINEL'],
+            [claim_count:true],[validated_count:-1],[send_count:65],[capture_count:null],[extra:'PRIVATE_SENTINEL']]
+    }
+
 }

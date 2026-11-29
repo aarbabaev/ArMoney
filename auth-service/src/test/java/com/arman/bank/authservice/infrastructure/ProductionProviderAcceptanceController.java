@@ -35,6 +35,7 @@ public final class ProductionProviderAcceptanceController implements AutoCloseab
         default Map<String,?> bind(Map<String,String> context,Deadline deadline){throw new Rejected(503);}
         Map<String,?> delivery(String purpose,UUID issue,Deadline deadline) throws Exception;
         Map<String,?> journal(Deadline deadline) throws Exception;
+        default Map<String,?> deliveryDiagnostic(){return null;}
         void closeDelivery();
     }
     interface HistoricalOperations {
@@ -85,7 +86,7 @@ public final class ProductionProviderAcceptanceController implements AutoCloseab
                     throw new io.javalin.http.HttpResponseException(404,"");});
             config.routes.exception(Exception.class,(error,ctx)->ctx.status(error instanceof io.javalin.http.HttpResponseException e&&e.getStatus()==404?404:503).result(""));
             for(String operation:supported())config.routes.post(route(operation),ctx->{
-                boolean acquired=false;Future<Map<String,?>> pending=null;byte[] bytes=null;
+                boolean acquired=false,migrationReadAuthorized=false;Future<Map<String,?>> pending=null;byte[] bytes=null;
                 try{
                     CodeIntentHttp.authenticate(ctx,HEADER,key); // Must precede body reads and work admission.
                     if(historical!=null&&!historicalPhaseOpen.getAsBoolean())throw new Rejected(503);
@@ -106,6 +107,7 @@ public final class ProductionProviderAcceptanceController implements AutoCloseab
                     Map<String,String> context=new LinkedHashMap<>();
                     if(operation.equals("bind_migration_context")||operation.equals("historical_bind")||operation.equals("historical_observe"))for(String field:fields){if(!body.path(field).isTextual())throw new Rejected(400);context.put(field,body.path(field).textValue());}
                     UUID issue=operation.equals("migration_read_delivery")?ProductionProviderAcceptanceTransport.uuid(body.path("issue_command_id").asText("")):null;
+                    migrationReadAuthorized=operation.equals("migration_read_delivery");
                     pending=executor.submit(()->{deadline.remaining();return switch(operation){
                         case "capabilities"->Map.of("version",migration==null?2:3,"production_provider_only",true,"operations",migration==null?OPERATIONS:supported());
                         case "read_delivery"->operations.delivery(purpose,deadline);
@@ -125,9 +127,9 @@ public final class ProductionProviderAcceptanceController implements AutoCloseab
                     Map<String,?> result=pending.get(deadline.remaining(),TimeUnit.NANOSECONDS);deadline.remaining();
                     if(historical!=null&&!historicalPhaseOpen.getAsBoolean())throw new Rejected(503);
                     CodeIntentHttp.reply(ctx,200,result);
-                }catch(Rejected rejected){ctx.status(rejected.status).result("");}
-                catch(com.arman.bank.authservice.domain.LoginProof.Failure rejected){ctx.status(CodeIntentHttp.status(rejected.error())).result("");}
-                catch(Exception unavailable){ctx.status(503).result("");}
+                }catch(Rejected rejected){if(rejected.status==503)unavailable(ctx,migrationReadAuthorized);else ctx.status(rejected.status).result("");}
+                catch(com.arman.bank.authservice.domain.LoginProof.Failure rejected){int status=CodeIntentHttp.status(rejected.error());if(status==503)unavailable(ctx,migrationReadAuthorized);else ctx.status(status).result("");}
+                catch(Exception unavailable){unavailable(ctx,migrationReadAuthorized);}
                 finally{if(pending!=null)pending.cancel(true);if(bytes!=null)Arrays.fill(bytes,(byte)0);if(acquired)controls.release();}
             });
         });
@@ -135,6 +137,19 @@ public final class ProductionProviderAcceptanceController implements AutoCloseab
     }
     private synchronized void admit(){long now=System.nanoTime();credits=Math.min(20,credits+(now-refilled)/1_000_000_000.0*2);refilled=now;
         if(credits<1||requests>=512)throw new Rejected(429);credits--;requests++;}
+    private void unavailable(io.javalin.http.Context ctx,boolean migrationReadAuthorized){
+        if(migrationReadAuthorized&&migration!=null)try{var facts=migrationDiagnostic(migration.deliveryDiagnostic());if(facts!=null){CodeIntentHttp.reply(ctx,503,facts);return;}}catch(RuntimeException ignored){/* Never expose an arbitrary diagnostic payload. */}
+        ctx.status(503).result("");
+    }
+    static Map<String,?> migrationDiagnostic(Map<String,?> value){
+        if(value==null)return null;
+        if(!value.keySet().equals(Set.of("diagnostic","phase","reason","outbox_state","claim_count","validated_count","send_count","capture_count","finish_count","accepted_fence_count"))||!"MIGRATION_DELIVERY_V1".equals(value.get("diagnostic")))throw new Rejected(503);
+        if(!(value.get("phase") instanceof String phase)||!(value.get("reason") instanceof String reason)||!(value.get("outbox_state") instanceof String state))throw new Rejected(503);
+        try{ProductionProviderAcceptanceMigration.DeliveryPhase.valueOf(phase);ProductionProviderAcceptanceMigration.DeliveryReason.valueOf(reason);}catch(IllegalArgumentException invalid){throw new Rejected(503);}
+        if(!ProductionProviderAcceptanceMigration.OUTBOX_STATES.contains(state))throw new Rejected(503);
+        for(String key:List.of("claim_count","validated_count","send_count","capture_count","finish_count","accepted_fence_count"))if(!(value.get(key) instanceof Integer count)||count<0||count>64)throw new Rejected(503);
+        return Map.copyOf(value);
+    }
     private static Map<String,?> noticeOutcomes(Map<String,?> result){
         if(result==null||!result.keySet().equals(Set.of("intent_count","sent_count","pending_count","trusted_event_count")))throw new Rejected(503);
         for(Object value:result.values())if(!(value instanceof Integer count)||count<0||count>64)throw new Rejected(503);

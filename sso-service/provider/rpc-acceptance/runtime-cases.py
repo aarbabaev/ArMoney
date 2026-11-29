@@ -37,6 +37,7 @@ CHILD_ASSERTIONS.update({42: 'http_status', 43: 'token_schema', 44: 'inactive_to
 CHILD_CHECKPOINTS.update({19: 'NOTICE_FIRST_CODE', 20: 'NOTICE_FIRST_TOKEN', 21: 'NOTICE_FIRST_INTROSPECTION', 22: 'NOTICE_FAILED_PASSWORD_AUTHORIZE', 23: 'NOTICE_FAILED_PASSWORD_SUBMIT', 24: 'NOTICE_REFRESH_TOKEN', 25: 'NOTICE_REFRESH_INTROSPECTION', 26: 'NOTICE_SECOND_CODE', 27: 'NOTICE_SECOND_TOKEN', 28: 'NOTICE_SECOND_INTROSPECTION'})
 CHILD_ASSERTIONS.update({64: 'migration_signal', 65: 'migration_ack', 66: 'migration_control_route', 67: 'migration_control_status', 68: 'migration_control_schema', 69: 'migration_issue', 70: 'migration_delivery', 71: 'migration_delivery_closed', 72: 'migration_binding'})
 CHILD_CHECKPOINTS.update({29: 'MIGRATION_BIND', 30: 'MIGRATION_EMAIL_DELIVERY', 31: 'MIGRATION_PHONE_DELIVERY', 32: 'MIGRATION_CLOSE_DELIVERY', 33: 'MIGRATION_RESTORE_PRIMARY', 34: 'MIGRATION_JOURNAL'})
+CHILD_ASSERTIONS.update({73: 'MIGRATION_DELIVERY_EXPIRE_FAILED', 74: 'MIGRATION_DELIVERY_CLAIM_FAILED', 75: 'MIGRATION_DELIVERY_VALIDATE_FAILED', 76: 'MIGRATION_DELIVERY_VALIDATE_REJECTED', 77: 'MIGRATION_DELIVERY_METADATA_REJECTED', 78: 'MIGRATION_DELIVERY_DESTINATION_REJECTED', 79: 'MIGRATION_DELIVERY_CAPTURE_LIMIT', 80: 'MIGRATION_DELIVERY_SEND_REJECTED', 81: 'MIGRATION_DELIVERY_RECEIVE_REJECTED', 82: 'MIGRATION_DELIVERY_UNSENT_FINISH', 83: 'MIGRATION_DELIVERY_FINISH_REJECTED', 84: 'MIGRATION_DELIVERY_PHASE_UNBOUND', 85: 'MIGRATION_DELIVERY_PHASE_CLOSED', 86: 'MIGRATION_DELIVERY_PHASE_IDLE', 87: 'MIGRATION_DELIVERY_PHASE_EXPIRE', 88: 'MIGRATION_DELIVERY_PHASE_CLAIM', 89: 'MIGRATION_DELIVERY_PHASE_CLAIM_EMPTY', 90: 'MIGRATION_DELIVERY_PHASE_CLAIMED', 91: 'MIGRATION_DELIVERY_PHASE_VALIDATE', 92: 'MIGRATION_DELIVERY_PHASE_VALIDATED', 93: 'MIGRATION_DELIVERY_PHASE_METADATA', 94: 'MIGRATION_DELIVERY_PHASE_SEND', 95: 'MIGRATION_DELIVERY_PHASE_RECEIVE', 96: 'MIGRATION_DELIVERY_PHASE_CAPTURED', 97: 'MIGRATION_DELIVERY_PHASE_FINISH', 98: 'MIGRATION_DELIVERY_PHASE_ACCEPTED'})
 CHILD_HTTP_STATUSES={0,200,201,202,204,302,303,400,401,403,404,409,415,422,429,500,502,503,504}
 child_checkpoint=0
 child_http_status=0
@@ -163,6 +164,25 @@ def execute(data, key):
 
 
 
+MIGRATION_DELIVERY_PHASES=('UNBOUND', 'CLOSED', 'IDLE', 'EXPIRE', 'CLAIM', 'CLAIM_EMPTY', 'CLAIMED', 'VALIDATE', 'VALIDATED', 'METADATA', 'SEND', 'RECEIVE', 'CAPTURED', 'FINISH', 'ACCEPTED')
+MIGRATION_DELIVERY_REASONS=('NONE', 'EXPIRE_FAILED', 'CLAIM_FAILED', 'VALIDATE_FAILED', 'VALIDATE_REJECTED', 'METADATA_REJECTED', 'DESTINATION_REJECTED', 'CAPTURE_LIMIT', 'SEND_REJECTED', 'RECEIVE_REJECTED', 'UNSENT_FINISH', 'FINISH_REJECTED')
+MIGRATION_DELIVERY_STATES=('NONE','PENDING','LEASED','ACCEPTED','RETRY_WAIT','FAILED','EXPIRED','OTHER')
+MIGRATION_DELIVERY_COUNTS=('claim_count','validated_count','send_count','capture_count','finish_count','accepted_fence_count')
+
+
+def migration_delivery_failure(raw):
+    # Failure-only test fixture evidence. Never retain the document or arbitrary values.
+    if type(raw) is not bytes or len(raw)>2048:return None
+    try:value=C.parse_json(raw)
+    except C.Rejected:return None
+    if type(value) is not dict or set(value)!={'diagnostic','phase','reason','outbox_state',*MIGRATION_DELIVERY_COUNTS}:return None
+    if value['diagnostic']!='MIGRATION_DELIVERY_V1':return None
+    for field,allowed in (('phase',MIGRATION_DELIVERY_PHASES),('reason',MIGRATION_DELIVERY_REASONS),('outbox_state',MIGRATION_DELIVERY_STATES)):
+        if type(value[field]) is not str or value[field] not in allowed:return None
+    if any(type(value[name]) is not int or not 0<=value[name]<=64 for name in MIGRATION_DELIVERY_COUNTS):return None
+    return ('MIGRATION_DELIVERY_'+value['reason']) if value['reason']!='NONE' else ('MIGRATION_DELIVERY_PHASE_'+value['phase'])
+
+
 class MigrationPorts:
     """Live fixed-origin ports; private credentials/context never enter receipts."""
     def __init__(self,wire,deadline):
@@ -214,6 +234,9 @@ class MigrationPorts:
             document=payload,headers={'X-ArMoney-Production-Acceptance-Key':self.wire.data['controller_key']})
         child_http_status=status if type(status) is int and status in CHILD_HTTP_STATUSES else 0
         self.require_custody(deadline)
+        if status==503 and operation=='migration_read_delivery':
+            diagnostic=migration_delivery_failure(raw)
+            if diagnostic is not None:raise C.Rejected(diagnostic) from None
         C.require(status==200,'migration_control_status')
         result=C.parse_json(raw);C.require(type(result) is dict,'migration_control_schema')
         return result

@@ -9,6 +9,27 @@ ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('migration_runtime',ROOT/'sso-service/provider/rpc-acceptance/runtime-cases.py')
 R=importlib.util.module_from_spec(spec);spec.loader.exec_module(R)
 class PortsTests(unittest.TestCase):
+ def migration_diagnostic(self):
+  return dict(diagnostic='MIGRATION_DELIVERY_V1',phase='SEND',reason='SEND_REJECTED',outbox_state='LEASED',
+      claim_count=1,validated_count=1,send_count=1,capture_count=0,finish_count=0,accepted_fence_count=0)
+ def test_delivery_failure_maps_only_validated_static_reason_and_keeps503_failure(self):
+  import json
+  ports=self.ports();ports.require_custody=Mock();ports.wire.control_pacer=Mock()
+  ports.wire.data.update(controller_origin='https://fixture.local:8443',controller_key='private-control',username='synthetic')
+  ports.wire.request=Mock(return_value=(503,{},json.dumps(self.migration_diagnostic()).encode()))
+  with self.assertRaises(R.C.Rejected) as caught:ports.acquire_code('EMAIL','11111111-1111-4111-8111-111111111111',time.monotonic()+2)
+  self.assertEqual(R.failure_frame(caught.exception),b'FAIL 30 1 80 503\n')
+  value=self.migration_diagnostic();value.update(reason='NONE',phase='CLAIM_EMPTY')
+  self.assertEqual(R.migration_delivery_failure(json.dumps(value).encode()),'MIGRATION_DELIVERY_PHASE_CLAIM_EMPTY')
+ def test_delivery_failure_rejects_unknown_extra_duplicate_and_unbounded_values(self):
+  import json
+  good=self.migration_diagnostic()
+  for value in (dict(good,extra='PRIVATE_CANARY'),dict(good,reason='PRIVATE_CANARY'),dict(good,phase='UNKNOWN'),
+                dict(good,outbox_state='UNKNOWN'),dict(good,claim_count=True),dict(good,send_count=65),dict(good,finish_count=-1)):
+   self.assertIsNone(R.migration_delivery_failure(json.dumps(value).encode()))
+  for raw in (b'{}',b'PRIVATE_CANARY',b' '*2049,b'{"diagnostic":"MIGRATION_DELIVERY_V1","diagnostic":"duplicate"}'):
+   self.assertIsNone(R.migration_delivery_failure(raw))
+
  def test_migration_control_rejection_reports_only_fixed_stage_status_and_reason(self):
   ports=self.ports();ports.require_custody=Mock();ports.wire.control_pacer=Mock()
   ports.wire.data.update(controller_origin='https://fixture.local:8443',controller_key='private-control')

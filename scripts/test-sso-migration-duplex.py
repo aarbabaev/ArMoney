@@ -10,6 +10,15 @@ ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('migration_runner',ROOT/'sso-service/provider/rpc-acceptance/run-acceptance.py')
 R=importlib.util.module_from_spec(spec);spec.loader.exec_module(R)
 class DuplexTests(unittest.TestCase):
+ def test_delivery_static_reason_preserves_actual_nonzero_and_no_private_counts(self):
+  import json
+  with self.assertRaises(R.CommandFailure) as caught:self.run_child("print('FAIL 30 1 80 503');sys.stderr.write('PRIVATE_CANARY');sys.exit(7)",[],3)
+  value=R.closed_runtime_failure(caught.exception)
+  self.assertEqual(value['child_assertion'],'MIGRATION_DELIVERY_SEND_REJECTED');self.assertEqual(value['child_http_status'],503)
+  self.assertEqual(value['exit_code'],7);self.assertNotIn('PRIVATE',repr(value))
+  safe=R.sanitized_child_receipts([json.dumps(dict(value,phase='sso_rpc_acceptance',status='not_verified',claim_count=123)).encode()+b'\n',b''])
+  self.assertNotIn('claim_count',safe[0]);self.assertEqual(safe[0]['child_assertion'],'MIGRATION_DELIVERY_SEND_REJECTED')
+
  def test_migration_control_failure_survives_nonzero_child_and_sanitizer(self):
   import json
   with self.assertRaises(R.CommandFailure) as caught:self.run_child("print('FAIL 34 1 67 503');sys.stderr.write('PRIVATE_CANARY');sys.exit(7)",[],3)

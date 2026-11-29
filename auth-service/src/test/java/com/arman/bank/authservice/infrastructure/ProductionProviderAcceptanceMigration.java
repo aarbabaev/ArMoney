@@ -8,6 +8,8 @@ import java.time.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import static com.arman.bank.authservice.infrastructure.ProductionProviderAcceptanceController.*;
 
 /** Disposable-only genuine migration delivery and private retained evidence. No authority creation.
@@ -17,8 +19,8 @@ final class ProductionProviderAcceptanceMigration implements MigrationOperations
     static final class Binding implements MigrationOperations,AutoCloseable {
         private final Database database;
         private final Map<String,String> env;
-        private boolean attempted,closed;
-        private ProductionProviderAcceptanceMigration current;
+        private volatile boolean attempted,closed;
+        private volatile ProductionProviderAcceptanceMigration current;
         Binding(Database database,Map<String,String> env){this.database=Objects.requireNonNull(database);this.env=Map.copyOf(env);}
         @Override public synchronized Map<String,?> bind(Map<String,String> context,Deadline deadline){
             if(attempted||closed)throw new Rejected(503);attempted=true;deadline.remaining();
@@ -35,6 +37,7 @@ final class ProductionProviderAcceptanceMigration implements MigrationOperations
         private synchronized ProductionProviderAcceptanceMigration current(){if(closed||current==null)throw new Rejected(503);return current;}
         @Override public Map<String,?> delivery(String p,UUID issue,Deadline d){return current().delivery(p,issue,d);}
         @Override public Map<String,?> journal(Deadline d){return current().journal(d);}
+        @Override public Map<String,?> deliveryDiagnostic(){var found=current;return found==null?emptyDiagnostic(closed?DeliveryPhase.CLOSED:DeliveryPhase.UNBOUND):found.deliveryDiagnostic();}
         @Override public void closeDelivery(){current().closeDelivery();}
         @Override public synchronized void close(){if(closed)return;closed=true;if(current!=null)current.close();}
         @Override public String toString(){return "MigrationBinding[redacted]";}
@@ -53,6 +56,21 @@ final class ProductionProviderAcceptanceMigration implements MigrationOperations
     private volatile Thread workerThread;
     private final Map<UUID,Capture> captures=new LinkedHashMap<>();
     private final Set<UUID> accepted=new HashSet<>();
+    enum DeliveryPhase { UNBOUND,CLOSED,IDLE,EXPIRE,CLAIM,CLAIM_EMPTY,CLAIMED,VALIDATE,VALIDATED,METADATA,SEND,RECEIVE,CAPTURED,FINISH,ACCEPTED }
+    enum DeliveryReason { NONE,EXPIRE_FAILED,CLAIM_FAILED,VALIDATE_FAILED,VALIDATE_REJECTED,METADATA_REJECTED,DESTINATION_REJECTED,CAPTURE_LIMIT,SEND_REJECTED,RECEIVE_REJECTED,UNSENT_FINISH,FINISH_REJECTED }
+    static final Set<String> OUTBOX_STATES=Set.of("NONE","PENDING","LEASED","ACCEPTED","RETRY_WAIT","FAILED","EXPIRED","OTHER");
+    private volatile DeliveryPhase deliveryPhase=DeliveryPhase.IDLE;
+    private volatile String lastOutboxState="NONE";
+    private final AtomicReference<DeliveryReason> deliveryReason=new AtomicReference<>(DeliveryReason.NONE);
+    private final AtomicInteger claimCount=new AtomicInteger(),validatedCount=new AtomicInteger(),sendCount=new AtomicInteger(),captureCount=new AtomicInteger(),finishCount=new AtomicInteger(),acceptedFenceCount=new AtomicInteger();
+    private static void count(AtomicInteger value){value.updateAndGet(n->Math.min(64,n+1));}
+    private boolean failed(DeliveryReason reason){deliveryReason.compareAndSet(DeliveryReason.NONE,reason);return false;}
+    static Map<String,?> emptyDiagnostic(DeliveryPhase phase){return diagnostic(phase,DeliveryReason.NONE,"NONE",0,0,0,0,0,0);}
+    private static Map<String,?> diagnostic(DeliveryPhase phase,DeliveryReason reason,String state,int claims,int validated,int sends,int captures,int finishes,int fences){
+        return Map.of("diagnostic","MIGRATION_DELIVERY_V1","phase",phase.name(),"reason",reason.name(),"outbox_state",state,
+            "claim_count",claims,"validated_count",validated,"send_count",sends,"capture_count",captures,"finish_count",finishes,"accepted_fence_count",fences);
+    }
+    @Override public Map<String,?> deliveryDiagnostic(){return diagnostic(closed.get()||deliveryClosed.get()?DeliveryPhase.CLOSED:deliveryPhase,deliveryReason.get(),lastOutboxState,claimCount.get(),validatedCount.get(),sendCount.get(),captureCount.get(),finishCount.get(),acceptedFenceCount.get());}
     private record Capture(UUID issue,UUID challenge,UUID fence,String purpose,String code){
         @Override public String toString(){return "MigrationTransportCapture[redacted]";}
     }
@@ -81,28 +99,31 @@ final class ProductionProviderAcceptanceMigration implements MigrationOperations
             transport=new VerificationDeliveryTransport(mail::send,c.smsOrigin,c.smsKey,false);resources.add(transport::close);
             var sender=new LegacyMigrationDeliveryTransport(transport);
             worker=new LegacyMigrationDeliveryWorker(new LegacyMigrationDeliveryWorker.Claims(){
-                public void expirePayloads(){workerThread=Thread.currentThread();outbox.expirePayloads();}
-                public Optional<PostgresLegacyMigrationOtpStore.DeliveryLease> claimDelivery(){return outbox.claimDelivery();}
-                public Optional<Instant> validateDeliveryDeadline(PostgresLegacyMigrationOtpStore.DeliveryLease lease){return outbox.validateDeliveryDeadline(lease);}
+                public void expirePayloads(){workerThread=Thread.currentThread();deliveryPhase=DeliveryPhase.EXPIRE;try{outbox.expirePayloads();}catch(RuntimeException failure){failed(DeliveryReason.EXPIRE_FAILED);throw failure;}}
+                public Optional<PostgresLegacyMigrationOtpStore.DeliveryLease> claimDelivery(){deliveryPhase=DeliveryPhase.CLAIM;count(claimCount);try{var lease=outbox.claimDelivery();deliveryPhase=lease.isPresent()?DeliveryPhase.CLAIMED:DeliveryPhase.CLAIM_EMPTY;return lease;}catch(RuntimeException failure){failed(DeliveryReason.CLAIM_FAILED);throw failure;}}
+                public Optional<Instant> validateDeliveryDeadline(PostgresLegacyMigrationOtpStore.DeliveryLease lease){deliveryPhase=DeliveryPhase.VALIDATE;try{var deadline=outbox.validateDeliveryDeadline(lease);if(deadline.isPresent()){count(validatedCount);deliveryPhase=DeliveryPhase.VALIDATED;}else failed(DeliveryReason.VALIDATE_REJECTED);return deadline;}catch(RuntimeException failure){failed(DeliveryReason.VALIDATE_FAILED);throw failure;}}
                 public boolean finishDelivery(UUID id,UUID fence,boolean sent){
-                    boolean finished=outbox.finishDelivery(id,fence,sent);
-                    synchronized(captures){var capture=captures.get(id);if(finished&&sent&&capture!=null&&capture.fence().equals(fence))accepted.add(fence);}
+                    deliveryPhase=DeliveryPhase.FINISH;count(finishCount);boolean finished;
+                    try{finished=outbox.finishDelivery(id,fence,sent);}catch(RuntimeException failure){failed(DeliveryReason.FINISH_REJECTED);throw failure;}
+                    if(!finished)failed(DeliveryReason.FINISH_REJECTED);else if(!sent)failed(DeliveryReason.UNSENT_FINISH);
+                    synchronized(captures){var capture=captures.get(id);if(finished&&sent&&capture!=null&&capture.fence().equals(fence)){if(accepted.add(fence))count(acceptedFenceCount);deliveryPhase=DeliveryPhase.ACCEPTED;lastOutboxState="ACCEPTED";}}
                     return finished;
                 }
             },crypto,(lease,payload)->{
                 if(closed.get()||deliveryClosed.get())return false;
-                var metadata=metadata(lease.deliveryId(),null,new Deadline());
+                deliveryPhase=DeliveryPhase.METADATA;Map<String,Object> metadata;
+                try{metadata=metadata(lease.deliveryId(),null,new Deadline());}catch(RuntimeException failure){failed(DeliveryReason.METADATA_REJECTED);throw failure;}
                 String purpose=metadata.get("purpose").toString();
-                if(!purpose.equals(lease.envelope().purpose().name())||!payload.destination().equals(purpose.equals("EMAIL")?email:phone))return false;
-                synchronized(captures){if(captures.size()>=4||captures.containsKey(lease.deliveryId()))return false;}
-                if(!sender.send(lease,payload))return false;
+                if(!purpose.equals(lease.envelope().purpose().name())||!payload.destination().equals(purpose.equals("EMAIL")?email:phone))return failed(DeliveryReason.DESTINATION_REJECTED);
+                synchronized(captures){if(captures.size()>=4||captures.containsKey(lease.deliveryId()))return failed(DeliveryReason.CAPTURE_LIMIT);}
+                deliveryPhase=DeliveryPhase.SEND;count(sendCount);if(!sender.send(lease,payload))return failed(DeliveryReason.SEND_REJECTED);
                 try{
-                    String code=purpose.equals("EMAIL")?smtp.code(email):smsCode(lease.deliveryId(),new Deadline());
+                    deliveryPhase=DeliveryPhase.RECEIVE;String code=purpose.equals("EMAIL")?smtp.code(email):smsCode(lease.deliveryId(),new Deadline());
                     // Only actual received message digits are retained. Payload code is not an evidence API.
-                    if(!code.equals(payload.code())||closed.get())return false;
-                    synchronized(captures){return captures.putIfAbsent(lease.deliveryId(),new Capture((UUID)metadata.get("issue"),lease.envelope().challengeId(),lease.fence(),purpose,code))==null;}
+                    if(!code.equals(payload.code())||closed.get())return failed(DeliveryReason.RECEIVE_REJECTED);
+                    synchronized(captures){boolean added=captures.putIfAbsent(lease.deliveryId(),new Capture((UUID)metadata.get("issue"),lease.envelope().challengeId(),lease.fence(),purpose,code))==null;if(added){count(captureCount);deliveryPhase=DeliveryPhase.CAPTURED;}return added;}
                 }catch(InterruptedException interrupted){Thread.currentThread().interrupt();throw interrupted;}
-                catch(Exception unavailable){return false;}
+                catch(Exception unavailable){return failed(DeliveryReason.RECEIVE_REJECTED);}
             },Clock.systemUTC());resources.add(worker);
         }catch(Exception|Error failure){closeAll();throw new Rejected(503);}
     }
@@ -125,6 +146,7 @@ final class ProductionProviderAcceptanceMigration implements MigrationOperations
             where i.identity_id=? and a.profile_id=? and d.id=? and d.expires_at>clock_timestamp() and i.authorization_deadline>clock_timestamp()
             """,owner,profile,delivery);
         if(rows.size()!=1)throw new Rejected(503);var row=rows.getFirst();
+        String state=row.get("state",String.class);lastOutboxState=OUTBOX_STATES.contains(state)?state:"OTHER";
         if(issue!=null&&!issue.equals(row.get("issue",UUID.class)))throw new Rejected(503);
         return Map.of("issue",row.get("issue",UUID.class),"purpose",row.get("purpose",String.class),"challenge",row.get("challenge",UUID.class),"state",row.get("state",String.class));
     });}
