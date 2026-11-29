@@ -16,6 +16,20 @@ class PortsTests(unittest.TestCase):
   self.assertEqual(R.failure_frame(PrivateFailure('PRIVATE_SENTINEL')),b'FAIL 3 0 0 0\n')
   self.assertEqual(R.failure_frame(R.C.Rejected('PRIVATE_SENTINEL')),b'FAIL 3 1 0 0\n')
   self.assertEqual(R.failure_frame(R.C.Rejected('transport')),b'FAIL 3 1 4 0\n')
+ def test_certificate_reason_is_classified_by_type_and_code_only(self):
+  import ssl,urllib.error
+  R.checkpoint(3)
+  reason=ssl.SSLCertVerificationError(1,'PRIVATE_CERT_MESSAGE');reason.verify_code=92
+  self.assertEqual(R.failure_frame(urllib.error.URLError(reason)),b'FAIL 3 7 0 0\n')
+  reason.verify_code=62
+  self.assertEqual(R.failure_frame(urllib.error.URLError(reason)),b'FAIL 3 8 0 0\n')
+  self.assertEqual(R.failure_frame(urllib.error.URLError('PRIVATE_REASON')),b'FAIL 3 0 0 0\n')
+ def test_http_status_is_captured_before_a_body_read_failure(self):
+  ports=self.ports();ports.require_custody=Mock();ports.wire.data['gateway_origin']='https://fixture.local:8443'
+  response=MagicMock();response.status=503;response.read.side_effect=OSError('PRIVATE_BODY_ERROR')
+  ports.wire.opener.open.return_value=response
+  with self.assertRaises(OSError) as caught:ports.public_request('POST','/v1/auth/register',{},None,time.monotonic()+2)
+  self.assertEqual(R.failure_frame(caught.exception),b'FAIL 3 5 0 503\n')
  def test_public_registration_checkpoint_retains_only_closed_http_status(self):
   ports=self.ports();ports.require_custody=Mock()
   ports.wire.data['gateway_origin']='https://fixture.local:8443'

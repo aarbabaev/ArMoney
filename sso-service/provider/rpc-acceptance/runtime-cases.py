@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import ssl
 import time
 import urllib.request
 
@@ -18,7 +19,8 @@ CHILD_CHECKPOINTS={0:'ADMISSION',1:'CONFIGURATION',2:'SMTP_SETUP',3:'HISTORICAL_
     5:'HISTORICAL_ME',6:'HISTORICAL_PROFILE_UPDATE',7:'HISTORICAL_PROFILE_READ',8:'MANAGED_CUTOVER',
     9:'BASELINE_CASES',10:'NOTICE_CASES',11:'ORDINARY_SESSION',12:'MIGRATION_DELIVERY',13:'PROVIDER_SETUP',
     14:'PROVIDER_EMAIL',15:'MIGRATION_DECISION',16:'PURPOSE_READBACK',17:'PURPOSE_OUTAGE',18:'COMPLETE'}
-CHILD_CLASSES={0:'UNKNOWN',1:'CONTRACT_REJECTED',2:'RUNTIME_ERROR',3:'VALUE_ERROR',4:'KEY_ERROR',5:'OS_ERROR',6:'TIMEOUT_ERROR'}
+CHILD_CLASSES={0:'UNKNOWN',1:'CONTRACT_REJECTED',2:'RUNTIME_ERROR',3:'VALUE_ERROR',4:'KEY_ERROR',5:'OS_ERROR',6:'TIMEOUT_ERROR',
+    7:'TLS_CA_KEY_USAGE_MISSING',8:'TLS_CERTIFICATE_ERROR'}
 CHILD_ASSERTIONS={0:'UNCLASSIFIED',1:'custody',2:'rpc_control_key',3:'original_fixture_deadline',4:'transport',
     5:'response_bound',6:'controller_status',7:'controller_schema',8:'client_redirect',9:'missing_form',
     10:'contract',11:'historical_response_bound',12:'historical_public_route',13:'migration_custody'}
@@ -35,6 +37,9 @@ def failure_frame(error):
     # Exact known types only. Never inspect arbitrary message/cause/toString.
     kinds={C.Rejected:1,RuntimeError:2,ValueError:3,KeyError:4,OSError:5,TimeoutError:6}
     kind=kinds.get(type(error),0);assertion=0
+    reason=error.reason if type(error) is urllib.error.URLError else error
+    if type(reason) is ssl.SSLCertVerificationError:
+        kind=7 if getattr(reason,'verify_code',None)==92 else 8
     if type(error) is C.Rejected and type(error.args) is tuple and len(error.args)==1 and type(error.args[0]) is str:
         assertion=next((code for code,label in CHILD_ASSERTIONS.items() if error.args[0]==label),0)
     return ('FAIL %d %d %d %d\n'%(child_checkpoint,kind,assertion,child_http_status)).encode('ascii')
@@ -164,10 +169,10 @@ class MigrationPorts:
         try:response=self.wire.opener.open(request,timeout=min(10,deadline-time.monotonic()))
         except urllib.error.HTTPError as failure:response=failure
         with response:
+            status=response.status
+            child_http_status=status if type(status) is int and status in CHILD_HTTP_STATUSES else 0
             raw=response.read(C.LIMIT+1)
             C.require(len(raw)<=C.LIMIT,'historical_response_bound')
-            status=response.status
-            child_http_status=status if status in CHILD_HTTP_STATUSES else 0
         self.require_custody(deadline)
         return status,C.parse_json(raw)
     def migration_control(self,operation,payload,deadline):

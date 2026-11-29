@@ -34,7 +34,7 @@ DIAGNOSTIC_SERVICES=(*SERVICES,*PACKAGED_SERVICES,'sso-prepare','sms-sandbox')
 RUNTIME_OPERATIONS={'runtime_up','readiness_http'}
 CONTAINER_STATES={'created','running','paused','restarting','removing','exited','dead','missing','unavailable','unknown'}
 CONTAINER_HEALTH={'none','starting','healthy','unhealthy','unknown'}
-SSO_DEPENDENCIES=('sso-service','sso-db','auth-backend','auth-secondary','auth-service','user-service','auth-db','user-db','tools')
+SSO_DEPENDENCIES=('sso-service','sso-db','auth-backend','auth-secondary','auth-service','user-service','auth-db','user-db','tools','app-gateway','acceptance-edge')
 PROVIDER_ERROR_MARKERS={
     'KEYCLOAK_START_FAILURE':b'Failed to start server in (production) mode',
     'SSO_OBSERVATION_STARTUP_UNAVAILABLE':b'SSO private observation startup unavailable',
@@ -397,7 +397,8 @@ CHILD_CHECKPOINTS={0:'ADMISSION',1:'CONFIGURATION',2:'SMTP_SETUP',3:'HISTORICAL_
     5:'HISTORICAL_ME',6:'HISTORICAL_PROFILE_UPDATE',7:'HISTORICAL_PROFILE_READ',8:'MANAGED_CUTOVER',
     9:'BASELINE_CASES',10:'NOTICE_CASES',11:'ORDINARY_SESSION',12:'MIGRATION_DELIVERY',13:'PROVIDER_SETUP',
     14:'PROVIDER_EMAIL',15:'MIGRATION_DECISION',16:'PURPOSE_READBACK',17:'PURPOSE_OUTAGE',18:'COMPLETE'}
-CHILD_CLASSES={0:'UNKNOWN',1:'CONTRACT_REJECTED',2:'RUNTIME_ERROR',3:'VALUE_ERROR',4:'KEY_ERROR',5:'OS_ERROR',6:'TIMEOUT_ERROR'}
+CHILD_CLASSES={0:'UNKNOWN',1:'CONTRACT_REJECTED',2:'RUNTIME_ERROR',3:'VALUE_ERROR',4:'KEY_ERROR',5:'OS_ERROR',6:'TIMEOUT_ERROR',
+    7:'TLS_CA_KEY_USAGE_MISSING',8:'TLS_CERTIFICATE_ERROR'}
 CHILD_ASSERTIONS={0:'UNCLASSIFIED',1:'custody',2:'rpc_control_key',3:'original_fixture_deadline',4:'transport',
     5:'response_bound',6:'controller_status',7:'controller_schema',8:'client_redirect',9:'missing_form',
     10:'contract',11:'historical_response_bound',12:'historical_public_route',13:'migration_custody'}

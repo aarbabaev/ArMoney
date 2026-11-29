@@ -32,7 +32,7 @@ public final class FixtureKeyStores {
         for(String key:expected){String value=values.getProperty(key);require(value!=null&&value.matches("[0-9a-f]{64}")&&distinct.add(value));}
         Path ca=directory.resolve("ca.p12"),certificate=directory.resolve("ca.crt");fresh(ca);fresh(certificate);
         String caPassword=values.getProperty("ca_password");
-        command(caPassword,args("-genkeypair","-alias","fixture-ca","-dname","CN=ArMoney Disposable RPC CA","-keyalg","RSA","-keysize","2048","-sigalg","SHA256withRSA","-validity","2","-ext","bc:c","-storetype","PKCS12","-keystore",ca.toString(),"-storepass:env","FIXTURE_STORE_PASSWORD","-keypass:env","FIXTURE_STORE_PASSWORD","-noprompt"));protect(ca);
+        command(caPassword,args("-genkeypair","-alias","fixture-ca","-dname","CN=ArMoney Disposable RPC CA","-keyalg","RSA","-keysize","2048","-sigalg","SHA256withRSA","-validity","2","-ext","bc:c","-ext","KU:critical=keyCertSign,cRLSign","-storetype","PKCS12","-keystore",ca.toString(),"-storepass:env","FIXTURE_STORE_PASSWORD","-keypass:env","FIXTURE_STORE_PASSWORD","-noprompt"));protect(ca);
         command(caPassword,args("-exportcert","-rfc","-alias","fixture-ca","-keystore",ca.toString(),"-storepass:env","FIXTURE_STORE_PASSWORD","-file",certificate.toString()));protect(certificate);
         for(String role:ROLES){
             String password=values.getProperty(role+".store_password"),trustPassword=values.getProperty(role+".trust_password");
