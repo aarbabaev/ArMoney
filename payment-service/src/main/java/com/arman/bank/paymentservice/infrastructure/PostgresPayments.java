@@ -123,6 +123,10 @@ public final class PostgresPayments implements PaymentStore {
             insert into email_outbox(id,owner_id,payment_id,type,amount_minor) values (?,?,?,?,?)
             on conflict(owner_id,payment_id,type) do nothing
             """, UUID.randomUUID(), owner, p.id(), type, p.request().amountMinor());
+        sql.execute("""
+            insert into sms_outbox(id,owner_id,payment_id,type,amount_minor) values (?,?,?,?,?)
+            on conflict(owner_id,payment_id,type,channel) do nothing
+            """, UUID.randomUUID(), owner, p.id(), type, p.request().amountMinor());
     }
     @Override public void retry(Claim claim) {
         int seconds = Math.min(60, 1 << Math.min(6, claim.attempts()));

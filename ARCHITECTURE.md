@@ -3,6 +3,16 @@
 > Source map for main and the current managed-banking integration in PR #96.
 > Exact-head checks and deployment evidence are recorded separately in the delivery PR.
 > Describes the source code, not the guaranteed state of running containers.
+
+The #38 candidate adds an atomic terminal SMS intent alongside Payment's in-app
+and email intents, and an independent fenced delivery worker for the private
+local sandbox. Auth owns current verified phone authority; profile projections
+and recipient input do not authorize delivery. Stable intent IDs, a six-hour
+deadline and pinned contact version/digest bound retries without retargeting.
+The worker is disabled by default, and no new provider or real SMS exists. This
+source candidate is not deployed; see [ADR 0063](docs/adr/0063-local-transaction-sms-outbox.md)
+and the [operations guide](docs/transaction-sms.md).
+
 > This revision adds the #30 Saga design and #31 optional Kafka infrastructure
 > source; Kafka cluster acceptance and deployment remain unverified.
 

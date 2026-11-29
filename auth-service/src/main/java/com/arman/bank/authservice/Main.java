@@ -86,7 +86,7 @@ public final class Main {
             var routes = new AuthRoutes(auth,
                     serviceKey, provider == null ? token -> {
                         throw new com.arman.bank.authservice.application.AuthFailure(com.arman.bank.authservice.application.AuthFailure.Kind.UNAVAILABLE);
-                    } : provider);
+                    } : provider, new com.arman.bank.authservice.infrastructure.PostgresSmsContacts(database, migrationCrypto));
             java.util.function.BooleanSupplier readiness = database::ready;
             var metrics = new OperationalMetrics();
             var runtime = ServiceRuntime.start("auth-service", Integer.parseInt(System.getenv().getOrDefault("PORT", "8080")),

@@ -27,7 +27,7 @@ class PaymentPaginationIntegrationSpec extends Specification {
         client = HttpClient.newHttpClient()
     }
     def cleanupSpec() { client?.close(); runtime?.close(); pg?.stop() }
-    def setup() { db.transaction { it.execute('truncate email_outbox, notifications, payments') } }
+    def setup() { db.transaction { it.execute('truncate sms_outbox,email_outbox, notifications, payments') } }
     def get(String path, UUID owner = alice, String key = KEY) {
         def request = HttpRequest.newBuilder(URI.create("http://localhost:${runtime.port()}" + path)).timeout(Duration.ofSeconds(10)).GET()
         if (owner != null) request.header('X-Identity-Id', owner.toString())
