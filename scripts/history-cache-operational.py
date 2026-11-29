@@ -49,7 +49,8 @@ def failure_metadata(args, stage, exit_code=None, timed_out=False, output='', ti
                   'container.create','container.inspect','container.ls','container.start',
                   'container.exec','container.stop','container.rm'}
     operation='.'.join(args[:2])
-    steps=[line[7:] for line in (output.decode(errors='replace') if isinstance(output,bytes) else output or '').splitlines()
+    bounded=(output or b'')[-65536:]
+    steps=[line[7:] for line in (bounded.decode(errors='replace') if isinstance(bounded,bytes) else bounded).splitlines()
            if line.startswith('HCSTEP:') and line[7:] in SETUP_STEPS]
     return dict(operation=operation if operation in operations else 'OTHER',stage=stage,
                 exit_code=exit_code,timed_out=timed_out,timeout_seconds=timeout,
@@ -142,18 +143,28 @@ class Docker:
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(('DOCKER_', 'COMPOSE_'))}
         try:
-            result = subprocess.run(['docker', '--context', self.context, *args],
-                                    input=data, capture_output=True, text=True,
-                                    timeout=timeout, env=env)
+            result = byte_transport(['docker', '--context', self.context, *args],
+                                    data=data,timeout=timeout,env=env)
         except subprocess.TimeoutExpired as error:
             raise DockerFailure(failure_metadata(args,self.stage,timed_out=True,output=error.stdout,timeout=timeout)) from None
         # Docker/helper output may contain generated secrets; never surface it.
         if result.returncode != 0:
             raise DockerFailure(failure_metadata(args,self.stage,exit_code=result.returncode,output=result.stdout,timeout=timeout))
-        return result.stdout.strip()
+        require(len(result.stdout)<=16777216, 'Docker output exceeds receipt parser budget')
+        try:
+            return result.stdout.decode('utf-8',errors='strict').strip()
+        except UnicodeDecodeError:
+            raise GateError('Docker output is not UTF-8 (output withheld)') from None
 
     def inspect(self, kind, identifier):
         return json.loads(self.call(kind, 'inspect', identifier))[0]
+
+
+def byte_transport(command, data=None, timeout=120, env=None):
+    """Preserve Linux script LF bytes across Windows subprocess pipe boundaries."""
+    require(data is None or isinstance(data,str), 'stdin must be UTF-8 script text')
+    return subprocess.run(command,input=data.encode('utf-8') if data is not None else None,
+                          capture_output=True,text=False,timeout=timeout,env=env)
 
 
 class Custody:

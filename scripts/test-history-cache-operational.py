@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import tempfile
 import subprocess
+import sys
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -40,9 +41,25 @@ class FakeDocker:
 
 
 class SafetyGuards(unittest.TestCase):
+    def test_real_child_receives_exact_lf_bytes_through_runtime_transport(self):
+        # Uses the production pipe transport, not a mock of subprocess kwargs.
+        # Text-mode stdin on Windows would change each 0a into 0d0a and fail.
+        result=gate.byte_transport([sys.executable,'-B','-c',
+            'import sys; sys.stdout.buffer.write(sys.stdin.buffer.read().hex().encode("ascii"))'],
+            data='one\ntwo\n',timeout=10)
+        self.assertEqual(0,result.returncode)
+        self.assertEqual(b'6f6e650a74776f0a',result.stdout)
+        self.assertEqual(b'',result.stderr)
+
+    def test_success_output_requires_strict_utf8_without_exposing_provider_bytes(self):
+        result=SimpleNamespace(returncode=0,stdout=b'private-provider-data\xff',stderr=b'')
+        with patch.object(gate.subprocess,'run',return_value=result):
+            with self.assertRaises(gate.GateError) as caught:gate.Docker('local').call('info','--format','unused')
+        self.assertEqual('Docker output is not UTF-8 (output withheld)',str(caught.exception))
+
     def test_failure_metadata_never_retains_outputs_or_command_arguments(self):
         secret='synthetic-secret-not-for-receipt'
-        result=SimpleNamespace(returncode=23,stdout='HCSTEP:GENERATE\n'+secret+'\nHCSTEP:'+secret,stderr=secret)
+        result=SimpleNamespace(returncode=23,stdout=('HCSTEP:GENERATE\n'+secret+'\nHCSTEP:'+secret).encode(),stderr=secret.encode())
         docker=gate.Docker('local')
         docker.stage='SETUP'
         with patch.object(gate.subprocess,'run',return_value=result):
