@@ -32,6 +32,36 @@ class BootstrapTests(unittest.TestCase):
     def test_collision_guard_is_read_only_and_refuses_existing_project(self):
         self.powershell("$t=$null;$e=$null;$ast=[System.Management.Automation.Language.Parser]::ParseFile('" + str(SCRIPT) + "',[ref]$t,[ref]$e);$fn=$ast.Find({param($n)$n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-ProofCollisionFree'},$true);Invoke-Expression $fn.Extent.Text;$Project='armoney-sso-proof-'+('b'*32);function Invoke-ProofDocker {param($Arguments) if($Arguments[1] -ne 'ls'){throw 'mutation'};return (@{Names=($Project+'-daemon-1')}|ConvertTo-Json -Compress)};try{Assert-ProofCollisionFree;throw 'admitted'}catch{if($_ -notmatch 'collision'){throw}}")
 
+    def test_entrypoint_and_report_directory_match_tracked_source(self):
+        compose = (ROOT / 'infra/local-ci/compose.sso-proof.yaml').read_text()
+        self.assertIn('test -f scripts/run-sso-proof.sh && bash scripts/run-sso-proof.sh', compose)
+        self.assertIn('mkdir -p /artifacts/sso-proof && git clone', compose)
+        self.assertTrue((ROOT / 'scripts/run-sso-proof.sh').is_file())
+        self.powershell("$root=Split-Path (Split-Path (Split-Path '" + str(SCRIPT) + "'));git -C $root ls-files --error-unmatch scripts/run-sso-proof.sh|Out-Null;if($LASTEXITCODE -ne 0){throw 'entrypoint untracked'}")
+        controller = (ROOT / 'infra/local-ci/Start-SsoProof.ps1').read_text()
+        self.assertIn('${proofRunner}:/artifacts/sso-proof', controller)
+        self.assertIn('runnerExitCode=$proofRunnerExitCode', controller)
+
+    def test_noncanonical_windows_checkout_rejected_before_explicit_lf_checkout(self):
+        self.powershell("$ErrorActionPreference='Stop';$t=$null;$e=$null;$ast=[System.Management.Automation.Language.Parser]::ParseFile('" + str(SCRIPT) + "',[ref]$t,[ref]$e);$fn=$ast.Find({param($n)$n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-ProofCanonicalInputs'},$true);Invoke-Expression $fn.Extent.Text;" + r"""
+$fixture=Join-Path ([IO.Path]::GetTempPath()) ('sso-canonical-'+[guid]::NewGuid().ToString('N'))
+try {
+ New-Item -ItemType Directory -Path (Join-Path $fixture 'infra/local-ci') -Force|Out-Null
+ git -C $fixture init -q;git -C $fixture config user.name Synthetic;git -C $fixture config user.email fixture@example.invalid
+ git -C $fixture config core.autocrlf false
+ $controller=Join-Path $fixture 'infra/local-ci/Start-SsoProof.ps1';$compose=Join-Path $fixture 'infra/local-ci/compose.sso-proof.yaml'
+ [IO.File]::WriteAllText($controller,"synthetic`ncontroller`n");[IO.File]::WriteAllText($compose,"synthetic`ncompose`n")
+ git -C $fixture add .;git -C $fixture commit -qm fixture
+ git -C $fixture config core.autocrlf true;git -C $fixture config core.eol crlf
+ [IO.File]::WriteAllText($controller,"synthetic`r`ncontroller`r`n")
+ $denied=$false;try{Assert-ProofCanonicalInputs -Root $fixture -ExecutedController $controller}catch{if($_ -notmatch 'Canonical LF'){throw};$denied=$true}
+ if(-not $denied){throw 'noncanonical admitted'}
+ git -c core.autocrlf=false -c core.eol=lf -C $fixture checkout-index --all --force
+ Assert-ProofCanonicalInputs -Root $fixture -ExecutedController $controller
+ if((git -C $fixture config core.autocrlf) -ne 'true' -or (git -C $fixture config core.eol) -ne 'crlf'){throw 'config changed'}
+} finally {if(Test-Path -LiteralPath $fixture){Remove-Item -LiteralPath $fixture -Recurse -Force}}
+""")
+
     def test_missing_reports_do_not_skip_owned_cleanup(self):
         self.powershell("$t=$null;$e=$null;$ast=[System.Management.Automation.Language.Parser]::ParseFile('" + str(SCRIPT) + "',[ref]$t,[ref]$e);foreach($name in @('Set-ProofPhase','Capture-ProofInventory','Invoke-ProofCleanup')){$fn=$ast.Find({param($n)$n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true);Invoke-Expression $fn.Extent.Text};$Project='armoney-sso-proof-'+('b'*32);$proofDaemon='a'*64;$proofRunner='c'*64;$proofOutput=[IO.Path]::GetTempPath();$proofResources=@{};$proofCleanupErrors=[Collections.Generic.List[string]]::new();$calls=[Collections.Generic.List[string]]::new();function Read-ProofRows {param($Kind) if($Kind -eq 'container'){foreach($role in @('daemon','runner')){@{Id=$(if($role -eq 'daemon'){'a'*64}else{'c'*64});Name=\"/${Project}-${role}-1\";Config=@{Labels=@{'com.docker.compose.service'=$role;'io.armoney.sso-proof'=$Project}}}}}};function Invoke-ProofDocker {param($Arguments,$Seconds,[switch]$Cleanup)$calls.Add(($Arguments -join ' '));if($Arguments[0] -eq 'cp'){throw 'reports'}};Invoke-ProofCleanup;if($proofCleanupErrors -notcontains 'REPORTS_UNAVAILABLE'){throw 'hidden'};if($calls -notcontains ('rm '+('a'*64)) -or $calls -notcontains ('rm '+('c'*64))){throw 'cleanup skipped'}")
 

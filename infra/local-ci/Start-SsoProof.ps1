@@ -21,10 +21,26 @@ if ($LASTEXITCODE -ne 0 -or $proofHead -ne $Revision) { throw 'Exact committed H
 if ($LASTEXITCODE -ne 0) { throw 'Tracked changes must be committed; untracked files are never bundled.' }
 $proofDirty = (& git -C $proofRoot status --porcelain --untracked-files=all)
 if ($LASTEXITCODE -ne 0 -or $proofDirty) { throw 'Clean committed source required, including no untracked files.' }
+function Assert-ProofCanonicalInputs {
+    param([string]$Root, [string]$ExecutedController)
+    foreach ($relative in @('infra/local-ci/Start-SsoProof.ps1', 'infra/local-ci/compose.sso-proof.yaml')) {
+        $path = Join-Path $Root $relative
+        $raw = (& git -C $Root hash-object --no-filters -- $path).Trim()
+        if ($LASTEXITCODE -ne 0) { throw 'Canonical proof input unavailable.' }
+        $expected = (& git -C $Root rev-parse ('HEAD:' + $relative)).Trim()
+        if ($LASTEXITCODE -ne 0 -or $raw -ne $expected) { throw 'Canonical LF proof checkout required; input bytes differ from HEAD.' }
+    }
+    $sourceController = Join-Path $Root 'infra/local-ci/Start-SsoProof.ps1'
+    if ((Get-FileHash -LiteralPath $ExecutedController -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $sourceController -Algorithm SHA256).Hash) {
+        throw 'Executed controller differs from canonical source.'
+    }
+}
+Assert-ProofCanonicalInputs -Root $proofRoot -ExecutedController $PSCommandPath
 $proofDeadline = [DateTime]::UtcNow.AddMinutes($MaximumMinutes)
 $proofOwned = $false
 $proofDaemon = $null
 $proofRunner = $null
+$proofRunnerExitCode = $null
 $proofFailure = $null
 $proofResources = @{}
 $proofComposePath = Join-Path $PSScriptRoot 'compose.sso-proof.yaml'
@@ -189,7 +205,7 @@ function Invoke-ProofCleanup {
         try { Invoke-ProofDocker -Arguments @('stop', '--time', '65', $proofRunner) -Seconds 80 -Cleanup | Out-Null } catch { $proofCleanupErrors.Add('RUNNER_STOP_FAILED') }
         try {
             Set-ProofPhase 'REPORT_COPY'
-            Invoke-ProofDocker -Arguments @('cp', "${proofRunner}:/artifacts/sso-ci", (Join-Path $proofOutput 'reports')) -Seconds 120 -Cleanup | Out-Null
+            Invoke-ProofDocker -Arguments @('cp', "${proofRunner}:/artifacts/sso-proof", (Join-Path $proofOutput 'reports')) -Seconds 120 -Cleanup | Out-Null
             $script:proofReportsSaved = $true
         } catch { $proofCleanupErrors.Add('REPORTS_UNAVAILABLE') }
     } else { $proofCleanupErrors.Add('REPORTS_UNAVAILABLE') }
@@ -314,7 +330,7 @@ try {
     Set-ProofPhase 'ACCEPTANCE'
     while ($true) {
         $state = Invoke-ProofDocker -Arguments @('inspect', '--format', '{{json .State}}', $proofRunner) | ConvertFrom-Json
-        if (-not $state.Running) { if ($state.ExitCode -ne 0) { throw 'Manual Sso proof failed; inspect sanitized reports.' }; break }
+        if (-not $state.Running) { $proofRunnerExitCode = [int]$state.ExitCode; if ($state.ExitCode -ne 0) { throw 'Manual Sso proof failed; inspect sanitized reports.' }; break }
         Start-Sleep -Seconds 5
     }
 } catch {
@@ -326,7 +342,7 @@ finally {
         Invoke-ProofCleanup
     }
     if (Test-Path -LiteralPath $proofOutput -PathType Container) {
-        @{ project=$Project; revision=$Revision; originalFailure=[bool]$proofFailure; failureMetadata=$proofOriginalDiagnostic; lastPhase=$proofPhase; lastDockerFailure=$proofLastDockerFailure; composeSha256=$proofComposeSha; reportsSaved=$proofReportsSaved; cleanupErrors=@($proofCleanupErrors); daemonContainer=$proofDaemon; runnerContainer=$proofRunner; resources=$proofResources; execution_kind='manual-owned-dind'; source_archive_sha256=$proofSourceArchiveSha; verified=($null -eq $proofFailure -and $proofReportsSaved -and $proofCleanupErrors.Count -eq 0); githubCiGreen=$false } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $proofOutput 'cleanup-receipt.json')
+        @{ project=$Project; revision=$Revision; originalFailure=[bool]$proofFailure; failureMetadata=$proofOriginalDiagnostic; lastPhase=$proofPhase; lastDockerFailure=$proofLastDockerFailure; composeSha256=$proofComposeSha; reportsSaved=$proofReportsSaved; runnerExitCode=$proofRunnerExitCode; cleanupErrors=@($proofCleanupErrors); daemonContainer=$proofDaemon; runnerContainer=$proofRunner; resources=$proofResources; execution_kind='manual-owned-dind'; source_archive_sha256=$proofSourceArchiveSha; verified=($null -eq $proofFailure -and $proofReportsSaved -and $proofCleanupErrors.Count -eq 0); githubCiGreen=$false } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $proofOutput 'cleanup-receipt.json')
     }
     if ($proofMutexOwned -and $proofMutex) { $proofMutex.ReleaseMutex() }
     if ($proofMutex) { $proofMutex.Dispose() }

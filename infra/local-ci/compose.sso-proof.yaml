@@ -22,7 +22,7 @@ services:
     labels: {io.armoney.sso-proof: '${SSO_PROOF_PROJECT:?}'}
     network_mode: service:daemon
     entrypoint: [/bin/bash]
-    command: [-lc, 'git clone --no-checkout /work/source.bundle /work/ArMoney/ArMoney && cd /work/ArMoney/ArMoney && git checkout --detach "$$SSO_PROOF_REVISION" && test -z "$$(git status --porcelain --untracked-files=all)" && bash scripts/run-sso-ci.sh']
+    command: [-lc, 'mkdir -p /artifacts/sso-proof && git clone --no-checkout /work/source.bundle /work/ArMoney/ArMoney && cd /work/ArMoney/ArMoney && git checkout --detach "$$SSO_PROOF_REVISION" && test -z "$$(git status --porcelain --untracked-files=all)" && test -f scripts/run-sso-proof.sh && bash scripts/run-sso-proof.sh']
     environment:
       CI: 'true'
       ARMONEY_DISPOSABLE_CI: 'true'

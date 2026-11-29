@@ -263,3 +263,12 @@ database, Auth/User Main, financial service, host socket, user credential or
 business grant. The full generated topology and named pending acceptance cases
 remain unverified until root image builds, independent custody review and scoped
 runtime execution. Do not report complete SSO acceptance from this checkpoint.
+
+The manual controller requires canonical LF bytes for the tracked controller and
+Compose inputs before any Docker mutation, and requires the executing controller
+to match that source. Create the proof checkout with command-local
+`git -c core.autocrlf=false -c core.eol=lf` checkout/worktree operations; the guard
+never rewrites source or repository configuration. Archive identity uses
+`git -c core.autocrlf=false -c core.eol=lf archive --format=tar HEAD` on both hosts.
+A failed runner retains its finite exit code even when no report is available;
+missing reports remain a failed acceptance attempt.
