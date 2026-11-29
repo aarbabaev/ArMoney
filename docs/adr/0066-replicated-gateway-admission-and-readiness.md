@@ -42,18 +42,24 @@ errors may consume budget but must never grant extra admission. An unknown,
 timed-out, missing-state or NOSCRIPT result fails closed without retry, local
 fallback or request-side initialization. The proposed total operation budget is
 100 ms with bounded connections and pending work; exact tested sub-budgets must
-be frozen before implementation, including pool wait, DNS, connect, TLS and command time. A socket timeout alone does not establish a total deadline.
+be frozen before implementation, including pool wait, DNS, connect, TLS and command time. A
+socket timeout alone does not establish a total deadline.
 
 An authorized initializer creates the protocol state and script, with readiness
 quarantined until the next minute boundary. Gateway restart never resets counts;
 Redis restart cannot reopen the partially consumed current window. Backward
-clock movement fails closed. The initializer uses credentials distinct from the Gateway and is never a request-side reset path. Freeze the exact state schema, TTL, script provenance, owner-capacity ordering and partial-write behavior before coding. Redis clock jumps and the shared store's
+clock movement fails closed. The initializer uses credentials distinct from the Gateway and is
+never a request-side reset path. Freeze the exact state schema, TTL, script provenance,
+owner-capacity ordering and partial-write behavior before coding. Redis clock jumps and the
+shared store's
 availability are explicit operational dependencies.
 
 ACLs cannot make a permitted counter command callable only inside one script
 SHA. A compromised trusted Gateway credential may alter its quota namespace;
 this store is not an authorization or financial authority against that peer.
-Separate credentials/namespaces prevent history-cache or assistant access. Replicated endpoints require new exact certificate SANs and paired purpose credentials; the current single-service generator does not establish those identities. Do
+Separate credentials/namespaces prevent history-cache or assistant access. Replicated endpoints
+require new exact certificate SANs and paired purpose credentials; the current single-service
+generator does not establish those identities. Do
 not claim cryptographic counter integrity or per-script ACL isolation.
 
 ## Discovery, failures and draining
@@ -98,4 +104,3 @@ Same-host replicas do not survive host/storage loss. PostgreSQL HA, promotion,
 replication recovery and fencing remain separate operational boundaries. Full
 checks, Compose acceptance, independent review, green required exact-head CI and
 verified deployment remain gates before #34 is Done.
-

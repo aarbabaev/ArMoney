@@ -236,7 +236,10 @@ is valid and is not a production delivery or multi-instance messaging service.
 infrastructure. An explicitly selected Compose project has three dedicated KRaft
 controllers, three brokers and six project-scoped storage volumes, using the
 pinned Apache Kafka image. It has a separate internal network, no published host
-ports and no connections to banking networks or databases.
+ports. The standalone #31 infrastructure has no banking-network or database connection.
+The optional #33 application overlay explicitly joins only Payment and Ledger to its
+private Kafka network; it does not give Kafka database access. See
+[Payment/Ledger runtime](docs/payment-saga-runtime.md).
 
 ```mermaid
 flowchart LR
@@ -244,14 +247,15 @@ flowchart LR
     Brokers --> Controllers["Three dedicated controllers: mutual TLS 9093"]
     Brokers --> Logs["Three project-scoped broker volumes"]
     Controllers --> Metadata["Three project-scoped metadata volumes"]
-    Payment["Planned payment adapter: not connected"] -.-> Brokers
-    Ledger["Planned ledger adapter: not connected"] -.-> Brokers
+    Payment["Opt-in Payment Saga adapter"] -->|"Commands / result consumer"| Brokers
+    Ledger["Opt-in Ledger command consumer"] -->|"Results / command consumer"| Brokers
 ```
 
 TLS authenticates distinct node/application principals; default-deny ACLs allow
 payment commands and ledger results only for their owning producers/consumer
 groups. Node/admin credentials are cluster-wide authority; applications are not
-superusers. Each container mounts only its credential directory read-only, with
+superusers. Each cluster container mounts only its credential directory read-only; the
+application overlay mounts only the owning principal files, with
 the signing CA excluded. Explicit formatting and identity-checked startup protect
 storage from automatic reinitialization. Topics use three replicas, minimum ISR
 two and disabled unclean election; this configuration is not measured durability.
@@ -264,7 +268,7 @@ must run the isolated failure and restore suite before runtime acceptance; this
 map makes no deployed-cluster readiness claim.
 
 The orchestrator owns Kafka Compose/CI, storage and security configuration and
-this map. Payment/ledger owners own future service adapters; independent QA and
+this map. Payment/ledger owners own their opt-in service adapters; independent QA and
 the security auditor verify transport/recovery and trust boundaries, followed by
 the independent reviewer of the integrated revision.
 
