@@ -18,6 +18,16 @@ spec=importlib.util.spec_from_file_location('replica_builder',ROOT/'scripts/prep
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 
 class ReplicaBuilder(unittest.TestCase):
+    def test_managed_child_failure_closed_metadata_survives_tool_and_report(self):
+        value={'phase':'historical','exception_type':'HTTPError','http_status':401,'trace':[{'function':'prepare_phase','line':512}]}
+        stderr=json.dumps({'managed_failure':value})+'\nManaged replica preparation non-PASS; private diagnostics withheld'
+        with patch.object(m,'managed_subphase','historical'):
+            try:m.raise_tool_failure(1,1,stderr)
+            except RuntimeError as error:report=m.runtime_failure(error)
+        self.assertEqual(report['managed_subphase'],'historical');self.assertEqual(report['managed_child_failure'],value)
+        for bad in (stderr+'private',json.dumps({'managed_failure':dict(value,raw='private')})+'\nManaged replica preparation non-PASS; private diagnostics withheld',stderr.replace('512','true'),stderr.replace('401','999'),stderr.replace('prepare_phase','secretvalue')):
+            self.assertIsNone(m.managed_failure_metadata(bad))
+
     def test_fault_helpers_admit_only_single_engine_equivalent_net_admin_capability(self):
         runtime=object.__new__(m.OwnedRuntime)
         runtime.ids={'app-gateway':'a'*64,'ai-assistant-service':'b'*64}

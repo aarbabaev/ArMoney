@@ -5,6 +5,7 @@ supplies genuine provider exchanges and historical OTP/DECISION reconstruction;
 this module owns public wallet preparation and the bounded Auth A outage.
 """
 import argparse
+import sys
 from email import policy
 from email.parser import BytesParser
 import importlib.util
@@ -526,6 +527,21 @@ def prepare_phase(profile, phase, original=None, barrier=None):
     return {'original': original, 'captured': captured}
 
 
+def failure_diagnostic(error, phase):
+    """Closed metadata only; never exception messages, bodies or private values."""
+    phases=('historical','enroll_sender','enroll_recipient','migration')
+    names=('RuntimeError','ValueError','KeyError','TypeError','AssertionError','HTTPError','URLError','TimeoutError','KeyboardInterrupt')
+    frames=[];tb=error.__traceback__
+    while tb is not None:
+        code=tb.tb_frame.f_code
+        if code.co_filename==__file__ and code.co_name in ('main','prepare_phase','enroll','initialize_migration_provider','require','bounded') and 0<tb.tb_lineno<=100000:
+            frames.append({'function':code.co_name,'line':tb.tb_lineno})
+        tb=tb.tb_next
+    status=error.code if isinstance(error,urllib.error.HTTPError) else None
+    return {'phase':phase if phase in phases else 'OTHER','exception_type':type(error).__name__ if type(error).__name__ in names else 'OTHER',
+            'http_status':status if type(status) is int and 100<=status<=599 else None,'trace':frames[-6:]}
+
+
 def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument('--profile', required=True)
@@ -533,6 +549,8 @@ def main():
     parser.add_argument('--original')
     parser.add_argument('--barrier', type=Path)
     args = parser.parse_args()
+    global diagnostic_phase
+    diagnostic_phase=args.phase
     core, _ = drivers()
     profile = core.parse_json(core.read_private(args.profile))
     original = None if args.original is None else core.parse_json(core.read_private(args.original))
@@ -543,5 +561,6 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except (Exception, KeyboardInterrupt):
+    except (Exception, KeyboardInterrupt) as error:
+        print(json.dumps({'managed_failure':failure_diagnostic(error,globals().get('diagnostic_phase'))},separators=(',',':')),file=sys.stderr)
         raise SystemExit('Managed replica preparation non-PASS; private diagnostics withheld') from None

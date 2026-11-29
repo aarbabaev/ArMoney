@@ -16,6 +16,13 @@ spec.loader.exec_module(W)
 
 
 class Witness(unittest.TestCase):
+    def test_failure_metadata_never_serializes_private_error_or_unknown_phase(self):
+        error=W.urllib.error.HTTPError('https://private.invalid/token',403,'private-token',{},None)
+        value=W.failure_diagnostic(error,'historical')
+        self.assertEqual(value,{'phase':'historical','exception_type':'HTTPError','http_status':403,'trace':[]})
+        self.assertNotIn('private',json.dumps(value))
+        self.assertEqual(W.failure_diagnostic(ValueError('private'),'secret')['phase'],'OTHER')
+
     def setUp(self):
         self.events = []
         self.run = SimpleNamespace(

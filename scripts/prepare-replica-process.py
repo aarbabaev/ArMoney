@@ -136,6 +136,8 @@ def private_failure(error):
     return result
 
 RUNTIME_STEPS=('COMPOSE','CONTAINER_IDENTITY','RESOURCE_IDENTITY','ROW_IMAGE','ROW_CAPABILITIES','ROW_NETWORK','ROW_ALIASES','ROW_USER','ROW_ENVIRONMENT','ROW_COMMAND','ROW_MOUNTS','ROW_BINDS','ROW_TMPFS','RESOURCE_GRAPH','FIXTURE_IMAGE_VOLUMES','TOOL_ADMIT','TOOL_START','TOOL_EXIT','CLEANUP_INVENTORY','CLEANUP_CONTAINERS','CLEANUP_RESOURCES')
+MANAGED_SUBPHASES=('historical','provision','managed_sender','probe','enroll_sender','managed_recipient','enroll_recipient','migration_delivery','migration','seal')
+managed_subphase=None
 runtime_step=None
 RUNTIME_ROLES=frozenset((*JAVA,'gateway-g2','auth-b','user-b','wallet-b','payment-b','ledger-b','ai-assistant-service','assistant-b','edge','sso-service','sso-auth-peer','production-controller','rpc-probe','provider-email-receiver','sms-sandbox','replica-proof-probe','redis-quota','fault-gateway','fault-assistant','auth-db','user-db','wallet-db','payment-db','ledger-db','assistant-db','sso-db'))
 runtime_role=None
@@ -148,7 +150,7 @@ def runtime_checkpoint(step,role=None):
 def runtime_failure(error):
     # Source locations only: no exception messages, source text, locals or arguments.
     names={'RuntimeError','KeyError','ValueError','TypeError','OSError','PermissionError','FileNotFoundError','TimeoutExpired','CalledProcessError','KeyboardInterrupt','AssertionError'}
-    functions={'need','main','dc','inventory','admit_row','resources','cleanup','checked_command','runtime_checkpoint','runtime_failure','admit_process','compose_process','argv','__init__','tool','add_fault_helpers','wait_probe_exit','prepare_model','prepare_profile_readers','cover_fixture_image_volumes','renderer_preflight','tool_capabilities','admit_tool_capabilities','raise_tool_failure'}
+    functions={'need','main','dc','inventory','admit_row','resources','cleanup','checked_command','runtime_checkpoint','runtime_failure','admit_process','compose_process','argv','__init__','tool','add_fault_helpers','wait_probe_exit','prepare_model','prepare_profile_readers','cover_fixture_image_volumes','renderer_preflight','tool_capabilities','admit_tool_capabilities','raise_tool_failure','prepare_managed_authority','phase'}
     frames=[];tb=error.__traceback__
     while tb is not None:
         code=tb.tb_frame.f_code
@@ -163,6 +165,11 @@ def runtime_failure(error):
             'operation':operation if operation in ('PYTHON','GIT','BASH','DOCKER','SOURCE_GUARD','OTHER') else 'OTHER',
             'exit_code':exit_code if type(exit_code) is int and -2147483648<=exit_code<=2147483647 else None,
             'trace':frames[-8:]}
+    if managed_subphase in MANAGED_SUBPHASES:result['managed_subphase']=managed_subphase
+    child=getattr(error,'proof_managed_failure',None)
+    if child is not None:
+        checked=managed_failure_metadata(json.dumps({'managed_failure':child})+'\nManaged replica preparation non-PASS; private diagnostics withheld')
+        if checked is not None:result['managed_child_failure']=checked
     tool_failure=getattr(error,'proof_tool_failure',None)
     if type(tool_failure) is dict and set(tool_failure)=={'cli_exit_code','container_exit_code','category'} and tool_failure['category'] in TOOL_FAILURE_CATEGORIES:
         result['tool_failure']={key:value if type(value) is int and -2147483648<=value<=2147483647 else None for key,value in tool_failure.items() if key!='category'}
@@ -765,6 +772,27 @@ def admit_tool_capabilities(actual,expected):
     need(actual==expected or (expected==['NET_BIND_SERVICE'] and actual==['CAP_NET_BIND_SERVICE']))
 
 
+def managed_failure_metadata(stderr):
+    if type(stderr) is not str or len(stderr)>8192:return None
+    lines=stderr.splitlines()
+    if len(lines)!=2 or lines[1]!='Managed replica preparation non-PASS; private diagnostics withheld':return None
+    try:value=json.loads(lines[0])
+    except (ValueError,TypeError):return None
+    if type(value) is not dict or set(value)!={'managed_failure'}:return None
+    value=value['managed_failure']
+    if type(value) is not dict or set(value)!={'phase','exception_type','http_status','trace'}:return None
+    if value['phase'] not in ('historical','enroll_sender','enroll_recipient','migration','OTHER'):return None
+    if value['exception_type'] not in ('RuntimeError','ValueError','KeyError','TypeError','AssertionError','HTTPError','URLError','TimeoutError','KeyboardInterrupt','OTHER'):return None
+    status=value['http_status']
+    if status is not None and (type(status) is not int or not 100<=status<=599):return None
+    if type(value['trace']) is not list or len(value['trace'])>6:return None
+    for frame in value['trace']:
+        if type(frame) is not dict or set(frame)!={'function','line'}:return None
+        if frame['function'] not in ('main','prepare_phase','enroll','initialize_migration_provider','require','bounded'):return None
+        if type(frame['line']) is not int or not 0<frame['line']<=100000:return None
+    return value
+
+
 def raise_tool_failure(cli_exit_code,container_exit_code,stderr):
     text=stderr.lower() if type(stderr) is str else ''
     patterns=(('EXEC_PERMISSION',('operation not permitted',)),('FILE_PERMISSION',('permission denied',)),
@@ -772,6 +800,7 @@ def raise_tool_failure(cli_exit_code,container_exit_code,stderr):
               ('CADDY_CONFIG',('unrecognized directive','parsing caddyfile','adapting config')))
     category=next((name for name,markers in patterns if any(marker in text for marker in markers)),'OTHER')
     error=RuntimeError('Replica one-off tool failed; private details withheld')
+    error.proof_managed_failure=managed_failure_metadata(stderr)
     error.proof_tool_failure={'cli_exit_code':cli_exit_code,'container_exit_code':container_exit_code,'category':category}
     raise error
 
@@ -886,8 +915,11 @@ def managed_ready(runtime,probe,role,environment,mounts):
 
 def prepare_managed_authority(runtime,profile,images,directory,helper_env):
     """Same DBs, real historical APIs/registration OTPs/DECISION; no funding."""
+    global managed_subphase
     mounts=managed_mounts(profile);profile_path=Path(profile.inputs['provision']).parent/'profile.json'
     def phase(name,original=None,barrier=None):
+        global managed_subphase
+        need(name in ('historical','enroll_sender','enroll_recipient','migration'));managed_subphase=name
         args=['python3','-B',str(ROOT/'scripts/replica-managed-witness.py'),'--profile',str(profile_path),'--phase',name]
         current=list(mounts)
         if original is not None:args+=['--original',str(original)];current.append((original,str(original),True))
@@ -909,24 +941,31 @@ def prepare_managed_authority(runtime,profile,images,directory,helper_env):
     # Provider realm provisioning creates no banking grants or bank sessions.
     # The actual provisioner runs inside the admitted network helper.
     script=('import importlib.util,json; s=importlib.util.spec_from_file_location("provision",'+repr(str(ROOT/'scripts/provision-production-provider-fixture.py'))+');m=importlib.util.module_from_spec(s);s.loader.exec_module(m);c=m.configuration(open('+repr(profile.inputs['provision'])+',"rb").read());r=m.Provisioner(m.Transport()).run(c);assert r["status"]=="configured"')
+    managed_subphase='provision'
     tool(runtime,images['probe'],('python3','-B','-c',script),mounts,environment=helper_env,timeout=180)
+    managed_subphase='managed_sender'
     runtime.transition_managed_phase('managed_sender')
     for role in ('auth-service','auth-b','production-controller'):managed_ready(runtime,images['probe'],role,helper_env,mounts)
+    managed_subphase='probe'
     runtime.dc('start','rpc-probe')
     runtime.inventory()
     code=docker('wait',runtime.ids['rpc-probe'],timeout=60).strip();need(code=='0')
     state=json.loads(docker('inspect',runtime.ids['rpc-probe']))[0]['State']
     need(not state['Running'] and state['ExitCode']==0)
     need(phase('enroll_sender')=={'state':'genuine_registration_complete'})
+    managed_subphase='managed_recipient'
     runtime.transition_managed_phase('managed_recipient')
     for role in ('auth-service','auth-b','production-controller'):managed_ready(runtime,images['probe'],role,helper_env,mounts)
     need(phase('enroll_recipient')=={'state':'genuine_registration_complete'})
+    managed_subphase='migration_delivery'
     runtime.transition_managed_phase('migration_delivery')
     for role in ('auth-service','auth-b','production-controller'):managed_ready(runtime,images['probe'],role,helper_env,mounts)
     barrier=directory/'decision-barrier';barrier.mkdir(mode=0o700)
     purpose=directory/'purpose-context.json';private_input(purpose)
     purpose.write_text(json.dumps(phase('migration',historical,barrier)))
+    managed_subphase='seal'
     runtime.seal_managed()
+    managed_subphase=None
     return purpose
 
 def quota_time(path):
