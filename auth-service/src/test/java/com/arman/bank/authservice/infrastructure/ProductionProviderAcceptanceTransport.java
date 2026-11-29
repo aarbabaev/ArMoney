@@ -29,6 +29,7 @@ final class ProductionProviderAcceptanceTransport {
         if(value==null||!value.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"))throw new Rejected(503);
         return UUID.fromString(value);
     }
+    enum OtpPurpose { REGISTRATION,MIGRATION_EMAIL,MIGRATION_PHONE }
     /** One process-owned SMTP/STARTTLS peer, trust context and finite inbox. No message diagnostics. */
     static final class LocalSmtp implements AutoCloseable {
         private final Path directory,keyStore,passwordFile;
@@ -38,12 +39,15 @@ final class ProductionProviderAcceptanceTransport {
         private final SSLContext serverTls;
         final SSLContext clientTls;
         private final String username,password;
+        private final OtpPurpose purpose;
         private final AtomicBoolean closed=new AtomicBoolean();
         private final BlockingQueue<String> messages=new ArrayBlockingQueue<>(1);
         private volatile boolean failed;
         private String recipient;
-        LocalSmtp(String username,String password) throws Exception {
-            this.username=username;this.password=password;
+        LocalSmtp(String username,String password) throws Exception {this(username,password,OtpPurpose.REGISTRATION);}
+        LocalSmtp(String username,String password,OtpPurpose purpose) throws Exception {
+            if(purpose==null||purpose==OtpPurpose.MIGRATION_PHONE)throw new Rejected(503);
+            this.purpose=purpose;this.username=username;this.password=password;
             directory=Files.createTempDirectory("armoney-production-smtp-test-");keyStore=directory.resolve("ephemeral.p12");passwordFile=directory.resolve("keystore-password");
             ServerSocket socket=null;SSLContext serverContext=null,clientContext=null;
             char[] storePassword=new char[0];
@@ -118,7 +122,7 @@ final class ProductionProviderAcceptanceTransport {
                         Object content=message.getContent();String text=null;
                         if(content instanceof Multipart multipart){for(int n=0;n<multipart.getCount();n++){var part=multipart.getBodyPart(n);if(part.isMimeType("text/plain")){if(text!=null)throw new Rejected(503);text=part.getContent().toString();}}}
                         else if(message.isMimeType("text/plain"))text=content.toString();
-                        if(!messages.offer(otp(text)))throw new Rejected(503);
+                        if(!messages.offer(otp(text,purpose)))throw new Rejected(503);
                     }finally{Arrays.fill(raw,(byte)0);bytes.reset();}
                     reply(output,"250 Accepted");
                 }else if(command.equals("QUIT")){reply(output,"221 Closed");return;}
@@ -141,10 +145,23 @@ final class ProductionProviderAcceptanceTransport {
     static String strictUtf8(byte[] bytes) throws java.nio.charset.CharacterCodingException {
         return StandardCharsets.UTF_8.newDecoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT).onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT).decode(java.nio.ByteBuffer.wrap(bytes)).toString();
     }
-    static String otp(String text){
-        if(text==null||text.length()>4096)throw new Rejected(503);
-        var match=java.util.regex.Pattern.compile("Your ArMoney registration verification code is ([0-9]{6})\\. It expires in 5 minutes\\. Do not share this code\\.").matcher(text.strip());
-        if(!match.matches())throw new Rejected(503);return match.group(1);
+    static String otp(String text){return otp(text,OtpPurpose.REGISTRATION);}
+    static String otp(String text,OtpPurpose purpose){
+        if(text==null||text.length()>4096||purpose==null)throw new Rejected(503);
+        String prefix=switch(purpose){
+            case REGISTRATION->"Your ArMoney registration verification code is ";
+            case MIGRATION_EMAIL->"Your ArMoney account migration email verification code is ";
+            case MIGRATION_PHONE->"Your ArMoney account migration phone verification code is ";
+        };
+        String suffix=switch(purpose){
+            case REGISTRATION->". It expires in 5 minutes. Do not share this code.";
+            case MIGRATION_EMAIL->". Use it only for your current migration. Do not share this code.";
+            case MIGRATION_PHONE->". Do not share this code.";
+        };
+        String value=text.strip();
+        if(value.length()!=prefix.length()+6+suffix.length()||!value.startsWith(prefix)||!value.endsWith(suffix))throw new Rejected(503);
+        String code=value.substring(prefix.length(),prefix.length()+6);
+        if(!code.matches("[0-9]{6}"))throw new Rejected(503);return code;
     }
     static final class Bytes implements HttpResponse.BodySubscriber<byte[]> {
         private final int limit;

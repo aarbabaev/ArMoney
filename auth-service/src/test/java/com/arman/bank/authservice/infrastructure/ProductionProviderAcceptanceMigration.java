@@ -94,7 +94,7 @@ final class ProductionProviderAcceptanceMigration implements MigrationOperations
             var settings=new PostgresLegacyMigrationManagedProofStore.Settings(c.actor,c.managed.issuer().toString(),c.managed.clientId(),c.managed.redirect().toString());
             MigrationBindingSqlPort binding=new PostgresLegacyMigrationManagedProofStore(database,custody,proof,provider,readiness,settings,true);
             var outbox=new PostgresLegacyMigrationOtpStore(database,custody,crypto,c.actor,true,binding);
-            smtp=new ProductionProviderAcceptanceTransport.LocalSmtp(c.email.smtpUsername,c.email.smtpPassword);resources.add(smtp);smtp.recipient(email);
+            smtp=new ProductionProviderAcceptanceTransport.LocalSmtp(c.email.smtpUsername,c.email.smtpPassword,ProductionProviderAcceptanceTransport.OtpPurpose.MIGRATION_EMAIL);resources.add(smtp);smtp.recipient(email);
             var mail=new MailtrapSmtp(c.email,"localhost",smtp.port(),smtp.clientTls.getSocketFactory(),3000);
             transport=new VerificationDeliveryTransport(mail::send,c.smsOrigin,c.smsKey,false);resources.add(transport::close);
             var sender=new LegacyMigrationDeliveryTransport(transport);
@@ -175,7 +175,7 @@ final class ProductionProviderAcceptanceMigration implements MigrationOperations
             var message=array.get(0);CodeIntentHttp.exact(message,Set.of("id","destination","text","purpose","createdAt"));
             if(!message.path("createdAt").isIntegralNumber()||!message.path("createdAt").canConvertToLong()||message.path("text").asText().length()>4096)throw new Rejected(503);
             if(!delivery.toString().equals(message.path("id").asText())||!phone.equals(message.path("destination").asText())||!"LEGACY_MIGRATION_PHONE".equals(message.path("purpose").asText()))throw new Rejected(503);
-            return ProductionProviderAcceptanceTransport.otp(message.path("text").asText());
+            return ProductionProviderAcceptanceTransport.otp(message.path("text").asText(),ProductionProviderAcceptanceTransport.OtpPurpose.MIGRATION_PHONE);
         }finally{pending.cancel(true);bytes.cancel();if(raw!=null)Arrays.fill(raw,(byte)0);}
     }
     @Override public Map<String,?> journal(Deadline deadline){return reads.read(deadline,sql->{
