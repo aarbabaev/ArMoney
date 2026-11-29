@@ -64,8 +64,11 @@ bounded callbacks. Source checks and scoped TLS/process evidence do not prove
 full multi-Gateway recovery, actual Redis ACL/UID behavior or deployment.
 The disposable Full acceptance candidate now combines managed SSO and all eight
 replica groups in the same owning stack, with a separate twenty-role test PKI
-and fixed dual-origin test edge. Its pre-seal phase custody and purpose outage
-do not constitute executed acceptance; genuine provider email verification,
+and fixed dual-origin test edge. Master-only bootstrap keeps the private listener
+off until guarded realm creation; one admitted SSO replacement then enables model
+preparation with the same database and PKI. Its five-transition pre-seal custody
+and purpose outage do not constitute executed acceptance; genuine provider email
+verification,
 runtime evidence and delivery gates remain required. Normal production edge
 and PKI selection are unchanged.
 See [ADR 0066](docs/adr/0066-replicated-gateway-admission-and-readiness.md) and the

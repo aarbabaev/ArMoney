@@ -50,10 +50,12 @@ class ProfileTests(unittest.TestCase):
   with tempfile.TemporaryDirectory() as directory:
    profile,original=self.build(Path(directory))
    self.assertEqual(profile.roles,P.ROLES);self.assertEqual(profile.inputs['origins'],P.ORIGINS)
-   self.assertEqual(set(profile.phase_environments),{'historical','managed_sender','managed_recipient','migration_delivery','decision_primary'})
+   self.assertEqual(set(profile.phase_environments),{'historical','sso_ready','managed_sender','managed_recipient','migration_delivery','decision_primary'})
    self.assertEqual(set(profile.phase_environments['decision_primary']),{'auth-service'})
    for phase,rows in profile.phase_environments.items():
     for name,env in rows.items():
+     if name=='sso-service':
+      self.assertEqual(env['INTERNAL_GRPC_ENABLED'],'true');continue
      self.assertEqual(env['DB_URL'],original['services']['auth-service']['environment']['DB_URL'])
      self.assertEqual(env['INTERNAL_AUTH_KEY'],'K'*64)
      self.assertEqual(env['AUTH_LOGIN_NOTIFICATIONS_ENABLED'],'false')
@@ -123,6 +125,9 @@ class ProfileTests(unittest.TestCase):
    model['services']['sso-service']['command']=['start','--import-realm']
    profile=P.build_profile(model,root,images,'a'*40,'b'*64,credentials)
    self.assertEqual(profile.model['services']['sso-service']['command'],['start'])
+   initial=profile.model['services']['sso-service']['environment']
+   self.assertEqual(initial['INTERNAL_GRPC_ENABLED'],'false')
+   self.assertEqual(profile.phase_environments['sso_ready'],{'sso-service':dict(initial,INTERNAL_GRPC_ENABLED='true')})
    self.assertEqual(model['services']['sso-service']['command'],['start','--import-realm'])
   source=(P.ROOT/'scripts/prepare-replica-process.py').read_text()
   self.assertIn("path='/sso/realms/master' if role=='sso-service'",source)

@@ -136,7 +136,7 @@ def private_failure(error):
     return result
 
 RUNTIME_STEPS=('COMPOSE','CONTAINER_IDENTITY','RESOURCE_IDENTITY','ROW_IMAGE','ROW_CAPABILITIES','ROW_NETWORK','ROW_ALIASES','ROW_USER','ROW_ENVIRONMENT','ROW_COMMAND','ROW_MOUNTS','ROW_BINDS','ROW_TMPFS','RESOURCE_GRAPH','FIXTURE_IMAGE_VOLUMES','TOOL_ADMIT','TOOL_START','TOOL_EXIT','CLEANUP_INVENTORY','CLEANUP_CONTAINERS','CLEANUP_RESOURCES')
-MANAGED_SUBPHASES=('historical','provision','managed_sender','probe','enroll_sender','managed_recipient','enroll_recipient','migration_delivery','migration','seal')
+MANAGED_SUBPHASES=('historical','provision','sso_ready','managed_sender','probe','enroll_sender','managed_recipient','enroll_recipient','migration_delivery','migration','seal')
 managed_subphase=None
 runtime_step=None
 RUNTIME_ROLES=frozenset((*JAVA,'gateway-g2','auth-b','user-b','wallet-b','payment-b','ledger-b','ai-assistant-service','assistant-b','edge','sso-service','sso-auth-peer','production-controller','rpc-probe','provider-email-receiver','sms-sandbox','replica-proof-probe','redis-quota','fault-gateway','fault-assistant','auth-db','user-db','wallet-db','payment-db','ledger-db','assistant-db','sso-db'))
@@ -494,10 +494,14 @@ class OwnedRuntime:
 
     def configure_managed_phases(self, phases):
         need(not hasattr(self,'managed_phases'))
-        names=('historical','managed_sender','managed_recipient','migration_delivery','decision_primary')
+        names=('historical','sso_ready','managed_sender','managed_recipient','migration_delivery','decision_primary')
         need(set(phases)==set(names))
         need(set(phases['historical'])=={'auth-service','auth-b'})
-        for phase in names[1:-1]:need(set(phases[phase])=={'auth-service','auth-b','production-controller'})
+        need(set(phases['sso_ready'])=={'sso-service'})
+        initial=self.model['services']['sso-service']['environment']
+        need(initial.get('INTERNAL_GRPC_ENABLED')=='false')
+        need(phases['sso_ready']['sso-service']==dict(initial,INTERNAL_GRPC_ENABLED='true'))
+        for phase in names[2:-1]:need(set(phases[phase])=={'auth-service','auth-b','production-controller'})
         need(set(phases['decision_primary'])=={'auth-service'})
         self.managed_phases=json.loads(json.dumps(phases));self.managed_phase='historical';self.phase_evidence=[]
         self.managed_sealed=False
@@ -505,10 +509,12 @@ class OwnedRuntime:
     def transition_managed_phase(self, phase):
         """Exact fenced pre-seal replacements, preserving images, mounts and DBs."""
         need(not self.managed_sealed)
-        order=('historical','managed_sender','managed_recipient','migration_delivery','decision_primary')
+        order=('historical','sso_ready','managed_sender','managed_recipient','migration_delivery','decision_primary')
         need(phase in order and order.index(phase)==order.index(self.managed_phase)+1)
         self.inventory();before_volumes=dict(self.volumes);before_networks=dict(self.networks)
         expected=self.managed_phases[phase];roles=tuple(expected)
+        if phase=='sso_ready':
+            need(set(expected)=={'sso-service'} and expected['sso-service']==dict(self.model['services']['sso-service']['environment'],INTERNAL_GRPC_ENABLED='true'))
         retired={role:self.ids[role] for role in roles}
         self.dc('stop','--timeout','35',*roles,timeout=90)
         self.dc('rm','--force',*roles,timeout=60)
@@ -528,7 +534,7 @@ class OwnedRuntime:
         self.managed_phase=phase
 
     def seal_managed(self):
-        need(self.managed_phase=='decision_primary' and len(self.phase_evidence)==4 and not self.managed_sealed)
+        need(self.managed_phase=='decision_primary' and len(self.phase_evidence)==5 and not self.managed_sealed)
         self.inventory();self.managed_sealed=True
 
     def add_fault_helpers(self, image_id):
@@ -913,6 +919,8 @@ def managed_ready(runtime,probe,role,environment,mounts):
     need(role!='sso-auth-peer')
     port=8092 if role=='production-controller' else 8080
     script=("import time,urllib.request\nu=urllib.request.build_opener(urllib.request.ProxyHandler({}))\nend=time.monotonic()+150\nwhile True:\n try:\n  r=u.open("+repr('http://'+role+':'+str(port)+path)+",timeout=2);ok=r.status==200;r.close()\n  if ok:break\n except Exception:pass\n if time.monotonic()>end:raise SystemExit(1)\n time.sleep(.5)\n")
+    if role=='sso-service' and runtime.model['services'][role]['environment'].get('INTERNAL_GRPC_ENABLED')=='true':
+        script+="import socket\nwhile True:\n try:\n  s=socket.create_connection(('sso-service',9090),timeout=2);s.close();break\n except OSError:pass\n if time.monotonic()>end:raise SystemExit(1)\n time.sleep(.5)\n"
     if role=='production-controller':
         script="import socket,time\nend=time.monotonic()+150\nwhile True:\n try:\n  s=socket.create_connection(('production-controller',8092),timeout=2);s.close();break\n except OSError:\n  if time.monotonic()>end:raise SystemExit(1)\n  time.sleep(.5)\n"
     tool(runtime,probe,('python3','-B','-c',script),mounts,environment=environment,timeout=170)
@@ -945,6 +953,9 @@ def prepare_managed_authority(runtime,profile,images,directory,helper_env):
     # Provider realm provisioning creates no banking grants or bank sessions.
     # The actual provisioner runs inside the admitted network helper.
     need(phase('provision')=={'state':'provider_configured'})
+    managed_subphase='sso_ready'
+    runtime.transition_managed_phase('sso_ready')
+    managed_ready(runtime,images['probe'],'sso-service',helper_env,mounts)
     managed_subphase='managed_sender'
     runtime.transition_managed_phase('managed_sender')
     for role in ('auth-service','auth-b','production-controller'):managed_ready(runtime,images['probe'],role,helper_env,mounts)

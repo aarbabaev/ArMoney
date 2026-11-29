@@ -179,7 +179,7 @@ managed-SSO replicated topology. It provisions real provider identities and
 public Auth sessions against the same owning databases used by the financial
 probe. Historical setup, verified delivery and DECISION preparation precede the
 final immutable model/resource seal; phase replacement is restricted to the
-expected Auth/controller containers and preserves database and PKI volumes.
+expected SSO/Auth/controller containers and preserves database and PKI volumes.
 Fresh banking bearers are then obtained inside the probe and kept in memory.
 The purpose-bound positive reads and primary outage run first, before the
 remaining financial/admission groups, without extending business expiries.
@@ -220,10 +220,14 @@ validation. Its provider gRPC target uses the same Auth Main hostname, satisfyin
 both production validators. The technical peer remains a separate control actor;
 selecting gRPC does not bypass or broaden the HTTP destination allowlist.
 
-The Full fixture starts Keycloak with only the master realm. Its guarded provider
-provisioner creates the isolated ArMoney realm after historical public Auth setup.
-Initial SSO readiness checks the master realm; ordinary Compose imports its
-configured realm.
+The Full fixture starts Keycloak with only the master realm and its private
+listener disabled. Its guarded provider provisioner creates the isolated ArMoney
+realm after historical public Auth setup. The fixed `sso_ready` phase then replaces
+only the owned SSO container, enabling the listener with the same database, image,
+PKI, secrets and networks. All five phase transitions must pass custody before
+the final model is sealed. Initial SSO readiness checks the master realm; after
+replacement, TCP availability is a prerequisite and the authenticated RPC probe
+must pass before enrollment. Ordinary Compose imports its configured realm.
 
 The Full SSO fixture declares UID/GID 1000 explicitly before private reader
 preparation. Its dedicated public CA copy and leaf stores remain mode 0600

@@ -194,13 +194,15 @@ class ReplicaBuilder(unittest.TestCase):
     def phase_runtime(self,directory):
         runtime=m.OwnedRuntime.__new__(m.OwnedRuntime)
         runtime.path=directory/'model.json';runtime.model={'services':{
-            name:{'environment':{},'image':'sha256:'+'c'*64} for name in ('auth-service','auth-b','production-controller')}}
+            name:{'environment':{},'image':'sha256:'+'c'*64} for name in ('auth-service','auth-b','production-controller','sso-service')}}
+        runtime.model['services']['sso-service']['environment']={'INTERNAL_GRPC_ENABLED':'false'}
         runtime.path.write_text(json.dumps(runtime.model));runtime.hash='initial'
         runtime.ids={name:f'{index+1:064x}' for index,name in enumerate(runtime.model['services'])}
         runtime.volumes={'owned':{'created_at':'initial'}};runtime.networks={'owned':'a'*64};runtime.project='synthetic'
         runtime.inventory=lambda:None
         phases={'historical':{name:{} for name in ('auth-service','auth-b')},
-                **{phase:{name:{'PHASE':phase} for name in runtime.model['services']}
+                'sso_ready':{'sso-service':{'INTERNAL_GRPC_ENABLED':'true'}},
+                **{phase:{name:{'PHASE':phase} for name in ('auth-service','auth-b','production-controller')}
                    for phase in ('managed_sender','managed_recipient','migration_delivery')},
                 'decision_primary':{'auth-service':{'PHASE':'decision_primary'}}}
         runtime.configure_managed_phases(phases)
@@ -210,24 +212,33 @@ class ReplicaBuilder(unittest.TestCase):
         runtime.dc=dc
         return runtime
 
+    def test_sso_ready_phase_accepts_only_listener_toggle_and_exact_sso_role(self):
+        for mutate in ('extra_role','extra_env','wrong_listener'):
+            with tempfile.TemporaryDirectory() as temp:
+                runtime=self.phase_runtime(Path(temp))
+                if mutate=='extra_role':runtime.managed_phases['sso_ready']['auth-service']={}
+                elif mutate=='extra_env':runtime.managed_phases['sso_ready']['sso-service']['PRIVATE']='changed'
+                else:runtime.managed_phases['sso_ready']['sso-service']['INTERNAL_GRPC_ENABLED']='false'
+                with self.assertRaises(RuntimeError):runtime.transition_managed_phase('sso_ready')
+
     def test_preseal_phases_are_fenced_and_seal_forbids_more_replacements(self):
         with tempfile.TemporaryDirectory() as temp:
             runtime=self.phase_runtime(Path(temp))
             with patch.object(m,'docker',return_value='',create=True),patch.object(m,'validate_database_scopes'):
                 with self.assertRaises(RuntimeError):runtime.transition_managed_phase('migration_delivery')
-                for phase in ('managed_sender','managed_recipient','migration_delivery','decision_primary'):
+                for phase in ('sso_ready','managed_sender','managed_recipient','migration_delivery','decision_primary'):
                     runtime.transition_managed_phase(phase)
                 runtime.seal_managed()
-                self.assertEqual(len(runtime.phase_evidence),4)
+                self.assertEqual(len(runtime.phase_evidence),5)
                 self.assertEqual(set(runtime.phase_evidence[-1]['retired_ids']),{'auth-service'})
                 with self.assertRaises(RuntimeError):runtime.transition_managed_phase('managed_sender')
             self.assertEqual(runtime.volumes,{'owned':{'created_at':'initial'}})
 
     def test_phase_refuses_old_container_survival_and_changed_volume_identity(self):
         with tempfile.TemporaryDirectory() as temp:
-            runtime=self.phase_runtime(Path(temp));old=runtime.ids['auth-service']
+            runtime=self.phase_runtime(Path(temp));old=runtime.ids['sso-service']
             with patch.object(m,'docker',return_value=old,create=True),self.assertRaises(RuntimeError):
-                runtime.transition_managed_phase('managed_sender')
+                runtime.transition_managed_phase('sso_ready')
             self.assertEqual(runtime.managed_phase,'historical')
         with tempfile.TemporaryDirectory() as temp:
             runtime=self.phase_runtime(Path(temp));dc=runtime.dc
@@ -236,7 +247,7 @@ class ReplicaBuilder(unittest.TestCase):
                 if args[0]=='create':runtime.volumes['foreign']={'created_at':'new'}
             runtime.dc=changed
             with patch.object(m,'docker',return_value='',create=True),patch.object(m,'validate_database_scopes'),self.assertRaises(RuntimeError):
-                runtime.transition_managed_phase('managed_sender')
+                runtime.transition_managed_phase('sso_ready')
             self.assertEqual(runtime.managed_phase,'historical')
     def test_managed_auth_readiness_uses_production_runtime_route_and_controller_remains_tcp(self):
         runtime_source=(ROOT/'platform-runtime/src/main/java/com/arman/bank/runtime/ServiceRuntime.java').read_text()
@@ -244,7 +255,7 @@ class ReplicaBuilder(unittest.TestCase):
         self.assertNotIn('config.routes.get("/ready",',runtime_source)
         for role,path in [('auth-service','/health/ready'),('auth-b','/health/ready'),('sms-sandbox','/health/ready'),('sso-service','/sso/realms/master')]:
             with patch.object(m,'tool') as tool:
-                m.managed_ready('owned-runtime','immutable-probe',role,'private-env',[])
+                m.managed_ready(SimpleNamespace(model={'services':{'sso-service':{'environment':{'INTERNAL_GRPC_ENABLED':'false'}}}}),'immutable-probe',role,'private-env',[])
                 args=tool.call_args;script=args.args[2][-1];ast.parse(script)
                 self.assertIn('http://'+role+':8080'+path,script)
                 self.assertNotIn(':8080/ready',script)

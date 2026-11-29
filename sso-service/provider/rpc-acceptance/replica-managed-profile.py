@@ -142,12 +142,14 @@ def build_profile(model,directory,images,source_revision,source_archive_sha256,c
     historical_secondary=dict(env['auth-historical.env'],AUTH_REPLICA_ROLE='secondary')
     phases={
         'historical':{'auth-service':env['auth-historical.env'],'auth-b':historical_secondary},
+        'sso_ready':{'sso-service':dict(env['sso.env'],INTERNAL_GRPC_ENABLED='true')},
         'managed_sender':{'auth-service':env['auth-migration.env'],'auth-b':env['auth-migration-secondary.env'],'production-controller':sender_controller},
         'managed_recipient':{'auth-service':env['auth-migration.env'],'auth-b':env['auth-migration-secondary.env'],'production-controller':recipient_controller},
         'migration_delivery':{'auth-service':env['auth-migration-primary-secondary.env'],'auth-b':env['auth-migration-secondary.env'],'production-controller':env['controller-migration.env']},
         'decision_primary':{'auth-service':env['auth-migration.env']}}
     for phase,rows in phases.items():
-        for name,values in rows.items():document(phase+'-'+name+'.json',values)
+        if phase!='sso_ready':
+            for name,values in rows.items():document(phase+'-'+name+'.json',values)
     def bind(source,target):return {'type':'bind','source':str(source),'target':target,'read_only':True}
     def tls_mounts(role):return [bind(credentials/role/'keystore.p12','/run/armoney-rpc/keystore.p12'),bind(credentials/role/'truststore.p12','/run/armoney-rpc/truststore.p12')]
     def auxiliary(image,environment,role=None,entrypoint=None,command=None,extra=()):
@@ -181,9 +183,12 @@ def build_profile(model,directory,images,source_revision,source_archive_sha256,c
     for name,values in (('auth-service',phases['historical']['auth-service']),('user-service',env['user.env']),('app-gateway',env['gateway.env']),('sso-service',env['sso.env'])):
         if name=='auth-service':selected['services'][name]['environment']=dict(values)
         else:selected['services'][name]['environment'].update(values)
+    selected['services']['sso-service']['environment']['INTERNAL_GRPC_ENABLED']='false'
     selected['services']['auth-service'].setdefault('volumes',[]).append(bind(http_args,'/run/replica-managed/http-trust.args'))
     selected['services']['sso-service']['environment']['KC_TRUSTSTORE_PATHS']='/run/replica-managed/ca.crt'
     selected['services']['sso-service'].setdefault('volumes',[]).append(bind(ca,'/run/replica-managed/ca.crt'))
+    phases['sso_ready']={'sso-service':dict(selected['services']['sso-service']['environment'],INTERNAL_GRPC_ENABLED='true')}
+    document('sso_ready-sso-service.json',phases['sso_ready']['sso-service'])
     selected['services'].update(additions)
     edge_key=env['gateway.env']['MIGRATION_EDGE_TO_GATEWAY_KEY']
     template=EDGE_TEMPLATE.read_text();need(template.count('@@MIGRATION_EDGE_KEY@@')==1)
