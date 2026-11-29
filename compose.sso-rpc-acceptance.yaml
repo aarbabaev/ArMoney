@@ -63,6 +63,11 @@ services:
     image: ${RPC_ACCEPTANCE_AUTH_IMAGE:?Supply actual Auth Main image}
     env_file: ["${RPC_ACCEPTANCE_AUTH_ENV:?Supply private Auth configuration}"]
     depends_on: {auth-db: {condition: service_healthy}, user-service: {condition: service_started}}
+  auth-secondary:
+    <<: *process
+    image: ${RPC_ACCEPTANCE_AUTH_IMAGE:?Supply same actual Auth Main image}
+    env_file: ["${RPC_ACCEPTANCE_AUTH_SECONDARY_ENV:?Supply private secondary Auth configuration}"]
+    depends_on: {auth-db: {condition: service_healthy}, user-service: {condition: service_started}, auth-backend: {condition: service_started}}
   auth-service:
     <<: *process
     image: ${RPC_ACCEPTANCE_DRIVER_IMAGE:?Supply disposable typed RPC peer image}

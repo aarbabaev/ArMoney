@@ -40,6 +40,11 @@ class BundleTests(unittest.TestCase):
             provider = G.environment(output['sso.env'])
             self.assertEqual(auth['INTERNAL_GRPC_ENABLED'], 'true')
             self.assertEqual(auth['INTERNAL_RPC_TRANSPORT'], 'http')
+            secondary = G.environment(output['auth-secondary.env'])
+            self.assertEqual(secondary['AUTH_REPLICA_ROLE'], 'secondary')
+            for key in ('DB_URL', 'INTERNAL_AUTH_KEY', 'AUTH_MANAGED_BANKING_KEY'):
+                self.assertEqual(secondary[key], auth[key])
+            self.assertNotEqual(secondary['RPC_TLS_KEYSTORE_PASSWORD'], auth['RPC_TLS_KEYSTORE_PASSWORD'])
             self.assertEqual(provider['INTERNAL_RPC_TRANSPORT'], 'grpc')
             self.assertEqual(provider['AUTH_PRIMARY_GRPC_TARGET'], 'auth-service:9090')
             self.assertEqual(provider['ARMONEY_AUTH_BRIDGE_URL'], 'http://auth-service:8080')
@@ -57,8 +62,8 @@ class BundleTests(unittest.TestCase):
         for filename in ('auth.env', 'sso.env', 'peer.properties', 'probe.properties', '.pki.properties'):
             self.assertNotEqual(first[filename], second[filename])
         values = dict(line.split('=', 1) for line in first['.pki.properties'].decode().splitlines())
-        self.assertEqual(len(values), 11)
-        self.assertEqual(len(set(values.values())), 11)
+        self.assertEqual(len(values), 13)
+        self.assertEqual(len(set(values.values())), 13)
 
     def test_manifest_uses_only_reviewed_external_pins_and_private_leaf_files(self):
         output = G.material(self.receipts())

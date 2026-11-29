@@ -84,6 +84,22 @@ def execute(data, key):
     C.require(C.session_count(wire) == sessions, 'no_bank_session_on_uncertainty')
     # Auth confirmation may already have committed; no rollback claim is made.
     completed.append('shared_lookup_confirmation_budget_no_false_token')
+    # All baseline checks finish first. A new prompt=login native authorization
+    # obtains genuine provider authority; no captured grant or database reset.
+    form, nonce = C.fresh_code(wire)
+    managed = C.token_response(wire, form, nonce)
+    C.proof(C.introspect(wire, managed['access_token']), True)
+    body=json.dumps({'provider_token':managed['access_token']},separators=(',',':')).encode('ascii')
+    request=urllib.request.Request('http://auth-service:9091/control/managed-session',data=body,method='POST',
+        headers={'X-ArMoney-Rpc-Control-Key':key,'Content-Type':'application/json'})
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),C.NoRedirect())
+    with opener.open(request,timeout=25) as response:
+        raw=response.read(1025)
+        C.require(response.status==200 and len(raw)<=1024,'managed_check_reply')
+        result=C.parse_json(raw)
+    expected=['managed_session_cross_node_validation','verified_registration_sms_contact','managed_logout_cross_node_revocation']
+    C.require(type(result) is dict and set(result)=={'cases'} and result['cases']==expected,'managed_check_cases')
+    completed.extend(expected)
     return completed
 
 

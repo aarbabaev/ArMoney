@@ -21,14 +21,15 @@ import time
 
 ROOT = Path(__file__).resolve().parents[3]
 IMAGES = ('POSTGRES', 'SSO', 'USER', 'SMS', 'AUTH', 'DRIVER', 'GATEWAY', 'CONTROLLER', 'CADDY', 'PYTHON')
-ENVS = ('AUTH_DB', 'USER_DB', 'SSO_DB', 'SSO', 'USER', 'SMS', 'AUTH', 'GATEWAY', 'CONTROLLER', 'DRIVER')
-SERVICES = ('sso-service', 'user-service', 'auth-backend', 'auth-service', 'rpc-probe', 'app-gateway',
+ENVS = ('AUTH_DB', 'USER_DB', 'SSO_DB', 'SSO', 'USER', 'SMS', 'AUTH', 'AUTH_SECONDARY', 'GATEWAY', 'CONTROLLER', 'DRIVER')
+SERVICES = ('sso-service', 'user-service', 'auth-backend', 'auth-secondary', 'auth-service', 'rpc-probe', 'app-gateway',
             'production-controller', 'acceptance-edge', 'tools')
 ALLOWED_NAMES = frozenset(('peer.properties', 'probe.properties', 'trust.p12', 'key.p12', 'ca.crt',
                           'Caddyfile', 'server.crt', 'server.key', 'provision.json', 'acceptance.json', 'control.key'))
 RUNTIME_CASES = ('actual_authority_and_standard_oidc', 'real_enrollment_observation', 'real_code_session_observation',
                  'edge_http_private_path_denial', 'separate_authorization_and_token_budgets',
-                 'shared_lookup_confirmation_budget_no_false_token')
+                 'shared_lookup_confirmation_budget_no_false_token', 'managed_session_cross_node_validation',
+                 'verified_registration_sms_contact', 'managed_logout_cross_node_revocation')
 PENDING = ('migration_v2_positive', 'untrusted_client_certificate', 'missing_client_certificate',
            'server_hostname_mismatch', 'session_expiry_removal', 'runtime_shutdown_recovery',
            'client_only_startup', 'listener_only_startup', 'enabled_augmentation_without_network',
@@ -174,6 +175,39 @@ def manual_guard(source):
     spec.loader.exec_module(module)
     return module.admit(path, os.environ, ROOT, source)
 
+def classify_build_output(streams):
+    """Static labels from transient bounded output; never expose matched text."""
+    text=b'\n'.join(bytes(value) for value in streams).lower()
+    categories=(
+        ('context_input', (b'failed to compute cache key', b'copy failed:', b'failed to calculate checksum')),
+        ('dependency_resolution', (b'could not resolve all', b'could not resolve ', b'could not get resource', b'plugin [id:')),
+        ('network_resolution', (b'temporary failure in name resolution', b'unknownhostexception', b'network is unreachable')),
+        ('gradle_configuration', (b'a problem occurred configuring', b'a problem occurred evaluating', b'project directory does not exist')),
+        ('java_compilation', (b'compilation failed', b'error: cannot find symbol', b'error: package ')),
+        ('test_failure', (b'there were failing tests',)),
+        ('archive_inventory', (b'provider class inventory rejected', b'unexpected provider', b'provider artifact inventory')),
+        ('keycloak_augmentation', (b'failed to run \'build\' command', b'failed to start quarkus')),
+    )
+    return next((name for name, patterns in categories if any(pattern in text for pattern in patterns)), 'unclassified')
+
+
+def classify_build_stage(streams):
+    text=b'\n'.join(bytes(value) for value in streams).lower()
+    # Only exact reviewed commands/task identifiers are emitted, never captured names.
+    candidates={
+        'provider_package': b'run bash sso-service/provider/package-provider.sh',
+        'keycloak_augmentation': b'/opt/keycloak/bin/kc.sh build',
+        'provider_tests': b'> task :test',
+        'provider_shadow_archive': b'> task :shadowjar',
+        'provider_compile': b'> task :compilejava',
+        'platform_compile': b'> task :arman-bank:platform-runtime:compilejava',
+        'auth_wire_generation': b':rpc-contracts:auth:generateproto',
+        'sso_wire_generation': b':rpc-contracts:sso:generateproto',
+    }
+    found=[(text.rfind(marker),name) for name,marker in candidates.items() if marker in text]
+    return max(found)[1] if found else 'unclassified'
+
+
 class CommandFailure(Exception):
     """Finite command facts only; never command text or captured private output."""
     def __init__(self, code=None, timeout=False, output_overflow=False, incomplete_stream=False):
@@ -201,7 +235,7 @@ class Runner:
         self.cases = []
         self.phase = 'images'
 
-    def call(self, arguments, timeout=60, payload=None):
+    def call(self, arguments, timeout=60, payload=None, build_diagnostics=False):
         if self.manual is not None:
             admitted = manual_guard(self.source)
             require(admitted['acceptance_project'] == self.project and admitted['inner_daemon_id'] == self.manual['inner_daemon_id'])
@@ -252,7 +286,11 @@ class Runner:
             for thread in threads:
                 thread.join(timeout=2)
         if code != 0 or overflow.is_set() or any(thread.is_alive() for thread in threads):
-            raise CommandFailure(code, output_overflow=overflow.is_set(), incomplete_stream=any(thread.is_alive() for thread in threads))
+            failure=CommandFailure(code, output_overflow=overflow.is_set(), incomplete_stream=any(thread.is_alive() for thread in threads))
+            if build_diagnostics:
+                failure.metadata['build_failure_category']=classify_build_output(buffers)
+                failure.metadata['build_failure_stage']=classify_build_stage(buffers)
+            raise failure
         return bytes(buffers[0])
 
     def cid(self, service):
@@ -285,7 +323,7 @@ class Runner:
 
     def wait_for_injection(self):
         # Image-original Main processes wait until their tmpfs is mounted and fully populated.
-        mapping = {'sso-service': 'SSO', 'auth-backend': 'AUTH', 'user-service': 'USER',
+        mapping = {'sso-service': 'SSO', 'auth-backend': 'AUTH', 'auth-secondary': 'AUTH', 'user-service': 'USER',
                    'app-gateway': 'GATEWAY', 'sms-sandbox': 'SMS', 'production-controller': 'CONTROLLER',
                    'auth-service': 'DRIVER', 'rpc-probe': 'DRIVER', 'acceptance-edge': 'CADDY'}
         overrides = {}
@@ -318,7 +356,7 @@ class Runner:
 
     def ready(self, url):
         # Only fixed local read-only readiness requests can retry. No mutation is retried.
-        require(url in ('http://sso-service:8080/sso/realms/master', 'http://auth-backend:8080/ready',
+        require(url in ('http://sso-service:8080/sso/realms/master', 'http://auth-backend:8080/ready', 'http://auth-secondary:8080/ready',
                         'http://user-service:8080/ready', 'http://sso-service:8080/sso/realms/armoney/armoney-status/rpc-ready'))
         code = 'import urllib.request,time\nu=urllib.request.build_opener(urllib.request.ProxyHandler({}))\nfor i in range(90):\n try:\n  r=u.open(' + repr(url) + ',timeout=2); ok=r.status==200; r.close()\n  if ok: raise SystemExit(0)\n except Exception: pass\n time.sleep(1)\nraise SystemExit(1)'
         self.tools('-c', code, timeout=280)
@@ -351,7 +389,7 @@ class Runner:
         self.call(self.compose + profiles + ['create', '--no-build'], timeout=120)
         self.phase = 'inject'
         # Start waiting shells first so every private tmpfs mount exists before injection.
-        self.call(self.compose + profiles + ['up', '--no-build', '-d', 'sso-prepare', 'tools', 'user-service', 'auth-backend', 'sms-sandbox', 'auth-service', 'app-gateway', 'production-controller', 'acceptance-edge', 'rpc-probe'], timeout=180)
+        self.call(self.compose + profiles + ['up', '--no-build', '-d', 'sso-prepare', 'tools', 'user-service', 'auth-backend', 'auth-secondary', 'sms-sandbox', 'auth-service', 'app-gateway', 'production-controller', 'acceptance-edge', 'rpc-probe'], timeout=180)
         for service, entries in self.data['inject'].items():
             if service != 'sso-service':
                 self.inject(service, entries)
@@ -360,7 +398,7 @@ class Runner:
         self.source(fixture / 'test_production_provider_acceptance.py', 'test_production_provider_acceptance.py')
         self.source(fixture / 'test_production_provider_concurrency.py', 'test_production_provider_concurrency.py')
         self.source(ROOT / 'sso-service/provider/rpc-acceptance/runtime-cases.py', 'runtime-cases.py')
-        for service in ('user-service', 'auth-backend', 'sms-sandbox'):
+        for service in ('user-service', 'auth-backend', 'auth-secondary', 'sms-sandbox'):
             self.release(service)
         self.phase = 'provision'
         self.ready('http://sso-service:8080/sso/realms/master')
@@ -376,6 +414,7 @@ class Runner:
         for service in ('auth-service', 'sso-service', 'app-gateway', 'acceptance-edge'):
             self.release(service)
         self.ready('http://auth-backend:8080/ready')
+        self.ready('http://auth-secondary:8080/ready')
         self.ready('http://user-service:8080/ready')
         self.ready('http://sso-service:8080/sso/realms/armoney/armoney-status/rpc-ready')
         self.cases.append('fresh_realm_runtime_listener_ready')

@@ -37,6 +37,15 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertTrue(error.exception.metadata['output_overflow'])
         self.assertFalse(error.exception.metadata['timeout'])
 
+    def test_build_diagnostics_only_retains_closed_category(self):
+        with self.assertRaises(R.CommandFailure) as error:
+            self.runner().call([sys.executable,'-c',"import sys;print('PRIVATE_SENTINEL Could not resolve all files');sys.exit(1)"],build_diagnostics=True)
+        self.assertEqual(error.exception.metadata['build_failure_category'],'dependency_resolution')
+        self.assertNotIn('PRIVATE_SENTINEL',json.dumps(error.exception.metadata))
+        self.assertEqual(R.classify_build_output([b'PRIVATE_SENTINEL',b'']), 'unclassified')
+        self.assertEqual(R.classify_build_stage([b'RUN bash sso-service/provider/package-provider.sh',b'> Task :test']), 'provider_tests')
+        self.assertEqual(R.classify_build_stage([b'PRIVATE_SENTINEL arbitrary-task',b'']), 'unclassified')
+
     def test_checkpoint_and_terminal_failure_replace_pending_report(self):
         with tempfile.TemporaryDirectory() as directory:
             B.report = Path(directory) / 'report.json'

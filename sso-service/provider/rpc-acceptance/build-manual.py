@@ -45,7 +45,7 @@ def checkpoint(next_phase, next_role, next_operation):
 def failed(error):
     # Never serialize exception messages, subprocess arguments, output or environment.
     metadata = error.metadata if isinstance(error, R.CommandFailure) else {}
-    safe = {key: metadata[key] for key in ('exit_code', 'timeout', 'output_overflow', 'incomplete_stream') if key in metadata}
+    safe = {key: metadata[key] for key in ('exit_code', 'timeout', 'output_overflow', 'incomplete_stream', 'build_failure_category', 'build_failure_stage') if key in metadata}
     safe['exception_class'] = type(error).__name__ if type(error).__module__ in ('builtins', R.__name__) else 'OtherException'
     result.update(status='not_verified', phase=phase, role=role, operation=operation, failure=safe)
     if report is not None:
@@ -135,7 +135,7 @@ def run():
             if dockerfile is not None:
                 args += ['--file', str(dockerfile)]
             checkpoint('images', role, 'docker_build')
-            command([*args, str(context)], timeout=1800)
+            command([*args, str(context)], timeout=1800, build_diagnostics=True)
             checkpoint('images', role, 'inspect_built_image')
             images[role] = inspect(command, tag, revision, archive)
         phase = 'main_images'

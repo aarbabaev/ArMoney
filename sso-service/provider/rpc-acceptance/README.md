@@ -272,3 +272,15 @@ never rewrites source or repository configuration. Archive identity uses
 `git -c core.autocrlf=false -c core.eol=lf archive --format=tar HEAD` on both hosts.
 A failed runner retains its finite exit code even when no report is available;
 missing reports remain a failed acceptance attempt.
+
+The managed extension runs after every baseline case. A second normal Auth Main
+uses the same owning database and authority keys, secondary maintenance role,
+same immutable AUTH image and an independent auth-secondary TLS leaf. A newly
+interactive native provider flow supplies a token in memory to the existing
+bounded authenticated private control endpoint. The typed driver exchanges on
+Auth A, validates on B, reads actual verified registration phone/version, logs
+out on B and requires A to reject that banking session. Only fixed case labels
+leave that control operation. The migration-purpose primary outage case remains
+NOT_RUN until genuine migration stage/command/hash evidence is available; no
+random identifiers or fabricated grant substitute for that workflow. These new
+source cases have not yet passed packaged runtime acceptance.

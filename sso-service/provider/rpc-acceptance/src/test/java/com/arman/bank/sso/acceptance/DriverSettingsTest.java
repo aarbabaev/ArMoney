@@ -9,7 +9,7 @@ final class DriverSettingsTest {
   v.put("SSO_TARGET","sso-service:9090");v.put("CONTROL_KEY",v.get("AUTH_TO_SSO_STATUS_KEY"));assertThrows(IllegalArgumentException.class,()->new DriverSettings(v));
  }
  @Test void unknownKeysAndGlobalBusinessCredentialAreRefused(){var v=values();v.put("INTERNAL_AUTH_KEY","G".repeat(32));assertThrows(IllegalArgumentException.class,()->new DriverSettings(v));}
- @Test void noHistoricalProviderActivationIsIntroducedByPeerSettings(){var v=values();v.put("mode","peer");v.put("AUTH_BACKEND_TARGET","auth-backend:9090");
+ @Test void noHistoricalProviderActivationIsIntroducedByPeerSettings(){var v=values();v.put("mode","peer");v.put("AUTH_BACKEND_TARGET","auth-backend:9090");v.put("AUTH_SECONDARY_TARGET","auth-secondary:9090");v.put("INTERNAL_AUTH_KEY","Z".repeat(32));
   int n=0;for(String key:List.of("SSO_VERIFICATION_BRIDGE_KEY","SSO_LOGIN_PROOF_WRITE_KEY","SSO_LOGIN_PROOF_RESOLVE_KEY","SSO_CODE_INTENT_LOOKUP_KEY","SSO_LOGIN_PROOF_CONFIRM_KEY"))v.put(key,String.valueOf((char)('D'+n++)).repeat(32));
   var settings=new DriverSettings(v);assertEquals(9,settings.authClientPolicies().size());assertEquals(10,settings.authServerPolicies().size());
  }

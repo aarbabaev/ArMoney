@@ -30,6 +30,7 @@ final class RpcPeer implements BindableService,AutoCloseable {
     private RpcServerHost host;
     private HttpServer control;
     private ExecutorService controls;
+    private final AtomicBoolean managedStarted=new AtomicBoolean();
     private volatile boolean closed;
     private record EnrollmentCapture(EnrollmentBinding binding,String email,String phone){@Override public String toString(){return "EnrollmentCapture[REDACTED]";}}
     RpcPeer(DriverSettings settings)throws Exception{
@@ -114,6 +115,16 @@ final class RpcPeer implements BindableService,AutoCloseable {
             var supplied=exchange.getRequestHeaders().get("X-ArMoney-Rpc-Control-Key");
             if(supplied==null||supplied.size()!=1||supplied.getFirst().length()>512||!MessageDigest.isEqual(supplied.getFirst().getBytes(StandardCharsets.US_ASCII),settings.get("CONTROL_KEY").getBytes(StandardCharsets.US_ASCII))){reply(exchange,401,"{}");return;}
             if(exchange.getRequestURI().getRawQuery()!=null||exchange.getRequestHeaders().containsKey("Transfer-Encoding")){reply(exchange,400,"{}");return;}
+            if(exchange.getRequestURI().getPath().equals("/control/managed-session")){
+                if(!exchange.getRequestMethod().equals("POST")){reply(exchange,400,"{}");return;}
+                var lengths=exchange.getRequestHeaders().get("Content-Length");
+                if(lengths==null||lengths.size()!=1||!lengths.getFirst().matches("[1-9][0-9]{0,4}")){reply(exchange,400,"{}");return;}
+                int size=Integer.parseInt(lengths.getFirst());if(size>12288){reply(exchange,400,"{}");return;}
+                byte[] bytes=exchange.getRequestBody().readNBytes(size+1);
+                if(bytes.length!=size){reply(exchange,400,"{}");return;}
+                String token=managedToken(new String(bytes,StandardCharsets.US_ASCII));
+                managedSession(token);reply(exchange,200,"{\"cases\":[\"managed_session_cross_node_validation\",\"verified_registration_sms_contact\",\"managed_logout_cross_node_revocation\"]}");return;
+            }
             var requestLength=exchange.getRequestHeaders().get("Content-Length");
             if(requestLength!=null&&(requestLength.size()!=1||!requestLength.getFirst().equals("0"))){reply(exchange,400,"{}");return;}
             String path=exchange.getRequestURI().getPath();
@@ -127,6 +138,38 @@ final class RpcPeer implements BindableService,AutoCloseable {
             reply(exchange,200,state());
         }catch(Exception unavailable){try{reply(exchange,503,"{}");}catch(Exception ignored){exchange.close();}}
     }
+    static String managedToken(String raw){
+        // Closed one-field JSON: no escapes, duplicates, unknown keys or whitespace variants.
+        String prefix="{\"provider_token\":\"",suffix="\"}";
+        if(!raw.startsWith(prefix)||!raw.endsWith(suffix)||raw.length()>12288)throw DriverSettings.refused();
+        String token=raw.substring(prefix.length(),raw.length()-suffix.length());
+        if(!token.matches("[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+"))throw DriverSettings.refused();
+        return token;
+    }
+    private void managedSession(String providerToken)throws Exception{
+        var expected=enrollment;requireManaged(expected!=null&&managedStarted.compareAndSet(false,true));
+        try(var primary=RpcChannels.open(settings.coreTransport(),RpcEndpoint.parse(settings.get("AUTH_BACKEND_TARGET")));
+            var secondary=RpcChannels.open(settings.coreTransport(),RpcEndpoint.parse(settings.get("AUTH_SECONDARY_TARGET")))){
+            var a=AuthRpcGrpc.newBlockingStub(primary.channel());
+            var b=AuthRpcGrpc.newBlockingStub(secondary.channel());
+            var bank=RpcCalls.withContext(RpcCalls.bounded(a,Duration.ofSeconds(4)),null,null,"Bearer "+providerToken).exchangeSso(com.arman.bank.rpc.auth.v1.Empty.getDefaultInstance());
+            requireManaged(bank.hasSession()&&bank.getSession().hasAccessToken()&&bank.getSession().getAccessToken().matches("[A-Za-z0-9_-]{43}"));
+            String bearer="Bearer "+bank.getSession().getAccessToken();
+            var identity=RpcCalls.withContext(RpcCalls.bounded(b,Duration.ofSeconds(4)),null,null,bearer).validateSession(com.arman.bank.rpc.auth.v1.Empty.getDefaultInstance());
+            requireManaged(identity.hasIdentity()&&identity.getIdentity().hasId());
+            String owner=identity.getIdentity().getId();java.util.UUID.fromString(owner);
+            var contact=RpcCalls.bounded(a,Duration.ofSeconds(4)).getSmsContact(SmsContactRequest.newBuilder().setTargetIdentityId(owner).build());
+            requireManaged(contact.hasContact()&&contact.getContact().hasIdentityId()&&contact.getContact().getIdentityId().equals(owner)
+                &&contact.getContact().hasPhoneNumber()&&contact.getContact().getPhoneNumber().equals(expected.phone())
+                &&contact.getContact().hasPhoneVerified()&&contact.getContact().getPhoneVerified()
+                &&contact.getContact().hasContactVersion()&&contact.getContact().getContactVersion()>0);
+            var logout=RpcCalls.withContext(RpcCalls.bounded(b,Duration.ofSeconds(4)),null,null,bearer).logout(com.arman.bank.rpc.auth.v1.Empty.getDefaultInstance());
+            requireManaged(logout.hasSuccess());
+            var denied=RpcCalls.withContext(RpcCalls.bounded(a,Duration.ofSeconds(4)),null,null,bearer).validateSession(com.arman.bank.rpc.auth.v1.Empty.getDefaultInstance());
+            requireManaged(denied.hasRejection()&&denied.getRejection().hasCode()&&denied.getRejection().getCode()==RejectionCode.INVALID_CREDENTIALS);
+        }
+    }
+    private static void requireManaged(boolean value){if(!value)throw DriverSettings.refused();}
     private String state(){
         var out=new StringBuilder("{\"captured_enrollment\":").append(enrollment!=null).append(",\"captured_session\":").append(session!=null)
             .append(",\"enrollment_probes\":").append(enrollmentProbes.get()).append(",\"session_probes\":").append(sessionProbes.get()).append(",\"methods\":{");

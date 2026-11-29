@@ -18,7 +18,7 @@ ROOT = HERE.parents[2]
 SPEC = importlib.util.spec_from_file_location('production_synthetic_bundle', ROOT / 'scripts/production-provider-fixture-environment.py')
 B = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(B)
-ROLES = ('auth-backend', 'sso-service', 'auth-service', 'rpc-probe', 'edge')
+ROLES = ('auth-backend', 'auth-secondary', 'sso-service', 'auth-service', 'rpc-probe', 'edge')
 BUILT = ('SSO', 'AUTH', 'USER', 'GATEWAY', 'SMS', 'CONTROLLER', 'DRIVER')
 
 
@@ -95,6 +95,9 @@ def material(receipt):
     auth, provider = env['auth.env'], env['sso.env']
     auth.update(tls('auth-backend'))
     auth.update(INTERNAL_GRPC_ENABLED='true', INTERNAL_RPC_TRANSPORT='http')
+    secondary = dict(auth)
+    secondary.update(tls('auth-secondary'), AUTH_REPLICA_ROLE='secondary')
+    env['auth-secondary.env'] = secondary
     # The historical provider factories remain unregistered; its two direct RPC positives stay pending.
     resolve = fresh()
     auth['SSO_LOGIN_PROOF_RESOLVE_KEY'] = resolve
@@ -107,7 +110,7 @@ def material(receipt):
     control = fresh()
     status = provider['AUTH_TO_SSO_STATUS_KEY']
     peer = dict(tls('auth-service'), mode='peer', INTERNAL_GRPC_ENABLED='true', INTERNAL_RPC_TRANSPORT='grpc',
-        SSO_TARGET='sso-service:9090', AUTH_BACKEND_TARGET='auth-backend:9090', CONTROL_KEY=control, AUTH_TO_SSO_STATUS_KEY=status)
+        SSO_TARGET='sso-service:9090', AUTH_BACKEND_TARGET='auth-backend:9090', AUTH_SECONDARY_TARGET='auth-secondary:9090', INTERNAL_AUTH_KEY=auth['INTERNAL_AUTH_KEY'], CONTROL_KEY=control, AUTH_TO_SSO_STATUS_KEY=status)
     for key in ('SSO_VERIFICATION_BRIDGE_KEY', 'SSO_LOGIN_PROOF_WRITE_KEY', 'SSO_CODE_INTENT_LOOKUP_KEY', 'SSO_LOGIN_PROOF_CONFIRM_KEY'):
         peer[key] = provider[key]
     peer['SSO_LOGIN_PROOF_RESOLVE_KEY'] = resolve
@@ -126,8 +129,8 @@ def material(receipt):
         'source_archive_sha256': receipt['source_archive_sha256'], 'images': images,
         'built_sources': {role: value['source_sha256'] for role, value in receipts.items()},
         'environments': {name: name.lower().replace('_', '-') + '.env' for name in
-            ('AUTH_DB', 'USER_DB', 'SSO_DB', 'SSO', 'USER', 'SMS', 'AUTH', 'GATEWAY', 'CONTROLLER', 'DRIVER')},
-        'inject': {'sso-service': injected('sso-service'), 'user-service': {}, 'auth-backend': injected('auth-backend'),
+            ('AUTH_DB', 'USER_DB', 'SSO_DB', 'SSO', 'USER', 'SMS', 'AUTH', 'AUTH_SECONDARY', 'GATEWAY', 'CONTROLLER', 'DRIVER')},
+        'inject': {'sso-service': injected('sso-service'), 'user-service': {}, 'auth-backend': injected('auth-backend'), 'auth-secondary': injected('auth-secondary'),
             'auth-service': injected('auth-service', **{'peer.properties': 'peer.properties'}),
             'rpc-probe': injected('rpc-probe', **{'probe.properties': 'probe.properties'}), 'app-gateway': {},
             'production-controller': {}, 'acceptance-edge': {'Caddyfile': 'Caddyfile', 'server.crt': 'edge.crt', 'server.key': 'edge.key'},
