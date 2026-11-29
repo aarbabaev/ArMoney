@@ -4,6 +4,9 @@ import copy
 import importlib.util
 import json
 import os
+import re
+import shutil
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -15,6 +18,56 @@ spec=importlib.util.spec_from_file_location('replica_builder',ROOT/'scripts/prep
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 
 class ReplicaBuilder(unittest.TestCase):
+    def test_selected_inputs_require_independent_status_key_and_honor_defaults(self):
+        required=set()
+        for name in m.SELECTED_COMPOSE:required.update(re.findall(r'\$\{([A-Z][A-Z0-9_]*):\?',(ROOT/name).read_text()))
+        self.assertIn('AUTH_TO_SSO_STATUS_KEY',required)
+        env={key:'synthetic-'+key for key in required}
+        m.selected_required_inputs(env)
+        for missing in ('AUTH_TO_SSO_STATUS_KEY','RPC_TLS_DIR','INTERNAL_AUTH_KEY'):
+            bad=dict(env);bad.pop(missing)
+            with self.assertRaises(RuntimeError):m.selected_required_inputs(bad)
+        tree=ast.parse((ROOT/'scripts/prepare-replica-process.py').read_text())
+        function=next(node for node in tree.body if isinstance(node,ast.FunctionDef) and node.name=='prepare_model')
+        env_node=next(node.value for node in ast.walk(function) if isinstance(node,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='env' for t in node.targets))
+        calls={key.value:ast.unparse(value) for key,value in zip(env_node.keys,env_node.values)}
+        self.assertEqual(calls['AUTH_TO_SSO_STATUS_KEY'],'secrets.token_urlsafe(40)')
+        self.assertNotIn('PAIR',calls['AUTH_TO_SSO_STATUS_KEY'])
+
+    @unittest.skipUnless(shutil.which('docker'),'Docker Compose CLI needed; config-only, no daemon')
+    def test_actual_compose_config_reproduces_missing_key_then_accepts_synthetic_input(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory=Path(temp);envfile=directory/'synthetic.env'
+            required=set()
+            for name in m.SELECTED_COMPOSE:required.update(re.findall(r'\$\{([A-Z][A-Z0-9_]*):\?',(ROOT/name).read_text()))
+            values={key:'synthetic-config-'+key for key in required};values['RPC_TLS_DIR']=str(directory/'rpc')
+            args=[shutil.which('docker'),'compose','--project-name','replica-config-offline','--env-file',str(envfile)]
+            for name in m.SELECTED_COMPOSE:args+=['-f',str(ROOT/name)]
+            args+=['config','--quiet']
+            env={key:value for key,value in os.environ.items() if key in ('PATH','Path','SystemRoot','SYSTEMROOT','COMSPEC','PATHEXT','TEMP','TMP','PROGRAMFILES','ProgramFiles')}
+            env['DOCKER_CONFIG']=str(directory/'docker-config')
+            envfile.write_text(''.join(key+'='+value+'\n' for key,value in values.items() if key!='AUTH_TO_SSO_STATUS_KEY'))
+            failed=subprocess.run(args,cwd=ROOT,env=env,capture_output=True,text=True,timeout=30)
+            self.assertNotEqual(failed.returncode,0)
+            self.assertIn('AUTH_TO_SSO_STATUS_KEY',failed.stderr)
+            envfile.write_text(''.join(key+'='+value+'\n' for key,value in values.items()))
+            passed=subprocess.run(args,cwd=ROOT,env=env,capture_output=True,text=True,timeout=30)
+            self.assertEqual(passed.returncode,0,'Synthetic config render rejected; raw diagnostics withheld')
+            self.assertFalse(passed.stdout)
+
+    def test_private_render_diagnostics_are_closed_preserve_step_exit_without_arguments(self):
+        m.private_step('RESOLVE_SELECTED')
+        with patch.object(m.subprocess,'run',return_value=SimpleNamespace(returncode=17,stdout='private-json',stderr='private-secret')):
+            with self.assertRaises(subprocess.CalledProcessError) as failure:m.checked_command(['docker','private-path','private-secret'])
+        diagnostic=m.private_failure(failure.exception)
+        self.assertEqual(diagnostic,{'step':'RESOLVE_SELECTED','exception_type':'CalledProcessError','operation':'DOCKER','exit_code':17})
+        self.assertNotIn('private-',json.dumps(diagnostic))
+        saved=dict(diagnostic)
+        m.private_step('EXTEND_QUOTA')
+        with patch.object(m.subprocess,'run',return_value=SimpleNamespace(returncode=99,stdout='',stderr='private-cleanup')):
+            with self.assertRaises(subprocess.CalledProcessError):m.checked_command(['docker','cleanup'])
+        self.assertEqual(saved['exit_code'],17)
+        with self.assertRaises(RuntimeError):m.private_step('ARBITRARY_PRIVATE_TEXT')
     def test_manual_guard_requires_actual_inner_workspace_and_no_host_context(self):
         root=Path('/work/synthetic');env={'CI':'true','ARMONEY_DISPOSABLE_CI':'true','ARMONEY_REPLICA_ACCEPTANCE_ISOLATED':'true','DOCKER_HOST':m.HOST,'GITHUB_WORKSPACE':'/work/synthetic','REPLICA_PROCESS_EXPECTED_ARCHIVE_SHA256':'a'*64}
         original=Path.resolve
