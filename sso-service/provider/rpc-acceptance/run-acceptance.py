@@ -174,6 +174,14 @@ def manual_guard(source):
     spec.loader.exec_module(module)
     return module.admit(path, os.environ, ROOT, source)
 
+class CommandFailure(Exception):
+    """Finite command facts only; never command text or captured private output."""
+    def __init__(self, code=None, timeout=False, output_overflow=False, incomplete_stream=False):
+        super().__init__('Bounded subprocess failed')
+        self.metadata = {'exit_code': code, 'timeout': timeout, 'output_overflow': output_overflow,
+                         'incomplete_stream': incomplete_stream}
+
+
 class Runner:
     def __init__(self, manifest, directory, manual=None):
         self.data, self.directory = manifest, directory
@@ -232,6 +240,10 @@ class Runner:
             thread.start()
         try:
             code = process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            code = process.wait(timeout=10)
+            raise CommandFailure(code, timeout=True, output_overflow=overflow.is_set()) from None
         except BaseException:
             process.kill()
             process.wait(timeout=10)
@@ -239,7 +251,8 @@ class Runner:
         finally:
             for thread in threads:
                 thread.join(timeout=2)
-        require(code == 0 and not overflow.is_set() and not any(thread.is_alive() for thread in threads))
+        if code != 0 or overflow.is_set() or any(thread.is_alive() for thread in threads):
+            raise CommandFailure(code, output_overflow=overflow.is_set(), incomplete_stream=any(thread.is_alive() for thread in threads))
         return bytes(buffers[0])
 
     def cid(self, service):

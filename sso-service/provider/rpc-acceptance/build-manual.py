@@ -27,6 +27,31 @@ M = module('sso_manual_guard', 'manual-custody.py')
 MAINS = {'AUTH': 'auth-service', 'USER': 'user-service', 'GATEWAY': 'app-gateway', 'SMS': 'sms-sandbox'}
 FAMILIES = ('Main', 'Controller', 'Delivery', 'Evidence', 'Policy', 'Transport')
 phase = 'admission'
+role = 'NONE'
+operation = 'admission'
+report = None
+result = {'execution_kind': 'manual-owned-dind', 'github_ci_green': False, 'status': 'pending', 'cleanup_verified': False}
+
+
+def checkpoint(next_phase, next_role, next_operation):
+    global phase, role, operation
+    phase, role, operation = next_phase, next_role, next_operation
+    result.update(phase=phase, role=role, operation=operation)
+    if report is not None:
+        report.write_text(json.dumps(result, separators=(',', ':')))
+        report.chmod(0o600)
+
+
+def failed(error):
+    # Never serialize exception messages, subprocess arguments, output or environment.
+    metadata = error.metadata if isinstance(error, R.CommandFailure) else {}
+    safe = {key: metadata[key] for key in ('exit_code', 'timeout', 'output_overflow', 'incomplete_stream') if key in metadata}
+    safe['exception_class'] = type(error).__name__ if type(error).__module__ in ('builtins', R.__name__) else 'OtherException'
+    result.update(status='not_verified', phase=phase, role=role, operation=operation, failure=safe)
+    if report is not None:
+        report.write_text(json.dumps(result, separators=(',', ':')))
+        report.chmod(0o600)
+    return result
 
 
 def need(value):
@@ -62,33 +87,37 @@ def check_source(expected):
 
 
 def run():
-    global phase
+    global phase, report, result
+    output = Path('/artifacts/sso-proof')
+    need(not output.is_symlink() and not Path('/artifacts').is_symlink())
+    output.mkdir(mode=0o700, parents=True, exist_ok=True)
+    report = output / 'build-progress.json'
+    need(not report.exists())
+    checkpoint('admission', 'NONE', 'admission')
     source = R.current_source()
     custody = M.admit(M.FILE, os.environ, ROOT, source, initial=True)
     revision, archive = source
+    result.update(source_revision=revision, source_archive_sha256=archive)
     scaffold = {'source_revision': revision, 'source_archive_sha256': archive, 'images': {}, 'environments': {}}
     executor = R.Runner(scaffold, Path('/work'), custody)
     command = executor.call
     plan = json.loads((HERE / 'image-plan.json').read_bytes())
     pins = dict(plan['external_images'])
     pins['JRE'] = plan['root_main_runtime_base']
-    for reference in pins.values():
+    for pin, reference in pins.items():
+        checkpoint('dependencies', 'NONE', 'inspect_dependency')
         inspect(command, reference)
-    phase = 'artifacts'
-    tasks = [':' + name + ':installDist' for name in MAINS.values()] + [':auth-service:compileTestJava']
-    command(['bash', './gradlew', '--no-daemon', '--console=plain', '--max-workers=1', *tasks], timeout=3600)
+    for artifact_role, name in MAINS.items():
+        checkpoint('artifacts', artifact_role, 'gradle_distribution')
+        command(['bash', './gradlew', '--no-daemon', '--console=plain', '--max-workers=1', ':' + name + ':installDist'], timeout=3600)
+    checkpoint('artifacts', 'CONTROLLER', 'gradle_controller_classes')
+    command(['bash', './gradlew', '--no-daemon', '--console=plain', '--max-workers=1', ':auth-service:compileTestJava'], timeout=3600)
+    checkpoint('artifacts', 'DRIVER', 'gradle_driver')
     command(['bash', './gradlew', '-p', 'sso-service/provider/rpc-acceptance', '--no-daemon', '--console=plain', '--max-workers=1', 'check', 'installDist'], timeout=1200)
     check_source(source)
-    output = Path('/artifacts/sso-proof')
-    need(not output.is_symlink() and not Path('/artifacts').is_symlink())
-    output.mkdir(mode=0o700, parents=True, exist_ok=True)
-    report = output / (revision + '-' + custody['project'].removeprefix('armoney-sso-proof-') + '.json')
-    need(not report.exists())
-    result = {'execution_kind': 'manual-owned-dind', 'github_ci_green': False, 'source_revision': revision,
-        'source_archive_sha256': archive, 'project': custody['acceptance_project'], 'inner_daemon_id': custody['inner_daemon_id'],
-        'phase': 'images', 'status': 'pending', 'cleanup_verified': False}
-    report.write_text(json.dumps(result, separators=(',', ':')))
-    report.chmod(0o600)
+    result.update(source_revision=revision, source_archive_sha256=archive, project=custody['acceptance_project'],
+                  inner_daemon_id=custody['inner_daemon_id'])
+    checkpoint('images', 'NONE', 'prepare_images')
     with tempfile.TemporaryDirectory(prefix='armoney-sso-build-', dir='/work') as temporary:
         directory = Path(temporary)
         need(not directory.is_relative_to(ROOT))
@@ -96,6 +125,7 @@ def run():
         images = {}
         labels = ['--label', 'io.armoney.source.revision=' + revision, '--label', 'io.armoney.source.sha256=' + archive]
         def build(role, context, dockerfile=None, offline=True):
+            checkpoint('images', role, 'source_admission')
             check_source(source)
             M.admit(M.FILE, os.environ, ROOT, source)
             tag = 'armoney-sso-manual/' + role.lower() + ':' + custody['project'].removeprefix('armoney-sso-proof-')
@@ -104,10 +134,13 @@ def run():
                 args += ['--network=none']
             if dockerfile is not None:
                 args += ['--file', str(dockerfile)]
+            checkpoint('images', role, 'docker_build')
             command([*args, str(context)], timeout=1800)
+            checkpoint('images', role, 'inspect_built_image')
             images[role] = inspect(command, tag, revision, archive)
         phase = 'main_images'
         for role, name in MAINS.items():
+            checkpoint('images', role, 'prepare_context')
             context = directory / role
             context.mkdir(mode=0o700)
             distribution = ROOT / name / 'build/install' / name
@@ -121,7 +154,7 @@ def run():
                 'ENV JAVA_TOOL_OPTIONS="-Djava.security.properties=/opt/service/java-security.properties"\n'
                 'USER 1000:1000\nENTRYPOINT ["/opt/service/bin/start-service"]\n')
             build(role, context)
-        phase = 'controller_image'
+        checkpoint('images', 'CONTROLLER', 'prepare_context')
         context = directory / 'CONTROLLER'
         classes = context / 'classes/com/arman/bank/authservice/infrastructure'
         classes.mkdir(mode=0o700, parents=True)
@@ -156,7 +189,7 @@ def run():
         receipt_path.chmod(0o600)
         result.update(phase='acceptance', images=images)
         report.write_text(json.dumps(result, separators=(',', ':')))
-        phase = 'acceptance'
+        checkpoint('acceptance', 'NONE', 'run_acceptance')
         distribution = HERE / 'build/install/armoney-sso-rpc-acceptance'
         raw = command(['bash', 'scripts/run-sso-rpc-acceptance.sh', str(receipt_path), str(distribution)], timeout=1800)
         rows = []
@@ -183,7 +216,8 @@ def run():
 if __name__ == '__main__':
     try:
         run()
-    except Exception:
-        print(json.dumps({'execution_kind': 'manual-owned-dind', 'status': 'not_verified', 'phase': phase,
+    except Exception as error:
+        failed(error)
+        print(json.dumps({'execution_kind': 'manual-owned-dind', 'status': 'not_verified', 'phase': phase, 'role': role, 'operation': operation, 'failure': result.get('failure', {}),
             'github_ci_green': False}, separators=(',', ':')))
         raise SystemExit(1)

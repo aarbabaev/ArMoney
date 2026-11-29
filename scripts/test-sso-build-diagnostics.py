@@ -1,0 +1,58 @@
+"""Actual bounded subprocess diagnostics; no Docker, network or builds."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location('sso_build', ROOT / 'sso-service/provider/rpc-acceptance/build-manual.py')
+B = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(B)
+R = B.R
+
+class DiagnosticsTests(unittest.TestCase):
+    def runner(self):
+        value = R.Runner.__new__(R.Runner)
+        value.manual = None
+        value.environment = dict(os.environ)
+        return value
+
+    def test_nonzero_exit_retains_only_finite_metadata(self):
+        with self.assertRaises(R.CommandFailure) as error:
+            self.runner().call([sys.executable, '-c', "import sys;print('PRIVATE_SENTINEL');sys.exit(7)"])
+        self.assertEqual(error.exception.metadata['exit_code'], 7)
+        self.assertNotIn('PRIVATE_SENTINEL', str(error.exception))
+
+    def test_timeout_is_distinct(self):
+        with self.assertRaises(R.CommandFailure) as error:
+            self.runner().call([sys.executable, '-c', 'import time;time.sleep(10)'], timeout=0.05)
+        self.assertTrue(error.exception.metadata['timeout'])
+
+    def test_output_overflow_keeps_original_limit(self):
+        with self.assertRaises(R.CommandFailure) as error:
+            self.runner().call([sys.executable, '-c', "import sys;sys.stdout.write('x'*140000)"])
+        self.assertTrue(error.exception.metadata['output_overflow'])
+        self.assertFalse(error.exception.metadata['timeout'])
+
+    def test_checkpoint_and_terminal_failure_replace_pending_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            B.report = Path(directory) / 'report.json'
+            B.result = {'status':'pending', 'github_ci_green':False}
+            B.checkpoint('images','SSO','docker_build')
+            self.assertEqual(json.loads(B.report.read_text())['role'], 'SSO')
+            B.failed(R.CommandFailure(9, output_overflow=True))
+            value = json.loads(B.report.read_text())
+            self.assertEqual(value['status'], 'not_verified')
+            self.assertEqual(value['operation'], 'docker_build')
+            self.assertEqual(value['failure']['exit_code'],9)
+            self.assertTrue(value['failure']['output_overflow'])
+            B.failed(ValueError('PRIVATE_SENTINEL'))
+            self.assertNotIn('PRIVATE_SENTINEL', B.report.read_text())
+            self.assertEqual(json.loads(B.report.read_text())['failure'], {'exception_class':'ValueError'})
+            B.report = None
+
+if __name__ == '__main__':
+    unittest.main()
