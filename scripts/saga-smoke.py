@@ -798,6 +798,10 @@ class SagaSmoke:
             payment, _ = self.submit(owner, command)
             pid = canonical(payment['id'])
             need(payment['status'] == 'PENDING')
+            # Admission commits an outbox, not a broker publication. Keep its
+            # relays alive until the original command has actually been ACKed.
+            # Ledger is still stopped, so no result can complete the payment.
+            self.eventually(lambda: self.sql('payment-db', "SELECT published_at IS NOT NULL FROM payment_message_outbox WHERE payment_id='" + pid + "' AND message_type='PostTransfer';"), lambda value: value == 't')
             self.change('stop', ('payment-a', 'payment-b'))
         finally:
             self.change('start', ('ledger-a', 'ledger-b'))
@@ -1020,6 +1024,29 @@ def self_test():
                                 approved - {next(n for n in approved if n.endswith('/SagaAcceptanceOwnership.class'))}):
                     with archive(classes) as bad, self.assertRaises(Failed):
                         validate_fixture_archive(bad, role)
+        def test_delayed_result_publishes_before_stopping_payment_relays(self):
+            smoke = SagaSmoke.__new__(SagaSmoke)
+            smoke.report = {'full_boundary_matrix': {}}
+            pid, owner = str(uuid.uuid4()), str(uuid.uuid4())
+            smoke.scenario_pair = lambda *args: (owner, {})
+            smoke.submit = lambda *args: ({'id': pid, 'status': 'PENDING'}, None)
+            events = []
+            smoke.change = lambda action, names: events.append((action, names))
+            def sql(database, query):
+                if 'published_at IS NOT NULL' in query:
+                    events.append(('command-published', pid))
+                    return 't'
+                return 'PENDING' if 'SELECT status' in query else 't'
+            smoke.sql = sql
+            smoke.eventually = lambda action, accept, **kwargs: self.assertTrue(accept(action()))
+            smoke.terminal = lambda *args: {'status': 'COMPLETED'}
+            smoke.caught_up = lambda *args: None
+            smoke.assert_payment = lambda *args: None
+            smoke.delayed_result()
+            self.assertLess(events.index(('command-published', pid)),
+                            events.index(('stop', ('payment-a', 'payment-b'))))
+            self.assertLess(events.index(('stop', ('ledger-a', 'ledger-b'))),
+                            events.index(('command-published', pid)))
         def test_percentiles_and_uuid_bounds(self):
             self.assertEqual(percentile(list(range(1, 101)), .95), 95)
             self.assertEqual(percentile(list(range(1, 101)), .99), 99)

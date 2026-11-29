@@ -10,6 +10,29 @@ must not close #33 or establish deployment readiness.
 
 ## Isolation and root-job contract
 
+The Kafka CI job invokes `scripts/run-saga-ci.sh` after the existing isolated
+daemon check and Kafka transport/restore acceptance. The entrypoint requires a
+clean exact checkout, builds the normal distributions and excluded fixture JARs,
+and packages only those distributions with pinned JRE tooling. PostgreSQL, curl,
+JRE and network-fault tooling use explicit approved repository digests, inspected
+before adoption. Markers, packaging contexts and reports remain outside the
+checkout. Sanitized reports are retained under `/artifacts/saga-ci/`; this source
+wiring does not assert that a full run has passed. Payment, Ledger and shared
+runtime production changes select the Kafka acceptance job.
+
+The entrypoint has a two-hour outer acceptance timeout with sixty seconds for
+graceful guarded cleanup before forced termination. Timeout or cancellation
+always fails and records `cleanup_verified=false`; custody metadata is retained
+before execution so interrupted runs remain diagnosable. A forcibly terminated
+process can leave owned disposable resources for diagnosis. Never use blanket resource deletion
+to bypass inventory checks. The isolated CI controller removes its own daemon
+and workspace after the job; the persistent user daemon is never its target.
+
+The delayed-result case waits for the original command's broker publication
+before stopping Payment handlers. It establishes delayed result consumption and
+eventual reconciliation, but does not independently prove an observed concurrent
+event-versus-lookup race. That remains a separate acceptance gap.
+
 Only the root-owned disposable GitHub DinD job executes this financial fixture.
 The script requires `CI=true`, `ARMONEY_DISPOSABLE_CI=true`, the exact checked-out
 `GITHUB_WORKSPACE` under `/work`, no local Compose overrides or `.env`, and

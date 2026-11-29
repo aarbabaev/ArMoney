@@ -14,9 +14,9 @@ LINKS = {
     'app-gateway': ('bank_smoke', 'sso', 'assistant_smoke'),
     'auth-service': ('bank_smoke', 'sso', 'web', 'android'),
     'user-service': ('bank_smoke', 'sharding', 'sso'),
-    'wallet-service': ('bank_smoke',), 'payment-service': ('bank_smoke',),
-    'ledger-service': ('bank_smoke', 'replication'), 'sms-sandbox': ('sms',),
-    'platform-runtime': ('bank_smoke', 'sharding', 'replication', 'sso', 'assistant_smoke'),
+    'wallet-service': ('bank_smoke',), 'payment-service': ('bank_smoke', 'kafka'),
+    'ledger-service': ('bank_smoke', 'replication', 'kafka'), 'sms-sandbox': ('sms',),
+    'platform-runtime': ('bank_smoke', 'sharding', 'replication', 'sso', 'assistant_smoke', 'kafka'),
 }
 SMOKES = {
     'smoke.py': ('bank_smoke',), 'auth-smoke.py': ('bank_smoke',),
