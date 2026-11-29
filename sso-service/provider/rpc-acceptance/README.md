@@ -18,12 +18,12 @@ unverified; the final checkpoint below records the exact evidence boundaries.
 source build inputs. Root supplies a non-secret build receipt with exactly:
 
 ```json
-{"version":1,"source_revision":"<Git HEAD, 40 lowercase hex>","source_archive_sha256":"<SHA256 of git archive --format=tar HEAD, 64 lowercase hex>","roles":{"SSO":{"id":"sha256:<64 hex>","source_sha256":"<64 hex>"},"AUTH":{"id":"sha256:<64 hex>","source_sha256":"<64 hex>"},"USER":{"id":"sha256:<64 hex>","source_sha256":"<64 hex>"},"GATEWAY":{"id":"sha256:<64 hex>","source_sha256":"<64 hex>"},"SMS":{"id":"sha256:<64 hex>","source_sha256":"<64 hex>"},"CONTROLLER":{"id":"sha256:<64 hex>","source_sha256":"<64 hex>"},"DRIVER":{"id":"sha256:<64 hex>","source_sha256":"<64 hex>"}}}
+{"version":1,"source_revision":"<Git HEAD, 40 lowercase hex>","source_archive_sha256":"<SHA256 of git -c core.autocrlf=false -c core.eol=lf archive --format=tar HEAD, 64 lowercase hex>","roles":{"SSO":{"id":"sha256:<64 hex>","source_sha256":"<64 hex>"},"AUTH":{"id":"sha256:<64 hex>","source_sha256":"<64 hex>"},"USER":{"id":"sha256:<64 hex>","source_sha256":"<64 hex>"},"GATEWAY":{"id":"sha256:<64 hex>","source_sha256":"<64 hex>"},"SMS":{"id":"sha256:<64 hex>","source_sha256":"<64 hex>"},"CONTROLLER":{"id":"sha256:<64 hex>","source_sha256":"<64 hex>"},"DRIVER":{"id":"sha256:<64 hex>","source_sha256":"<64 hex>"}}}
 ```
 
 These are actual immutable root build outputs, not invented IDs. All seven role
 `source_sha256` values must equal the one `source_archive_sha256`. Its exact
-definition is SHA256 of `git archive --format=tar HEAD`, covering the tracked
+definition is SHA256 of `git -c core.autocrlf=false -c core.eol=lf archive --format=tar HEAD`, covering the tracked
 source at that commit and no generated, private or untracked files. The generator
 and runner require a clean worktree, record the exact 40-character HEAD, stream
 that archive themselves, and compare both revision and hash before Docker
