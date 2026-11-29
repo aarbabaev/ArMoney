@@ -569,6 +569,28 @@ class RuntimeFailureDiagnosticsTests(unittest.TestCase):
         self.assertNotIn('PRIVATE_SENTINEL',repr(result));self.assertNotIn('private.invalid',repr(result))
         with self.assertRaises(R.Refused):R.provider_failure_markers(b'x'*131073)
 
+    def test_safe_startup_marker_matches_production_enums_without_retaining_other_text(self):
+        import re
+        production=(ROOT/'sso-service/provider/src/main/java/com/arman/bank/sso/SsoRpcResources.java').read_text()
+        for name,allowed in (('StartupStage',R.PROVIDER_STARTUP_STAGES),('StartupFailureClass',R.PROVIDER_STARTUP_CLASSES)):
+            values=re.search('enum '+name+r'\s*\{([^}]+)\}',production).group(1)
+            self.assertEqual(set(re.findall('[A-Z][A-Z_]+',values)),allowed)
+        result=R.provider_failure_markers(b'PRIVATE_SENTINEL ARMONEY_SSO_RPC_STARTUP stage=MODEL_PREPARE class=CONTEXT_NOT_ACTIVE https://private.invalid')
+        self.assertEqual(result['provider_startup_stage'],'MODEL_PREPARE')
+        self.assertEqual(result['provider_startup_class'],'CONTEXT_NOT_ACTIVE')
+        self.assertEqual(result['provider_log_status'],'classified');self.assertNotIn('PRIVATE_SENTINEL',repr(result))
+        raw=json.dumps(dict(result,phase='sso_rpc_acceptance',status='not_verified')).encode()+b'\n'
+        retained=R.sanitized_child_receipts([raw,b''])[0]
+        self.assertEqual(retained['provider_startup_stage'],'MODEL_PREPARE')
+        self.assertEqual(retained['provider_startup_class'],'CONTEXT_NOT_ACTIVE')
+
+    def test_unknown_startup_markers_are_never_copied_into_diagnostics(self):
+        for marker in (b'ARMONEY_SSO_RPC_STARTUP stage=PRIVATE_SENTINEL class=IO',
+                       b'ARMONEY_SSO_RPC_STARTUP stage=SERVER_OPEN class=PRIVATE_SENTINEL'):
+            result=R.provider_failure_markers(marker)
+            self.assertNotIn('provider_startup_stage',result);self.assertNotIn('provider_startup_class',result)
+            self.assertNotIn('PRIVATE_SENTINEL',repr(result))
+
     def test_dependency_snapshot_and_provider_stderr_are_read_before_cleanup_without_raw_retention(self):
         runner=self.runner();runner.cid=Mock(return_value='a'*64)
         rows=[{'project':runner.project,'service':'sso-service','state':'exited','exit_code':1,'oom_killed':False,'health':'none'},

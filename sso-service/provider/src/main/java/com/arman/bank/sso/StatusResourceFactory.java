@@ -26,7 +26,11 @@ public final class StatusResourceFactory implements RealmResourceProviderFactory
     synchronized void start(KeycloakSessionFactory factory){
         if(closed||rpc!=null||settings==null||!settings.transport().enabled()&&!settings.hasClient())return;
         try{rpc=SsoRpcResources.start(settings,factory);}
-        catch(Exception failure){throw new IllegalStateException("SSO private observation startup unavailable");}
+        catch(Exception failure){throw startupUnavailable(failure);}
+    }
+    static RuntimeException startupUnavailable(Exception failure){
+        if(failure instanceof SsoRpcResources.StartupException safe)return safe;
+        return new IllegalStateException("SSO private observation startup unavailable");
     }
     synchronized boolean rpcReady(){return !closed&&settings!=null&&(!settings.transport().enabled()&&!settings.hasClient()||rpc!=null&&rpc.ready());}
     synchronized SsoRpcResources resources(){if(closed||rpc==null)throw new IllegalStateException("SSO RPC resources unavailable");return rpc;}

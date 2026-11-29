@@ -50,12 +50,21 @@ PROVIDER_EXCEPTION_CLASSES=('IllegalStateException','IllegalArgumentException','
     'ClassNotFoundException','LinkageError','UnsatisfiedLinkError','SSLException','SSLHandshakeException',
     'SQLException','PSQLException','FlywayException','BindException','ConnectException','UnknownHostException')
 
+PROVIDER_STARTUP_STAGES={'ACTIVE_ORIGIN_VALIDATE','OUTBOUND_CHANNEL_OPEN','MODEL_PREPARE','WORKER_POOL','SERVER_OPEN'}
+PROVIDER_STARTUP_CLASSES={'ILLEGAL_ARGUMENT','ILLEGAL_STATE','NULL_POINTER','UNSUPPORTED_OPERATION','REJECTED_EXECUTION',
+    'CONTEXT_NOT_ACTIVE','SECURITY','IO','MODEL','PERSISTENCE','UNKNOWN'}
+
 def provider_failure_markers(raw):
     require(type(raw) is bytes and len(raw)<=131072)
     errors=[name for name,literal in PROVIDER_ERROR_MARKERS.items() if literal in raw]
     classes=[name for name in PROVIDER_EXCEPTION_CLASSES if re.search(rb'(?<![A-Za-z0-9_$])'+name.encode('ascii')+rb'(?![A-Za-z0-9_$])',raw)]
-    return {'provider_log_status':'classified' if errors or classes else 'no_known_marker',
+    out={'provider_log_status':'classified' if errors or classes else 'no_known_marker',
         'provider_error_ids':errors,'provider_exception_classes':classes}
+    for stage,kind in re.findall(rb'ARMONEY_SSO_RPC_STARTUP stage=([A-Z_]+) class=([A-Z_]+)(?![A-Z_])',raw):
+        stage=stage.decode('ascii');kind=kind.decode('ascii')
+        if stage in PROVIDER_STARTUP_STAGES and kind in PROVIDER_STARTUP_CLASSES:
+            out.update(provider_log_status='classified',provider_startup_stage=stage,provider_startup_class=kind)
+    return out
 
 def closed_dependency_states(value):
     if type(value) is not dict:return {}
@@ -398,6 +407,8 @@ def sanitized_child_receipts(buffers):
         dependencies=closed_dependency_states(value.get('dependency_states'))
         if dependencies:row['dependency_states']=dependencies
         if value.get('provider_log_status') in ('classified','no_known_marker','unavailable'):row['provider_log_status']=value['provider_log_status']
+        if value.get('provider_startup_stage') in tuple(PROVIDER_STARTUP_STAGES) and value.get('provider_startup_class') in tuple(PROVIDER_STARTUP_CLASSES):
+            row['provider_startup_stage']=value['provider_startup_stage'];row['provider_startup_class']=value['provider_startup_class']
         for field,allowed in (('provider_error_ids',PROVIDER_ERROR_MARKERS),('provider_exception_classes',PROVIDER_EXCEPTION_CLASSES)):
             items=value.get(field)
             if type(items) is list and len(items)<=len(allowed) and all(type(item) is str and item in allowed for item in items):row[field]=items

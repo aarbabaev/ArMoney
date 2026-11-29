@@ -13,6 +13,37 @@ import java.util.concurrent.*;
 
 /** Factory-owned optional listener and client. No global business credential is ever read. */
 final class SsoRpcResources implements AutoCloseable {
+    enum StartupStage { ACTIVE_ORIGIN_VALIDATE,OUTBOUND_CHANNEL_OPEN,MODEL_PREPARE,WORKER_POOL,SERVER_OPEN }
+    enum StartupFailureClass { ILLEGAL_ARGUMENT,ILLEGAL_STATE,NULL_POINTER,UNSUPPORTED_OPERATION,REJECTED_EXECUTION,
+        CONTEXT_NOT_ACTIVE,SECURITY,IO,MODEL,PERSISTENCE,UNKNOWN }
+    /** This exception deliberately cannot retain a cause, suppressed values or a stack trace. */
+    static final class StartupException extends RuntimeException {
+        private final StartupStage stage;
+        private final StartupFailureClass failureClass;
+        StartupException(StartupStage stage,StartupFailureClass failureClass){
+            super("ARMONEY_SSO_RPC_STARTUP stage="+java.util.Objects.requireNonNull(stage).name()+
+                " class="+java.util.Objects.requireNonNull(failureClass).name(),null,false,false);
+            this.stage=stage;this.failureClass=failureClass;
+        }
+        StartupStage stage(){return stage;}
+        StartupFailureClass failureClass(){return failureClass;}
+    }
+    static StartupException startupFailure(StartupStage stage,Throwable failure){
+        // Inspect type only. Do not consult message, cause, suppressed exceptions or toString.
+        StartupFailureClass type;
+        if(failure instanceof IllegalArgumentException)type=StartupFailureClass.ILLEGAL_ARGUMENT;
+        else if(failure instanceof NullPointerException)type=StartupFailureClass.NULL_POINTER;
+        else if(failure instanceof UnsupportedOperationException)type=StartupFailureClass.UNSUPPORTED_OPERATION;
+        else if(failure instanceof java.util.concurrent.RejectedExecutionException)type=StartupFailureClass.REJECTED_EXECUTION;
+        else if(failure instanceof SecurityException)type=StartupFailureClass.SECURITY;
+        else if(failure instanceof java.io.IOException)type=StartupFailureClass.IO;
+        else if(failure!=null&&failure.getClass().getName().equals("jakarta.enterprise.context.ContextNotActiveException"))type=StartupFailureClass.CONTEXT_NOT_ACTIVE;
+        else if(failure!=null&&failure.getClass().getName().equals("org.keycloak.models.ModelException"))type=StartupFailureClass.MODEL;
+        else if(failure!=null&&failure.getClass().getName().equals("jakarta.persistence.PersistenceException"))type=StartupFailureClass.PERSISTENCE;
+        else if(failure instanceof IllegalStateException)type=StartupFailureClass.ILLEGAL_STATE;
+        else type=StartupFailureClass.UNKNOWN;
+        return new StartupException(stage,type);
+    }
     record Settings(RpcConfiguration transport,String issuer,String statusKey,String bindingKey,boolean enrollment,boolean codeSession,
                     Map<String,String> outbound){
         Settings(RpcConfiguration transport,String issuer,String statusKey,String bindingKey,boolean enrollment,boolean codeSession){
@@ -90,25 +121,34 @@ final class SsoRpcResources implements AutoCloseable {
     static SsoRpcResources start(Settings settings,KeycloakSessionFactory factory)throws java.io.IOException{
         if(!settings.transport().enabled()&&!settings.hasClient())throw new IllegalStateException("SSO RPC disabled");
         ExecutorService workers=null;RpcServerHost server=null;RpcChannels channel=null;AuthSsoRpcClient client=null;
+        StartupStage stage=StartupStage.ACTIVE_ORIGIN_VALIDATE;
         try{
             if(settings.hasClient()){
                 validateActiveOrigin(settings,factory);
+                stage=StartupStage.OUTBOUND_CHANNEL_OPEN;
                 channel=RpcChannels.openPurpose(settings.transport(),RpcEndpoint.parse(settings.outbound().get("AUTH_PRIMARY_GRPC_TARGET")),clientPolicies(settings));
                 client=new AuthSsoRpcClient(channel.channel());
             }
             final RpcChannels ownedChannel=channel;
             if(settings.transport().enabled()){
+                stage=StartupStage.MODEL_PREPARE;
                 KeycloakModelUtils.runJobInTransaction(factory,session->SsoObservationRpc.prepare(session,settings.issuer()));
+                stage=StartupStage.WORKER_POOL;
                 var pool=new ThreadPoolExecutor(4,4,0,TimeUnit.SECONDS,new ArrayBlockingQueue<>(16),r->{
                     var thread=new Thread(r,"sso-private-observation");thread.setDaemon(true);return thread;},new ThreadPoolExecutor.AbortPolicy());workers=pool;
                 var policy=RpcMethodPolicy.purpose("x-armoney-auth-status-key",Map.of("auth",List.of(settings.statusKey())),12288,12288,Duration.ofSeconds(4));
                 Map<String,RpcMethodPolicy> policies=new HashMap<>();
                 for(String method:List.of("ObserveEnrollment","ObserveCodeSession","ObserveMigrationReadiness"))policies.put(SsoObservationsRpcGrpc.SERVICE_NAME+"/"+method,policy);
                 policies.put(HealthGrpc.getCheckMethod().getFullMethodName(),policy);
+                stage=StartupStage.SERVER_OPEN;
                 server=RpcServerHost.start(settings.transport(),()->!pool.isShutdown()&&channelReady(ownedChannel)&&modelReady(factory,settings.issuer()),List.of(new SsoObservationRpc(factory,pool,settings)),policies);
             }
             return new SsoRpcResources(settings,workers,server,channel,client);
-        }catch(RuntimeException|java.io.IOException failure){if(client!=null)client.close();if(server!=null)server.close();if(workers!=null)workers.shutdownNow();if(channel!=null)channel.close();throw new java.io.IOException("SSO RPC startup unavailable");}
+        }catch(RuntimeException|java.io.IOException failure){
+            var safe=startupFailure(stage,failure);
+            try{if(client!=null)client.close();if(server!=null)server.close();if(workers!=null)workers.shutdownNow();if(channel!=null)channel.close();}
+            finally{throw safe;}
+        }
     }
     private static void validateActiveOrigin(Settings settings,KeycloakSessionFactory factory){
         if(settings.outbound().containsKey("SSO_CODE_INTENT_LOOKUP_KEY")){
