@@ -1,5 +1,6 @@
 """Offline and real loopback STARTTLS protocol checks; no Auth/provider/Docker claims."""
 import importlib.util
+import base64
 from pathlib import Path
 import shutil
 import smtplib
@@ -93,6 +94,35 @@ class ProtocolTests(unittest.TestCase):
             client.close()  # Production sender closes its owned raw socket before transport.close().
             self.await_connection_close(sink)
             self.assertEqual(sink.snapshot(),{'accepted':1,'failed':False})
+    def test_plain_accepts_empty_or_same_identity_authorization_only(self):
+        for identity in ('','synthetic-user'):
+            with self.subTest(identity_empty=not identity),self.sink() as sink:
+                client=self.client(sink.port);client.starttls(context=ssl.create_default_context(cafile=str(self.cert)));client.ehlo()
+                reply=base64.b64encode((identity+'\0synthetic-user\0synthetic-password').encode()).decode('ascii')
+                self.assertEqual(client.docmd('AUTH','PLAIN '+reply)[0],235)
+                self.assertEqual(client.send_message(self.valid_notice()),{});client.close();self.await_connection_close(sink)
+                self.assertEqual(sink.snapshot(),{'accepted':1,'failed':False})
+    def test_plain_rejects_delegated_identity_wrong_authc_and_password(self):
+        for identity,user,password in (('other-identity','synthetic-user','synthetic-password'),
+                ('','other-user','synthetic-password'),('synthetic-user','synthetic-user','wrong-password')):
+            with self.sink() as sink:
+                client=self.client(sink.port);client.starttls(context=ssl.create_default_context(cafile=str(self.cert)));client.ehlo()
+                reply=base64.b64encode((identity+'\0'+user+'\0'+password).encode()).decode('ascii')
+                with self.assertRaises(smtplib.SMTPServerDisconnected):client.docmd('AUTH','PLAIN '+reply)
+                client.close();self.await_connection_close(sink)
+                self.assertEqual(sink.snapshot(),{'accepted':0,'failed':True})
+                diagnostic=sink.diagnostic()
+                self.assertEqual(diagnostic['phase'],'AUTH_PLAIN');self.assertEqual(diagnostic['reason'],'ASSERTION_REJECTED')
+                self.assertLessEqual(len(diagnostic['verbs']),16)
+                self.assertNotIn(reply,repr(diagnostic));self.assertNotIn(password,repr(diagnostic))
+    def test_unknown_verb_retains_no_command_arguments(self):
+        with self.sink() as sink:
+            client=self.client(sink.port)
+            with self.assertRaises(smtplib.SMTPServerDisconnected):client.docmd('PRIVATE_SENTINEL','private-command-argument')
+            client.close();self.await_connection_close(sink)
+            diagnostic=sink.diagnostic()
+            self.assertEqual(diagnostic,{'phase':'COMMAND','reason':'UNKNOWN_COMMAND','verbs':['OTHER']})
+            self.assertNotIn('PRIVATE',repr(diagnostic));self.assertNotIn('private-command',repr(diagnostic))
     def test_eof_before_completed_data_or_during_new_envelope_remains_failure(self):
         for stage in ('AUTH_ONLY','MAIL','RCPT','PARTIAL_DATA','AFTER_GOOD_MAIL'):
             with self.subTest(stage=stage),self.sink() as sink:

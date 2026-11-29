@@ -10,6 +10,21 @@ ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('migration_runner',ROOT/'sso-service/provider/rpc-acceptance/run-acceptance.py')
 R=importlib.util.module_from_spec(spec);spec.loader.exec_module(R)
 class DuplexTests(unittest.TestCase):
+ def test_actual_child_sink_codes_reach_closed_failure_metadata(self):
+  with self.assertRaises(R.CommandFailure) as caught:
+   self.run_child("print('FAIL 10 9 26 0');print('SMTP 6 1 1,3,1,4');sys.stderr.write('PRIVATE_AUTH_BASE64');sys.exit(7)",[],3)
+  value=R.closed_runtime_failure(caught.exception)
+  self.assertEqual(value['smtp_phase'],'AUTH_PLAIN');self.assertEqual(value['smtp_reason'],'ASSERTION_REJECTED')
+  self.assertEqual(value['smtp_verbs'],['EHLO','STARTTLS','EHLO','AUTH']);self.assertEqual(value['exit_code'],7)
+  self.assertNotIn('PRIVATE',repr(value))
+  import json
+  line=json.dumps(dict(value,phase='sso_rpc_acceptance',status='not_verified')).encode()+b'\n'
+  self.assertEqual(R.sanitized_child_receipts([line,b''])[0]['smtp_verbs'],value['smtp_verbs'])
+ def test_sink_codes_reject_unknown_overlong_or_unbound_sequences(self):
+  for frame in (b'SMTP 99 1 1\n',b'SMTP 6 0 1\n',b'SMTP 6 1 99\n',b'SMTP 6 1 01\n',b'SMTP 6 1 '+b'1,'*16+b'1\n',b'SMTP PRIVATE_AUTH\n'):
+   self.assertIsNone(R.parse_smtp_failure(frame))
+  with self.assertRaises(R.CommandFailure):self.run_child("print('SMTP 6 1 1,4');sys.exit(7)",[],2)
+  self.cleanup.assert_called_once()
  def test_actual_notice_witness_failure_propagates_without_private_values(self):
   directory=ROOT/'sso-service/provider/rpc-acceptance'
   script="import importlib.util;from pathlib import Path;root=Path("+repr(str(directory))+");\n"

@@ -402,6 +402,13 @@ CHILD_CLASSES={0:'UNKNOWN',1:'CONTRACT_REJECTED',2:'RUNTIME_ERROR',3:'VALUE_ERRO
 CHILD_ASSERTIONS={0:'UNCLASSIFIED',1:'custody',2:'rpc_control_key',3:'original_fixture_deadline',4:'transport',
     5:'response_bound',6:'controller_status',7:'controller_schema',8:'client_redirect',9:'missing_form',
     10:'contract',11:'historical_response_bound',12:'historical_public_route',13:'migration_custody'}
+SMTP_PHASES=('ACCEPT','GREETING','COMMAND','STARTTLS','AUTH','AUTH_LOGIN','AUTH_PLAIN','MAIL','RCPT','DATA',
+    'MIME_PARSE','PROVIDER_MESSAGE','MIME_HEADERS','MIME_PARTS','MIME_CONTENT','DATA_ACK','QUIT','CLOSE')
+SMTP_REASONS=('NONE','ASSERTION_REJECTED','UNKNOWN_COMMAND','EARLY_EOF','INVALID_LINE','TLS_ERROR','IO_ERROR',
+    'MIME_ERROR','MALFORMED_AUTH','UNEXPECTED_EXCEPTION')
+SMTP_VERBS=('OTHER','EHLO','HELO','STARTTLS','AUTH','MAIL','RCPT','DATA','RSET','QUIT','NOOP')
+
+
 NOTICE_ASSERTION_CODES={21: 'NOTICE_SMTP_PROTOCOL', 22: 'NOTICE_EVIDENCE_SCHEMA', 23: 'NOTICE_EVIDENCE_COUNTS', 24: 'NOTICE_EVIDENCE_BINDING', 25: 'NOTICE_DEADLINE', 26: 'NOTICE_SINK_HEALTHY', 27: 'NOTICE_FIRST_EXCHANGE', 28: 'NOTICE_SESSION_SCHEMA', 29: 'NOTICE_FIRST_DELTA', 30: 'NOTICE_SESSION_VALIDATION', 31: 'NOTICE_STABLE_COUNTS', 32: 'NOTICE_REPLAY_EXCLUSION', 33: 'NOTICE_FAILED_PASSWORD', 34: 'NOTICE_CODE_REUSE', 35: 'NOTICE_REFRESH_PRESENT', 36: 'NOTICE_REFRESH_EXCLUSION', 37: 'NOTICE_LEGACY_LOGIN', 38: 'NOTICE_LEGACY_REGISTER', 39: 'NOTICE_CONCURRENT_EXCHANGE', 40: 'NOTICE_CONCURRENT_DELTA', 41: 'NOTICE_FINAL_SESSION'}
 CHILD_ASSERTIONS.update(NOTICE_ASSERTION_CODES)
 CHILD_HTTP_STATUSES={0,200,201,202,204,302,303,400,401,403,404,409,415,422,429,500,502,503,504}
@@ -419,9 +426,22 @@ def parse_duplex_failure(raw):
         'child_assertion':CHILD_ASSERTIONS[assertion],'child_http_status':status}
 
 
+def parse_smtp_failure(raw):
+    require(type(raw) is bytes and len(raw)<=64)
+    match=re.fullmatch(rb'SMTP ([0-9]{1,2}) ([0-9]) (-|[0-9,]{1,47})\n',raw)
+    if match is None:return None
+    phase,reason=(int(value) for value in match.groups()[:2])
+    if str(phase).encode()!=match[1] or str(reason).encode()!=match[2] or not 0<=phase<len(SMTP_PHASES) or not 0<reason<len(SMTP_REASONS):return None
+    codes=[] if match[3]==b'-' else match[3].split(b',')
+    if len(codes)>16 or any(not code.isdigit() or str(int(code)).encode()!=code or int(code)>=len(SMTP_VERBS) for code in codes):return None
+    return {'smtp_phase':SMTP_PHASES[phase],'smtp_reason':SMTP_REASONS[reason],'smtp_verbs':[SMTP_VERBS[int(code)] for code in codes]}
+
+
 def closed_duplex_failure(value):
     if type(value) is not dict:return {}
     out={}
+    if type(value.get('smtp_phase')) is str and value['smtp_phase'] in SMTP_PHASES and type(value.get('smtp_reason')) is str and value['smtp_reason'] in SMTP_REASONS[1:] and type(value.get('smtp_verbs')) is list and len(value['smtp_verbs'])<=16 and all(type(verb) is str and verb in SMTP_VERBS for verb in value['smtp_verbs']):
+        out.update(smtp_phase=value['smtp_phase'],smtp_reason=value['smtp_reason'],smtp_verbs=list(value['smtp_verbs']))
     for key,allowed in (('child_checkpoint',CHILD_CHECKPOINTS.values()),('child_exception_class',CHILD_CLASSES.values()),('child_assertion',CHILD_ASSERTIONS.values())):
         if type(value.get(key)) is str and value[key] in allowed:out[key]=value[key]
     if type(value.get('child_http_status')) is int and value['child_http_status'] in CHILD_HTTP_STATUSES:out['child_http_status']=value['child_http_status']
@@ -768,6 +788,11 @@ class Runner:
                     if diagnostic is not None:
                         if failures:invalid.set();process.kill();return
                         failures.append(diagnostic);continue
+                    smtp=parse_smtp_failure(raw)
+                    if smtp is not None:
+                        if len(failures)!=1 or failures[0].get('child_assertion')!='NOTICE_SINK_HEALTHY' or 'smtp_phase' in failures[0]:
+                            invalid.set();process.kill();return
+                        failures[0].update(smtp);continue
                     try: signal=raw[:-1].decode('ascii')
                     except UnicodeError: invalid.set();process.kill();return
                     if signal not in allowed:
@@ -804,6 +829,7 @@ class Runner:
             if code is None and (stdout_closed.is_set() or failures):
                 try:code=process.wait(timeout=min(.5,max(.001,deadline-time.monotonic())))
                 except subprocess.TimeoutExpired:pass
+            if code is not None and failures:stdout_closed.wait(timeout=min(.1,max(0,deadline-time.monotonic())))
             error=CommandFailure(code,timeout=timeout or time.monotonic()>=deadline,output_overflow=reason=='STDERR_OVERFLOW',incomplete_stream=reason=='STREAM_FAILURE')
             error.metadata['child_exit_reason']=reason
             if failures:error.metadata.update(failures[0])
@@ -856,6 +882,7 @@ class Runner:
                 try:self.stop_duplex_tools(tools_id)
                 except Exception:tools_failed=True
             if isinstance(original_failure,CommandFailure):
+                if failures:original_failure.metadata.update(closed_duplex_failure(failures[0]))
                 if original_failure.metadata.get('exit_code') is None:original_failure.metadata['exit_code']=process.poll()
                 if forced:original_failure.metadata['child_forced_termination']=True
                 if cleanup_failed:original_failure.metadata['duplex_cleanup_failed']=True

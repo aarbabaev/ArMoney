@@ -90,7 +90,7 @@ class ActiveSmtpSink:
                     elif fields[1].upper()==b'PLAIN':
                         if len(fields)==2:send('334');raw=base64.b64decode(line(),validate=True)
                         else:raw=base64.b64decode(fields[2],validate=True)
-                        pieces=raw.split(b'\0');require(len(pieces)==3 and pieces[0]==b'' and pieces[1]==self.username.encode() and pieces[2]==self.password.encode())
+                        pieces=raw.split(b'\0');require(len(pieces)==3 and pieces[0] in (b'',self.username.encode()) and pieces[1]==self.username.encode() and pieces[2]==self.password.encode())
                     else:raise RuntimeError('login_notice_witness_rejected')
                     authenticated=True;send('235 Authentication successful')
                 elif verb==b'MAIL':require(secure and authenticated and not envelope);envelope=True;send('250 Sender accepted')

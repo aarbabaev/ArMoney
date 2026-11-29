@@ -16,6 +16,16 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 HOST='sandbox.smtp.mailtrap.io'
+SMTP_PHASES=('ACCEPT','GREETING','COMMAND','STARTTLS','AUTH','AUTH_LOGIN','AUTH_PLAIN','MAIL','RCPT','DATA',
+    'MIME_PARSE','PROVIDER_MESSAGE','MIME_HEADERS','MIME_PARTS','MIME_CONTENT','DATA_ACK','QUIT','CLOSE')
+SMTP_REASONS=('NONE','ASSERTION_REJECTED','UNKNOWN_COMMAND','EARLY_EOF','INVALID_LINE','TLS_ERROR','IO_ERROR',
+    'MIME_ERROR','MALFORMED_AUTH','UNEXPECTED_EXCEPTION')
+SMTP_VERBS=('OTHER','EHLO','HELO','STARTTLS','AUTH','MAIL','RCPT','DATA','RSET','QUIT','NOOP')
+
+class SinkRejected(RuntimeError):
+    def __init__(self,reason):
+        if reason not in SMTP_REASONS:raise ValueError('smtp_reason_rejected') from None
+        self.reason=reason;super().__init__('SMTP fixture rejected')
 
 
 NOTICE_ASSERTIONS={1:'NOTICE_SMTP_PROTOCOL',2:'NOTICE_EVIDENCE_SCHEMA',3:'NOTICE_EVIDENCE_COUNTS',4:'NOTICE_EVIDENCE_BINDING',
@@ -25,9 +35,10 @@ NOTICE_ASSERTIONS={1:'NOTICE_SMTP_PROTOCOL',2:'NOTICE_EVIDENCE_SCHEMA',3:'NOTICE
     18:'NOTICE_LEGACY_REGISTER',19:'NOTICE_CONCURRENT_EXCHANGE',20:'NOTICE_CONCURRENT_DELTA',21:'NOTICE_FINAL_SESSION'}
 
 class NoticeRejected(RuntimeError):
-    def __init__(self,code):
+    def __init__(self,code,smtp=None):
         if type(code) is not int or code not in NOTICE_ASSERTIONS:raise ValueError('notice_assertion_code_rejected') from None
         self.code=code
+        self.smtp=smtp
         super().__init__('Login notice assertion rejected')
 
 def require(value,code=1):
@@ -50,6 +61,7 @@ class SmtpSink:
         self.context.load_cert_chain(certificate,private_key)
         self.username=username;self.password=password;self.recipient=recipient;self.deadline=deadline
         self.messages=[];self.failed=False;self.closed=False;self.active=None;self.lock=threading.Lock()
+        self.smtp_phase='ACCEPT';self.smtp_verbs=[];self.smtp_failure=None
         self.server=socket.socket();self.server.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
         self.server.bind((bind,port));self.server.listen(4);self.server.settimeout(.25)
         self.port=self.server.getsockname()[1]
@@ -59,16 +71,32 @@ class SmtpSink:
     def __repr__(self):return 'PrivateLoginNoticeSmtpSink[redacted]'
     def snapshot(self):
         with self.lock:return {'accepted':len(self.messages),'failed':self.failed}
+    def diagnostic(self):
+        with self.lock:
+            value=self.smtp_failure or {'phase':'ACCEPT','reason':'NONE','verbs':[]}
+            return dict(value,verbs=list(value['verbs']))
+    def phase(self,value):
+        if value not in SMTP_PHASES:raise ValueError('smtp_phase_rejected') from None
+        self.smtp_phase=value
     def _serve(self):
         while not self.closed and time.monotonic()<self.deadline:
             try:
                 connection,_=self.server.accept();self.active=connection
+                self.phase('ACCEPT');self.smtp_verbs=[]
                 connection.settimeout(min(5,max(.1,self.deadline-time.monotonic())))
                 self._conversation(connection)
             except socket.timeout:continue
-            except Exception:
+            except Exception as error:
                 if not self.closed:
-                    with self.lock:self.failed=True
+                    reason='UNEXPECTED_EXCEPTION'
+                    if type(error) is SinkRejected:reason=error.reason
+                    elif type(error) is NoticeRejected:reason='ASSERTION_REJECTED'
+                    elif isinstance(error,ssl.SSLError):reason='TLS_ERROR'
+                    elif isinstance(error,OSError):reason='IO_ERROR'
+                    elif isinstance(error,(ValueError,UnicodeError)):reason='MALFORMED_AUTH' if self.smtp_phase.startswith('AUTH') else 'MIME_ERROR'
+                    with self.lock:
+                        self.failed=True
+                        if self.smtp_failure is None:self.smtp_failure={'phase':self.smtp_phase,'reason':reason,'verbs':list(self.smtp_verbs)}
             finally:
                 if self.active is not None:self.active.close();self.active=None
     def _conversation(self,connection):
@@ -77,67 +105,83 @@ class SmtpSink:
         def line(allow_eof=False):
             value=stream.readline(8193)
             if value==b'' and allow_eof:return None
-            require(0<len(value)<=8192 and value.endswith(b'\r\n'));return value[:-2]
+            if not value:raise SinkRejected('EARLY_EOF') from None
+            if len(value)>8192 or not value.endswith(b'\r\n'):raise SinkRejected('INVALID_LINE') from None
+            return value[:-2]
+        self.phase('GREETING')
         send('220 private fixture ESMTP')
         try:
             for _ in range(40):
                 require(time.monotonic()<self.deadline)
+                self.phase('COMMAND')
                 command=line(secure and authenticated and completed_transaction and not envelope)
                 if command is None:return
                 verb=command.split(b' ',1)[0].upper()
+                label=next((value for value in SMTP_VERBS if value.encode('ascii')==verb),'OTHER')
+                self.smtp_verbs=(self.smtp_verbs+[label])[-16:]
                 if verb in (b'EHLO',b'HELO'):
                     send('250-private fixture');send('250 AUTH LOGIN PLAIN' if secure else '250 STARTTLS')
                 elif command.upper()==b'STARTTLS':
+                    self.phase('STARTTLS')
                     require(not secure);send('220 Ready for TLS');stream.close()
                     connection=self.context.wrap_socket(connection,server_side=True);self.active=connection
                     stream=connection.makefile('rwb',buffering=0);secure=True
                 elif verb==b'AUTH':
+                    self.phase('AUTH')
                     require(secure and not authenticated)
                     fields=command.split(b' ')
                     if fields[1].upper()==b'LOGIN':
+                        self.phase('AUTH_LOGIN')
                         if len(fields)==2:send('334 VXNlcm5hbWU6');user=base64.b64decode(line(),validate=True)
                         else:user=base64.b64decode(fields[2],validate=True)
                         send('334 UGFzc3dvcmQ6');password=base64.b64decode(line(),validate=True)
                         require(user==self.username.encode() and password==self.password.encode())
                     elif fields[1].upper()==b'PLAIN':
+                        self.phase('AUTH_PLAIN')
                         if len(fields)==2:send('334');raw=base64.b64decode(line(),validate=True)
                         else:raw=base64.b64decode(fields[2],validate=True)
-                        pieces=raw.split(b'\0');require(len(pieces)==3 and pieces[0]==b'' and pieces[1]==self.username.encode() and pieces[2]==self.password.encode())
-                    else:raise RuntimeError('login_notice_witness_rejected')
+                        pieces=raw.split(b'\0');require(len(pieces)==3 and pieces[0] in (b'',self.username.encode()) and pieces[1]==self.username.encode() and pieces[2]==self.password.encode())
+                    else:raise SinkRejected('MALFORMED_AUTH') from None
                     authenticated=True;send('235 Authentication successful')
-                elif verb==b'MAIL':require(secure and authenticated and not envelope);completed_transaction=False;envelope=True;send('250 Sender accepted')
+                elif verb==b'MAIL':self.phase('MAIL');require(secure and authenticated and not envelope);completed_transaction=False;envelope=True;send('250 Sender accepted')
                 elif verb==b'RCPT':
+                    self.phase('RCPT')
                     require(envelope and not recipient)
                     address=command[8:].decode('ascii')
                     require(address=='<'+self.recipient+'>' or
                         (self.provider_recipient is not None and address=='<'+self.provider_recipient+'>'))
                     recipient=address[1:-1];send('250 Recipient accepted')
                 elif verb==b'DATA':
+                    self.phase('DATA')
                     require(recipient);send('354 End with dot');chunks=[];size=0
                     while True:
                         raw=line()
                         if raw==b'.':break
                         raw=raw[1:] if raw.startswith(b'..') else raw;size+=len(raw)+2;require(size<=65536);chunks.append(raw)
-                    message=BytesParser(policy=policy.default).parsebytes(b'\r\n'.join(chunks)+b'\r\n')
+                    self.phase('MIME_PARSE');message=BytesParser(policy=policy.default).parsebytes(b'\r\n'.join(chunks)+b'\r\n')
                     if recipient==self.provider_recipient:
+                        self.phase('PROVIDER_MESSAGE')
                         require(message.get_all('To')==[self.provider_recipient] and not message.get_all('Cc') and not message.get_all('Bcc'))
                         require(self.provider_accepted<4)
                         # The trusted callback validates exact fixture issuer/action URL before ACK.
                         self.provider_mailbox(message);self.provider_accepted+=1
-                        send('250 Message accepted');envelope=False;recipient=False;completed_transaction=True;continue
+                        self.phase('DATA_ACK');send('250 Message accepted');envelope=False;recipient=False;completed_transaction=True;continue
+                    self.phase('MIME_HEADERS')
                     require(message['To']==self.recipient and message.is_multipart())
                     require(message['Subject']=='ArMoney successful sign-in')
+                    self.phase('MIME_PARTS')
                     text=message.get_body(preferencelist=('plain',));html=message.get_body(preferencelist=('html',))
                     require(text is not None and html is not None)
+                    self.phase('MIME_CONTENT')
                     plain=text.get_content();markup=html.get_content()
                     require('ArMoney' in plain and 'ArMoney' in markup and '(UTC)' in plain)
                     stamp=re.search(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d+)?Z',plain)
                     require(stamp is not None and stamp.group(0) in markup and self.password not in plain and self.password not in markup)
                     with self.lock:require(len(self.messages)<64);self.messages.append(True)
-                    send('250 Message accepted');envelope=False;recipient=False;completed_transaction=True
+                    self.phase('DATA_ACK');send('250 Message accepted');envelope=False;recipient=False;completed_transaction=True
                 elif verb==b'RSET':envelope=False;recipient=False;send('250 Reset')
-                elif verb==b'QUIT':send('221 Goodbye');return
-                else:raise RuntimeError('login_notice_witness_rejected')
+                elif verb==b'QUIT':self.phase('QUIT');send('221 Goodbye');return
+                else:raise SinkRejected('UNKNOWN_COMMAND') from None
         finally:stream.close()
     def close(self):
         self.closed=True;self.server.close()
@@ -166,7 +210,8 @@ def execute(core, wire, ports, sink, deadline):
     def exchange(token):return wire.request(wire.data['gateway_origin']+'/v1/auth/sso',document={'access_token':token})
     def settle():
         while True:
-            state=snapshot();require(not sink.snapshot()['failed'],6)
+            state=snapshot()
+            if sink.snapshot()['failed']:raise NoticeRejected(6,sink.diagnostic()) from None
             if state['pending_count']==0:return state
             bounded();time.sleep(.1)
     before=settle();accepted=sink.snapshot()['accepted']

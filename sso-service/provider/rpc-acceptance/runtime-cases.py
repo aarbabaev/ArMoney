@@ -24,6 +24,13 @@ CHILD_CLASSES={0:'UNKNOWN',1:'CONTRACT_REJECTED',2:'RUNTIME_ERROR',3:'VALUE_ERRO
 CHILD_ASSERTIONS={0:'UNCLASSIFIED',1:'custody',2:'rpc_control_key',3:'original_fixture_deadline',4:'transport',
     5:'response_bound',6:'controller_status',7:'controller_schema',8:'client_redirect',9:'missing_form',
     10:'contract',11:'historical_response_bound',12:'historical_public_route',13:'migration_custody'}
+SMTP_PHASES=('ACCEPT','GREETING','COMMAND','STARTTLS','AUTH','AUTH_LOGIN','AUTH_PLAIN','MAIL','RCPT','DATA',
+    'MIME_PARSE','PROVIDER_MESSAGE','MIME_HEADERS','MIME_PARTS','MIME_CONTENT','DATA_ACK','QUIT','CLOSE')
+SMTP_REASONS=('NONE','ASSERTION_REJECTED','UNKNOWN_COMMAND','EARLY_EOF','INVALID_LINE','TLS_ERROR','IO_ERROR',
+    'MIME_ERROR','MALFORMED_AUTH','UNEXPECTED_EXCEPTION')
+SMTP_VERBS=('OTHER','EHLO','HELO','STARTTLS','AUTH','MAIL','RCPT','DATA','RSET','QUIT','NOOP')
+
+
 NOTICE_ASSERTION_CODES={21: 'NOTICE_SMTP_PROTOCOL', 22: 'NOTICE_EVIDENCE_SCHEMA', 23: 'NOTICE_EVIDENCE_COUNTS', 24: 'NOTICE_EVIDENCE_BINDING', 25: 'NOTICE_DEADLINE', 26: 'NOTICE_SINK_HEALTHY', 27: 'NOTICE_FIRST_EXCHANGE', 28: 'NOTICE_SESSION_SCHEMA', 29: 'NOTICE_FIRST_DELTA', 30: 'NOTICE_SESSION_VALIDATION', 31: 'NOTICE_STABLE_COUNTS', 32: 'NOTICE_REPLAY_EXCLUSION', 33: 'NOTICE_FAILED_PASSWORD', 34: 'NOTICE_CODE_REUSE', 35: 'NOTICE_REFRESH_PRESENT', 36: 'NOTICE_REFRESH_EXCLUSION', 37: 'NOTICE_LEGACY_LOGIN', 38: 'NOTICE_LEGACY_REGISTER', 39: 'NOTICE_CONCURRENT_EXCHANGE', 40: 'NOTICE_CONCURRENT_DELTA', 41: 'NOTICE_FINAL_SESSION'}
 CHILD_ASSERTIONS.update(NOTICE_ASSERTION_CODES)
 CHILD_HTTP_STATUSES={0,200,201,202,204,302,303,400,401,403,404,409,415,422,429,500,502,503,504}
@@ -47,7 +54,12 @@ def failure_frame(error):
         kind=7 if getattr(reason,'verify_code',None)==92 else 8
     if type(error) is C.Rejected and type(error.args) is tuple and len(error.args)==1 and type(error.args[0]) is str:
         assertion=next((code for code,label in CHILD_ASSERTIONS.items() if error.args[0]==label),0)
-    return ('FAIL %d %d %d %d\n'%(child_checkpoint,kind,assertion,child_http_status)).encode('ascii')
+    frame=('FAIL %d %d %d %d\n'%(child_checkpoint,kind,assertion,child_http_status)).encode('ascii')
+    smtp=error.smtp if kind==9 and assertion==26 else None
+    if type(smtp) is dict and set(smtp)=={'phase','reason','verbs'} and type(smtp['phase']) is str and smtp['phase'] in SMTP_PHASES and type(smtp['reason']) is str and smtp['reason'] in SMTP_REASONS[1:] and type(smtp['verbs']) is list and len(smtp['verbs'])<=16 and all(type(verb) is str and verb in SMTP_VERBS for verb in smtp['verbs']):
+        verbs=','.join(str(SMTP_VERBS.index(verb)) for verb in smtp['verbs']) or '-'
+        frame+=('SMTP %d %d %s\n'%(SMTP_PHASES.index(smtp['phase']),SMTP_REASONS.index(smtp['reason']),verbs)).encode('ascii')
+    return frame
 
 
 def control(key, path, method='GET'):

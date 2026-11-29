@@ -17,6 +17,13 @@ class PortsTests(unittest.TestCase):
    with self.assertRaises(notice.NoticeRejected) as caught:notice.evidence({'PRIVATE_SENTINEL':'private contact'})
    self.assertEqual(R.failure_frame(caught.exception),b'FAIL 10 9 22 0\n')
   for code,label in notice.NOTICE_ASSERTIONS.items():self.assertEqual(R.NOTICE_ASSERTION_CODES[20+code],label)
+ def test_sink_diagnostic_is_a_second_closed_integer_frame(self):
+  spec=importlib.util.spec_from_file_location('coded_notice_sink',ROOT/'sso-service/provider/rpc-acceptance/login-notice-witness.py')
+  notice=importlib.util.module_from_spec(spec);spec.loader.exec_module(notice);R.checkpoint(10)
+  diagnostic={'phase':'AUTH_PLAIN','reason':'ASSERTION_REJECTED','verbs':['EHLO','STARTTLS','EHLO','AUTH']}
+  with patch.object(R,'notice_rejection_type',notice.NoticeRejected):
+   self.assertEqual(R.failure_frame(notice.NoticeRejected(6,diagnostic)),b'FAIL 10 9 26 0\nSMTP 6 1 1,3,1,4\n')
+  for name in ('SMTP_PHASES','SMTP_REASONS','SMTP_VERBS'):self.assertEqual(getattr(R,name),getattr(notice,name))
  def test_closed_failure_frame_never_formats_private_exception_text(self):
   class PrivateFailure(Exception):
    def __str__(self):raise AssertionError('private exception must not be formatted')
@@ -59,7 +66,7 @@ class PortsTests(unittest.TestCase):
  def test_parent_and_child_closed_code_tables_match_exactly(self):
   spec=importlib.util.spec_from_file_location('duplex_parent_tables',ROOT/'sso-service/provider/rpc-acceptance/run-acceptance.py')
   parent=importlib.util.module_from_spec(spec);spec.loader.exec_module(parent)
-  for name in ('CHILD_CHECKPOINTS','CHILD_CLASSES','CHILD_ASSERTIONS','CHILD_HTTP_STATUSES'):
+  for name in ('CHILD_CHECKPOINTS','CHILD_CLASSES','CHILD_ASSERTIONS','CHILD_HTTP_STATUSES','SMTP_PHASES','SMTP_REASONS','SMTP_VERBS'):
    self.assertEqual(getattr(R,name),getattr(parent,name))
  def test_stock_verification_ports_never_write_verified_flag(self):
   from types import SimpleNamespace
