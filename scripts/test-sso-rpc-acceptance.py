@@ -1,5 +1,8 @@
 """Offline ownership/manifest regressions. Never calls Docker or network services."""
 import contextlib
+import ast
+import inspect
+import textwrap
 import importlib.util
 import io
 import tarfile
@@ -112,6 +115,8 @@ class ManifestTests(unittest.TestCase):
             runner.call = image_read
             runner.wait_for_injection()
             override = json.loads((root / 'runtime-entrypoints.json').read_bytes())
+            self.assertEqual(set(override['services']),set(R.SERVICES)-{'tools'})
+            self.assertNotIn('sms-sandbox',override['services'])
             original = override['services']['auth-backend']['entrypoint']
             self.assertIn('$$@', original[2])
             self.assertIn('$$i', original[2])
@@ -255,6 +260,51 @@ class KeycloakImporterTests(unittest.TestCase):
         self.assertNotIn('PRIVATE_SENTINEL',repr(arguments));self.assertIn('PATH=/__no_external_commands',R.KEYCLOAK_IMPORT)
         for values in ({'other':b'x'},{'key.p12':b'x'*16385},{'ready':'notbytes'}):
             with self.assertRaises(R.Refused):R.keycloak_payload(values)
+
+
+class InjectionDiagnosticsTests(unittest.TestCase):
+    def test_actual_failed_process_retains_only_closed_service_operation_and_category(self):
+        import sys
+        runner=R.Runner.__new__(R.Runner);runner.manual=None;runner.environment=dict(os.environ)
+        runner.injection_operation('auth-backend','tar_import')
+        with self.assertRaises(R.CommandFailure) as caught:
+            runner.call([sys.executable,'-c',"import sys;sys.stderr.write('PRIVATE_SENTINEL permission denied');sys.exit(7)"])
+        detail=R.closed_runtime_failure(caught.exception)
+        self.assertEqual(detail['service'],'auth-backend');self.assertEqual(detail['operation'],'tar_import')
+        self.assertEqual(detail['exit_code'],7);self.assertEqual(detail['stderr_category'],'permission_denied')
+        self.assertNotIn('PRIVATE_SENTINEL',json.dumps(detail))
+        raw=json.dumps(dict(detail,phase='sso_rpc_acceptance',status='not_verified',checkpoint='inject',private='PRIVATE_SENTINEL')).encode()
+        parsed=R.sanitized_child_receipts([raw,b''])
+        self.assertEqual(parsed[0]['service'],'auth-backend');self.assertEqual(parsed[0]['exit_code'],7)
+        self.assertNotIn('PRIVATE_SENTINEL',json.dumps(parsed))
+    def test_all_literal_release_targets_have_manifest_injection_membership(self):
+        tree=ast.parse(textwrap.dedent(inspect.getsource(R.Runner.execute)))
+        count=0
+        for node in ast.walk(tree):
+            if not isinstance(node,ast.For) or not isinstance(node.iter,ast.Tuple):continue
+            releases=[part for part in ast.walk(node) if isinstance(part,ast.Call) and isinstance(part.func,ast.Attribute) and part.func.attr=='release']
+            if releases:
+                targets={part.value for part in node.iter.elts if isinstance(part,ast.Constant)}
+                self.assertTrue(targets<=set(R.SERVICES));self.assertNotIn('sms-sandbox',targets);count+=1
+        self.assertGreaterEqual(count,2)
+        source=inspect.getsource(R.Runner.execute)
+        self.assertIn("self.ready('http://sms-sandbox:8080/health/ready')",source)
+    def test_tools_lifetime_and_duplex_share_original_900_second_cap(self):
+        compose=(ROOT/'compose.sso-rpc-acceptance.yaml').read_text()
+        self.assertIn("command: ['import time; time.sleep(900)']",compose)
+        self.assertIn('rpc-acceptance: {aliases: [sandbox.smtp.mailtrap.io]}',compose)
+        source=inspect.getsource(R.Runner.execute)
+        self.assertLess(source.index('self.tools_deadline=time.monotonic()+900'),source.index("self.injection_operation('NONE','start_waiting_services')"))
+        self.assertIn('self.peer_deadline=min(self.tools_deadline,time.monotonic()+900)',source)
+
+    def test_source_read_failure_keeps_fixed_module_item_and_no_filename(self):
+        runner=R.Runner.__new__(R.Runner)
+        with self.assertRaises(FileNotFoundError) as caught:
+            runner.source(Path('/missing/private-sentinel.py'),'migration-witness.py')
+        detail=R.closed_runtime_failure(caught.exception,runner.current_operation)
+        self.assertEqual((detail['service'],detail['operation'],detail['item']),('tools','source_read','migration_witness'))
+        self.assertNotIn('private-sentinel',json.dumps(detail))
+
 
 
 class BeforeIoTests(unittest.TestCase):

@@ -108,8 +108,10 @@ services:
     <<: *process
     image: ${RPC_ACCEPTANCE_PYTHON_IMAGE:?Supply pinned disposable Python image}
     environment: {CI: "true", ARMONEY_DISPOSABLE_CI: "true"}
+    networks:
+      rpc-acceptance: {aliases: [sandbox.smtp.mailtrap.io]}
     user: "1000:1000"
     entrypoint: [python, -B, -c]
-    command: ['import time; time.sleep(600)']
+    command: ['import time; time.sleep(900)']
 networks:
   rpc-acceptance: {internal: true}

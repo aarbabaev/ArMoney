@@ -242,11 +242,45 @@ def manual_guard(source):
     spec.loader.exec_module(module)
     return module.admit(path, os.environ, ROOT, source)
 
+INJECT_OPERATIONS={'payload_validate','source_read','target_admission','tar_import','builtin_import','start_waiting_services'}
+INJECT_ITEMS={'configuration','ready','provisioner','production_core','concurrency','runtime_cases','migration_prefinal','migration_complete','migration_witness'}
+STDERR_CATEGORIES={'permission_denied','readonly_filesystem','executable_missing','container_not_running','container_missing','invalid_archive','unclassified'}
+
+
+def command_stderr_category(buffers):
+    text=bytes(buffers[1]).lower()
+    patterns=(('permission_denied',(b'permission denied',b'operation not permitted')),
+        ('readonly_filesystem',(b'read-only file system',b'rootfs is marked read-only')),
+        ('executable_missing',(b'executable file not found',b'tar: not found',b'command not found')),
+        ('container_not_running',(b'is not running',)),('container_missing',(b'no such container',)),
+        ('invalid_archive',(b'invalid tar',b'invalid magic',b'short read')))
+    return next((category for category,markers in patterns if any(marker in text for marker in markers)),'unclassified')
+
+
+def closed_runtime_failure(error, current=None):
+    metadata=error.metadata if isinstance(error,CommandFailure) else {}
+    out={}
+    for key in ('timeout','output_overflow','incomplete_stream'):
+        if type(metadata.get(key)) is bool:out[key]=metadata[key]
+    if type(metadata.get('exit_code')) is int and -65536<=metadata['exit_code']<=65535:out['exit_code']=metadata['exit_code']
+    if metadata.get('stderr_category') in STDERR_CATEGORIES:out['stderr_category']=metadata['stderr_category']
+    if isinstance(error,Refused):out['category']='guard_rejected'
+    elif isinstance(error,CommandFailure):out['category']='CommandFailure'
+    elif type(error).__name__ in ('FileNotFoundError','PermissionError','OSError','KeyError','ValueError'):out['category']=type(error).__name__
+    else:out['category']='OtherException'
+    detail=metadata.get('injection',current)
+    if type(detail) is dict:
+        if detail.get('service') in (*SERVICES,'NONE'):out['service']=detail['service']
+        if detail.get('operation') in INJECT_OPERATIONS:out['operation']=detail['operation']
+        if detail.get('item') in INJECT_ITEMS:out['item']=detail['item']
+    return out
+
+
 def sanitized_child_receipts(buffers):
     phases={'rpc_acceptance_wrapper','synthetic_rpc_bundle','sso_rpc_acceptance'}
     checkpoints={'admission','bundle_directory','generation','acceptance','cleanup','material','bundle_write','driver_distribution','pki','source_custody',
         'custody','images','augmentation','create','inject','provision','runtime','probe','authority_budgets'}
-    categories={'command_failed','cleanup_failed','ValueError','OSError','KeyError','TimeoutExpired','FileNotFoundError','PermissionError','OtherException'}
+    categories={'command_failed','cleanup_failed','ValueError','OSError','KeyError','TimeoutExpired','FileNotFoundError','PermissionError','OtherException','guard_rejected','CommandFailure'}
     records=[]
     for line in bytes(buffers[0]).splitlines():
         if len(line)>8192:continue
@@ -256,6 +290,13 @@ def sanitized_child_receipts(buffers):
         row={'phase':value['phase'],'status':value['status']}
         if type(value.get('checkpoint')) is str and value['checkpoint'] in checkpoints:row['checkpoint']=value['checkpoint']
         if type(value.get('category')) is str and value['category'] in categories:row['category']=value['category']
+        if type(value.get('service')) is str and value['service'] in (*SERVICES,'NONE'):row['service']=value['service']
+        if type(value.get('operation')) is str and value['operation'] in INJECT_OPERATIONS:row['operation']=value['operation']
+        if type(value.get('item')) is str and value['item'] in INJECT_ITEMS:row['item']=value['item']
+        if type(value.get('stderr_category')) is str and value['stderr_category'] in STDERR_CATEGORIES:row['stderr_category']=value['stderr_category']
+        if type(value.get('exit_code')) is int and -65536<=value['exit_code']<=65535:row['exit_code']=value['exit_code']
+        for key in ('timeout','output_overflow','incomplete_stream'):
+            if type(value.get(key)) is bool:row[key]=value[key]
         records.append(row)
     return records[-8:]
 
@@ -321,6 +362,7 @@ class Runner:
         self.created = False
         self.cases = []
         self.phase = 'images'
+        self.current_operation=None
 
     def call(self, arguments, timeout=60, payload=None, build_diagnostics=False, child_diagnostics=False):
         if self.manual is not None:
@@ -364,7 +406,10 @@ class Runner:
         except subprocess.TimeoutExpired:
             process.kill()
             code = process.wait(timeout=10)
-            raise CommandFailure(code, timeout=True, output_overflow=overflow.is_set()) from None
+            failure=CommandFailure(code, timeout=True, output_overflow=overflow.is_set())
+            failure.metadata['stderr_category']=command_stderr_category(buffers)
+            if getattr(self,'current_operation',None) is not None:failure.metadata['injection']=dict(self.current_operation)
+            raise failure from None
         except BaseException:
             process.kill()
             process.wait(timeout=10)
@@ -374,6 +419,8 @@ class Runner:
                 thread.join(timeout=2)
         if code != 0 or overflow.is_set() or any(thread.is_alive() for thread in threads):
             failure=CommandFailure(code, output_overflow=overflow.is_set(), incomplete_stream=any(thread.is_alive() for thread in threads))
+            failure.metadata['stderr_category']=command_stderr_category(buffers)
+            if getattr(self,'current_operation',None) is not None:failure.metadata['injection']=dict(self.current_operation)
             if child_diagnostics:failure.metadata['child_receipts']=sanitized_child_receipts(buffers)
             if build_diagnostics:
                 failure.metadata['build_failure_category']=classify_build_output(buffers)
@@ -465,13 +512,21 @@ class Runner:
         require(owner == self.project)
         return value
 
-    def inject_bytes(self, service, entries):
+    def injection_operation(self,service,operation,item='configuration'):
+        require(service in (*SERVICES,'NONE') and operation in INJECT_OPERATIONS and item in INJECT_ITEMS)
+        self.current_operation={'service':service,'operation':operation,'item':item}
+
+    def inject_bytes(self, service, entries, item='configuration'):
         require(type(service) is str and service in SERVICES and type(entries) is dict and len(entries)<=16)
+        self.injection_operation(service,'payload_validate',item)
         if service=='sso-service':
             payload=keycloak_payload(entries)
+            self.injection_operation(service,'target_admission',item)
             identifier=self.cid(service)
+            self.injection_operation(service,'builtin_import',item)
             output=self.call(['docker','exec','-i','--user','1000:1000',identifier,'/bin/sh','-c',KEYCLOAK_IMPORT],payload=payload)
             require(output==b'')
+            self.current_operation=None
             return
         archive = io.BytesIO()
         with tarfile.open(fileobj=archive, mode='w') as tar:
@@ -482,22 +537,31 @@ class Runner:
                 info.uid = info.gid = 1000
                 info.mode, info.size = 0o600, len(body)
                 tar.addfile(info, io.BytesIO(body))
+        self.injection_operation(service,'target_admission',item)
         identifier=self.cid(service)  # Re-admit exact project ownership before exec.
+        self.injection_operation(service,'tar_import',item)
         self.call(['docker','exec','-i','--user','1000:1000',identifier,'tar','-xf','-','-C','/run/armoney-rpc'],payload=archive.getvalue())
+        self.current_operation=None
 
     def inject(self, service, entries):
         self.inject_bytes(service, {name: (self.directory / source).read_bytes() for name, source in entries.items()})
 
     def release(self, service):
-        self.inject_bytes(service, {'ready': b'disposable-ready\n'})
+        self.inject_bytes(service, {'ready': b'disposable-ready\n'},item='ready')
 
     def source(self, source, destination):
-        self.inject_bytes('tools', {destination: source.read_bytes()})
+        items={'provision.py':'provisioner','test_production_provider_acceptance.py':'production_core',
+            'test_production_provider_concurrency.py':'concurrency','runtime-cases.py':'runtime_cases',
+            'test_production_provider_prefinal_migration.py':'migration_prefinal','test_production_provider_complete_migration.py':'migration_complete',
+            'migration-witness.py':'migration_witness'}
+        require(destination in items)
+        self.injection_operation('tools','source_read',items[destination])
+        self.inject_bytes('tools', {destination: source.read_bytes()},item=items[destination])
 
     def wait_for_injection(self):
         # Image-original Main processes wait until their tmpfs is mounted and fully populated.
         mapping = {'sso-service': 'SSO', 'auth-backend': 'AUTH', 'auth-secondary': 'AUTH', 'user-service': 'USER',
-                   'app-gateway': 'GATEWAY', 'sms-sandbox': 'SMS', 'production-controller': 'CONTROLLER',
+                   'app-gateway': 'GATEWAY', 'production-controller': 'CONTROLLER',
                    'auth-service': 'DRIVER', 'rpc-probe': 'DRIVER', 'acceptance-edge': 'CADDY'}
         overrides = {}
         wait = 'i=0; while [ ! -f /run/armoney-rpc/ready ]; do i=$((i+1)); [ "$i" -lt 300 ]; sleep 1; done; exec "$@"'
@@ -533,7 +597,7 @@ class Runner:
     def ready(self, url, deadline=None):
         # Only fixed local read-only readiness requests can retry. No mutation is retried.
         require(url in ('http://sso-service:8080/sso/realms/master', 'http://auth-backend:8080/ready', 'http://auth-secondary:8080/ready',
-                        'http://user-service:8080/ready', 'http://sso-service:8080/sso/realms/armoney/armoney-status/rpc-ready'))
+                        'http://user-service:8080/ready', 'http://sms-sandbox:8080/health/ready', 'http://sso-service:8080/sso/realms/armoney/armoney-status/rpc-ready'))
         code = 'import urllib.request,time\nu=urllib.request.build_opener(urllib.request.ProxyHandler({}))\nfor i in range(90):\n try:\n  r=u.open(' + repr(url) + ',timeout=2); ok=r.status==200; r.close()\n  if ok: raise SystemExit(0)\n except Exception: pass\n time.sleep(1)\nraise SystemExit(1)'
         self.tools('-c', code, timeout=280 if deadline is None else min(280,max(0.001,deadline-time.monotonic())))
 
@@ -589,7 +653,10 @@ class Runner:
         self.call(self.compose + profiles + ['create', '--no-build'], timeout=120)
         self.phase = 'inject'
         # Start waiting shells first so every private tmpfs mount exists before injection.
+        self.tools_deadline=time.monotonic()+900
+        self.injection_operation('NONE','start_waiting_services')
         self.call(self.compose + profiles + ['up', '--no-build', '-d', 'sso-prepare', 'tools', 'user-service', 'auth-backend', 'auth-secondary', 'sms-sandbox', 'auth-service', 'app-gateway', 'production-controller', 'acceptance-edge', 'rpc-probe'], timeout=180)
+        self.current_operation=None
         for service, entries in self.data['inject'].items():
             if service != 'sso-service':
                 self.inject(service, entries)
@@ -601,8 +668,9 @@ class Runner:
         for module in ('test_production_provider_prefinal_migration.py','test_production_provider_complete_migration.py'):
             self.source(fixture/module,module)
         self.source(ROOT/'sso-service/provider/rpc-acceptance/migration-witness.py','migration-witness.py')
-        for service in ('user-service', 'auth-backend', 'sms-sandbox'):
+        for service in ('user-service', 'auth-backend'):
             self.release(service)
+        self.ready('http://sms-sandbox:8080/health/ready')
         self.phase = 'provision'
         self.ready('http://sso-service:8080/sso/realms/master')
         self.tools('-c', "import socket; s=socket.socket(); s.settimeout(2); result=s.connect_ex(('sso-service',9090)); s.close(); raise SystemExit(0 if result != 0 else 1)")
@@ -614,7 +682,7 @@ class Runner:
         self.phase = 'runtime'
         self.call(self.compose + profiles + ['up', '--no-build', '-d', 'sso-service'], timeout=90)
         self.inject('sso-service', self.data['inject']['sso-service'])
-        self.peer_deadline=time.monotonic()+900
+        self.peer_deadline=min(self.tools_deadline,time.monotonic()+900)
         for service in ('auth-service', 'sso-service', 'app-gateway', 'acceptance-edge'):
             self.release(service)
         self.ready('http://auth-backend:8080/ready')
@@ -680,7 +748,8 @@ def main():
             manual = manual_guard((data['source_revision'], data['source_archive_sha256']))
         runner = Runner(data, path.parent, manual)
         receipt = runner.execute()
-    except Exception:
+    except Exception as error:
+        receipt.update(closed_runtime_failure(error,getattr(runner,'current_operation',None)))
         receipt['checkpoint'] = runner.phase if runner is not None else 'custody'
     finally:
         if runner is not None:
