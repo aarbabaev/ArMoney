@@ -10,8 +10,15 @@ final class AuthOutboundSettings {
     final Map<String,String> environment;
     private final String user,primary,sso,coreKey;
     private AuthOutboundSettings(Map<String,String> environment){
-        this.environment=Map.copyOf(environment);
-        transport=RpcConfiguration.from(environment);user=environment.get("USER_GRPC_TARGET");primary=environment.get("USER_PRIMARY_GRPC_TARGET");sso=environment.get("SSO_GRPC_TARGET");coreKey=environment.get("INTERNAL_AUTH_KEY");
+        // Preserve unrelated null values for their owning configuration validators.
+        // Map.copyOf rejects the entire aggregate before those validators can fail generically.
+        this.environment=java.util.Collections.unmodifiableMap(new java.util.HashMap<>(environment));
+        for(String name:java.util.List.of("INTERNAL_GRPC_ENABLED","INTERNAL_RPC_TRANSPORT","INTERNAL_GRPC_BIND_ADDRESS",
+                "INTERNAL_GRPC_PORT","INTERNAL_AUTH_KEY","RPC_TLS_TRUSTSTORE_LOCATION","RPC_TLS_TRUSTSTORE_PASSWORD",
+                "RPC_TLS_KEYSTORE_LOCATION","RPC_TLS_KEYSTORE_PASSWORD","RPC_TLS_KEY_PASSWORD","INTERNAL_RPC_BALANCING_ENABLED"))
+            if(this.environment.containsKey(name)&&this.environment.get(name)==null)
+                throw new IllegalArgumentException("Invalid Auth RPC configuration");
+        transport=RpcConfiguration.from(this.environment);user=this.environment.get("USER_GRPC_TARGET");primary=this.environment.get("USER_PRIMARY_GRPC_TARGET");sso=this.environment.get("SSO_GRPC_TARGET");coreKey=this.environment.get("INTERNAL_AUTH_KEY");
     }
     static AuthOutboundSettings from(Map<String,String> environment){return new AuthOutboundSettings(environment);}
     boolean selected(){return transport.outboundEnabled();}
