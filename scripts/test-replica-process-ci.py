@@ -78,6 +78,34 @@ class ReplicaBuilder(unittest.TestCase):
             with patch.object(m,'docker',return_value='',create=True),patch.object(m,'validate_database_scopes'),self.assertRaises(RuntimeError):
                 runtime.transition_managed_phase('managed_sender')
             self.assertEqual(runtime.managed_phase,'historical')
+    def test_pinned_gradle_fixture_volume_is_covered_by_exact_private_ram_only(self):
+        roles=('sso-auth-peer','rpc-probe','production-controller')
+        model={'services':{role:{'image':'sha256:'+'a'*64,'user':'1000:1000','tmpfs':['/tmp:rw'],'volumes':[{'type':'bind','source':'/work/private/key.p12','target':'/run/armoney-rpc/key.p12','read_only':True}]} for role in roles}}
+        original=copy.deepcopy(model)
+        with patch.object(m,'image',return_value={'Config':{'Volumes':{'/home/gradle/.gradle':{}}}},create=True):m.cover_fixture_image_volumes(model)
+        for role in roles:
+            self.assertEqual(model['services'][role]['volumes'],original['services'][role]['volumes'])
+            self.assertEqual(model['services'][role]['tmpfs'],['/tmp:rw',m.FIXTURE_CACHE_TMPFS])
+        for volumes in ({},{'/private/foreign':{}},{'/home/gradle/.gradle':{},'/extra':{}}):
+            with patch.object(m,'image',return_value={'Config':{'Volumes':volumes}},create=True),self.assertRaises(RuntimeError):m.cover_fixture_image_volumes(copy.deepcopy(original))
+        for change in ('bind','tmpfs','user'):
+            bad=copy.deepcopy(original);row=bad['services']['rpc-probe']
+            if change=='bind':row['volumes'].append({'target':m.FIXTURE_CACHE_TARGET})
+            elif change=='tmpfs':row['tmpfs'].append(m.FIXTURE_CACHE_TARGET)
+            else:row['user']='0:0'
+            with patch.object(m,'image',return_value={'Config':{'Volumes':{m.FIXTURE_CACHE_TARGET:{}}}},create=True),self.assertRaises(RuntimeError):m.cover_fixture_image_volumes(bad)
+        m.cover_fixture_image_volumes({'services':{}})
+    def test_engine_cache_tmpfs_replaces_anonymous_volume_without_relaxing_mount_checks(self):
+        runtime=m.OwnedRuntime.__new__(m.OwnedRuntime);runtime.model={'networks':{'bank':{'name':'owned-bank'}},'volumes':{}};runtime.volumes={}
+        desired={'image':'sha256:'+'a'*64,'user':'1000:1000','entrypoint':['driver'],'command':['probe.properties'],'read_only':True,'networks':{'bank':None},'volumes':[],'tmpfs':[m.FIXTURE_CACHE_TMPFS]}
+        row={'Image':desired['image'],'Id':'b'*64,'Name':'/owned-rpc-probe-1','Config':{'User':'1000:1000','Entrypoint':['driver'],'Cmd':['probe.properties'],'Labels':{'com.docker.compose.service':'rpc-probe'}},'HostConfig':{'NetworkMode':'owned-bank','ReadonlyRootfs':True,'Tmpfs':{m.FIXTURE_CACHE_TARGET:m.FIXTURE_CACHE_TMPFS.split(':',1)[1]}},'NetworkSettings':{'Networks':{'owned-bank':{'Aliases':['rpc-probe']}}},'Mounts':[{'Type':'tmpfs','Destination':m.FIXTURE_CACHE_TARGET}]}
+        with patch.object(m,'image',return_value={'Config':{'User':'1000:1000'}},create=True):
+            runtime.admit_row(row,desired)
+            for replacement in ('mode=0777','uid=0','size=16777216'):
+                bad=copy.deepcopy(row);old='mode=0700' if replacement.startswith('mode') else 'uid=1000' if replacement.startswith('uid') else 'size=8388608';bad['HostConfig']['Tmpfs'][m.FIXTURE_CACHE_TARGET]=bad['HostConfig']['Tmpfs'][m.FIXTURE_CACHE_TARGET].replace(old,replacement)
+                with self.assertRaises(RuntimeError):runtime.admit_row(bad,desired)
+            bad=copy.deepcopy(row);bad['Mounts'].append({'Type':'volume','Destination':'/unexpected','Name':'c'*64})
+            with self.assertRaises(RuntimeError):runtime.admit_row(bad,desired)
     def test_compose_process_null_empty_and_override_semantics_preserve_exact_arguments(self):
         defaults={'Entrypoint':['original-entry'],'Cmd':['image-command','arg with spaces']}
         cases=[({},(('original-entry',),('image-command','arg with spaces'))),

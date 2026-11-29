@@ -470,6 +470,11 @@ class OwnedRuntime:
         need(all(v in allowed for v in hc.get('Binds') or []))
         runtime_checkpoint('ROW_TMPFS')
         need(set(hc.get('Tmpfs') or {}) == {value.split(':',1)[0] for value in spec.get('tmpfs',[])})
+        if FIXTURE_CACHE_TARGET in (hc.get('Tmpfs') or {}):
+            need(role in ('sso-auth-peer','rpc-probe','production-controller') and FIXTURE_CACHE_TMPFS in spec.get('tmpfs',[]))
+            actual_options=hc['Tmpfs'][FIXTURE_CACHE_TARGET].replace('mode=0700','mode=700').split(',')
+            wanted_options=FIXTURE_CACHE_TMPFS.split(':',1)[1].replace('mode=0700','mode=700').split(',')
+            need(len(actual_options)==len(wanted_options) and set(actual_options)==set(wanted_options))
 
     def resources(self):
         self.inventory()
@@ -544,6 +549,24 @@ class OwnedRuntime:
             for name in known: docker(kind,'rm',name)
         for kind in ('container','volume','network'):
             need(not docker(kind,'ls','-q','--filter','label=com.docker.compose.project='+self.project).strip())
+
+FIXTURE_CACHE_TARGET='/home/gradle/.gradle'
+FIXTURE_CACHE_TMPFS=FIXTURE_CACHE_TARGET+':rw,noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700,size=8388608'
+
+def cover_fixture_image_volumes(model):
+    # These three technical images use the pinned Gradle runtime, whose declared
+    # cache VOLUME would otherwise allocate an unmodelled anonymous data volume.
+    # Override only that exact target with fresh bounded private RAM; never admit
+    # anonymous mounts or loosen any source/target/read-only binding comparison.
+    for role in ('sso-auth-peer','rpc-probe','production-controller'):
+        if role not in model['services']:continue
+        row=model['services'][role]
+        require_volumes=image(row['image'])['Config'].get('Volumes') or {}
+        need(type(require_volumes) is dict and set(require_volumes)=={FIXTURE_CACHE_TARGET})
+        need(row.get('user')=='1000:1000')
+        need(not any(m.get('target')==FIXTURE_CACHE_TARGET for m in row.get('volumes',[])))
+        need(not any(value.split(':',1)[0]==FIXTURE_CACHE_TARGET for value in row.get('tmpfs',[])))
+        row.setdefault('tmpfs',[]).append(FIXTURE_CACHE_TMPFS)
 
 def bind(origin,target,readonly=True):
     return {'type':'bind','source':str(origin),'target':target,'read_only':readonly,'bind':{'create_host_path':False}}
@@ -645,6 +668,7 @@ def prepare_model(directory,revision,images,pinned,nonce,kafka_network,managed_i
         # The initial admitted phase is explicitly historical on both Auth nodes.
         for role,environment in profile.phase_environments['historical'].items():
             model['services'][role]['environment']=environment
+    cover_fixture_image_volumes(model)
     private_step('EXTEND_QUOTA');acl,observer=quota_extension(directory)
     model['services']['redis-quota']['image']=pinned['redis']
     for mount in model['services']['redis-quota']['volumes']:
