@@ -137,15 +137,18 @@ def private_failure(error):
 
 RUNTIME_STEPS=('COMPOSE','CONTAINER_IDENTITY','RESOURCE_IDENTITY','ROW_IMAGE','ROW_NETWORK','ROW_ALIASES','ROW_USER','ROW_ENVIRONMENT','ROW_COMMAND','ROW_MOUNTS','ROW_BINDS','ROW_TMPFS','RESOURCE_GRAPH','CLEANUP_INVENTORY','CLEANUP_CONTAINERS','CLEANUP_RESOURCES')
 runtime_step=None
+RUNTIME_ROLES=frozenset((*JAVA,'gateway-g2','auth-b','user-b','wallet-b','payment-b','ledger-b','ai-assistant-service','assistant-b','edge','sso-service','sso-auth-peer','production-controller','rpc-probe','provider-email-receiver','sms-sandbox','replica-proof-probe','redis-quota','fault-gateway','fault-assistant','auth-db','user-db','wallet-db','payment-db','ledger-db','assistant-db','sso-db'))
+runtime_role=None
 
-def runtime_checkpoint(step):
-    global runtime_step
+def runtime_checkpoint(step,role=None):
+    global runtime_step,runtime_role
     need(step in RUNTIME_STEPS);runtime_step=step
+    runtime_role=(role if role in RUNTIME_ROLES else 'OTHER') if role is not None else runtime_role if step.startswith('ROW_') else None
 
 def runtime_failure(error):
     # Source locations only: no exception messages, source text, locals or arguments.
     names={'RuntimeError','KeyError','ValueError','TypeError','OSError','PermissionError','FileNotFoundError','TimeoutExpired','CalledProcessError','KeyboardInterrupt','AssertionError'}
-    functions={'need','main','dc','inventory','admit_row','resources','cleanup','checked_command','runtime_checkpoint','runtime_failure','__init__','tool','add_fault_helpers','wait_probe_exit'}
+    functions={'need','main','dc','inventory','admit_row','resources','cleanup','checked_command','runtime_checkpoint','runtime_failure','admit_process','compose_process','argv','__init__','tool','add_fault_helpers','wait_probe_exit'}
     frames=[];tb=error.__traceback__
     while tb is not None:
         code=tb.tb_frame.f_code
@@ -155,11 +158,31 @@ def runtime_failure(error):
     command=last_command_failure or {}
     operation=command.get('operation','SOURCE_GUARD')
     exit_code=command.get('exit_code')
-    return {'step':runtime_step if runtime_step in RUNTIME_STEPS else 'OTHER',
+    return {'step':runtime_step if runtime_step in RUNTIME_STEPS else 'OTHER','service':runtime_role if runtime_role in RUNTIME_ROLES else 'OTHER',
             'exception_type':type(error).__name__ if type(error).__name__ in names else 'OTHER',
             'operation':operation if operation in ('PYTHON','GIT','BASH','DOCKER','SOURCE_GUARD','OTHER') else 'OTHER',
             'exit_code':exit_code if type(exit_code) is int and -2147483648<=exit_code<=2147483647 else None,
             'trace':frames[-8:]}
+
+
+def argv(value):
+    # Engine may serialize an empty argv as null or []. Never normalize a
+    # nonempty argv, split strings, expand shell syntax, or discard arguments.
+    if value is None or value=='':return ()
+    need(type(value) is list and all(type(item) is str and '\x00' not in item for item in value))
+    return tuple(value)
+
+def compose_process(spec,defaults):
+    # https://docs.docker.com/reference/compose-file/container-spec/#entrypoint
+    # A non-null entrypoint suppresses image CMD, including when command is null.
+    entrypoint=spec.get('entrypoint')
+    command=spec.get('command')
+    expected_entrypoint=defaults.get('Entrypoint') if entrypoint is None else entrypoint
+    expected_command=(defaults.get('Cmd') if entrypoint is None else None) if command is None else command
+    return argv(expected_entrypoint),argv(expected_command)
+
+def admit_process(config,spec,defaults):
+    need((argv(config.get('Entrypoint')),argv(config.get('Cmd')))==compose_process(spec,defaults))
 
 
 def guard(env):
@@ -393,8 +416,10 @@ class OwnedRuntime:
         return rows
 
     def admit_row(self,row,spec):
-        hc = row['HostConfig']; defaults = image(spec['image'])['Config']
+        hc = row['HostConfig']
         role=row['Config']['Labels']['com.docker.compose.service']
+        runtime_checkpoint('ROW_IMAGE',role)
+        defaults = image(spec['image'])['Config']
         if role in ('fault-gateway','fault-assistant'):
             target='app-gateway' if role=='fault-gateway' else 'ai-assistant-service'
             need(target in self.ids and hc['NetworkMode']=='container:'+self.ids[target])
@@ -425,7 +450,7 @@ class OwnedRuntime:
         actual_env=dict(pairs)
         need(all(actual_env.get(key)==str(value) for key,value in spec.get('environment',{}).items()))
         runtime_checkpoint('ROW_COMMAND')
-        need(row['Config'].get('Cmd') == spec.get('command',defaults.get('Cmd')) and row['Config'].get('Entrypoint') == spec.get('entrypoint',defaults.get('Entrypoint')))
+        admit_process(row['Config'],spec,defaults)
         need(hc.get('ReadonlyRootfs',False) == spec.get('read_only',False))
         runtime_checkpoint('ROW_MOUNTS')
         wanted = spec.get('volumes',[]); mounts = [m for m in row['Mounts'] if m['Type'] != 'tmpfs']

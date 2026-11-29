@@ -78,6 +78,36 @@ class ReplicaBuilder(unittest.TestCase):
             with patch.object(m,'docker',return_value='',create=True),patch.object(m,'validate_database_scopes'),self.assertRaises(RuntimeError):
                 runtime.transition_managed_phase('managed_sender')
             self.assertEqual(runtime.managed_phase,'historical')
+    def test_compose_process_null_empty_and_override_semantics_preserve_exact_arguments(self):
+        defaults={'Entrypoint':['original-entry'],'Cmd':['image-command','arg with spaces']}
+        cases=[({},(('original-entry',),('image-command','arg with spaces'))),
+               ({'entrypoint':None,'command':None},(('original-entry',),('image-command','arg with spaces'))),
+               ({'entrypoint':['python','-B','receiver.py']},(('python','-B','receiver.py'),())),
+               ({'entrypoint':['python'],'command':None},(('python',),())),
+               ({'entrypoint':[]},((),())),({'entrypoint':''},((),())),
+               ({'command':[]},(('original-entry',),())),({'command':''},(('original-entry',),())),
+               ({'entrypoint':None,'command':['literal','']},(('original-entry',),('literal',''))),
+               ({'entrypoint':[],'command':['exact']},((),('exact',)))]
+        for spec,expected in cases:
+            with self.subTest(spec=spec):self.assertEqual(m.compose_process(spec,defaults),expected)
+        desired={'entrypoint':['python','-B','receiver.py']}
+        for empty in (None,[]):m.admit_process({'Entrypoint':desired['entrypoint'],'Cmd':empty},desired,defaults)
+        for config in ({'Entrypoint':['python','receiver.py'],'Cmd':None},
+                       {'Entrypoint':['python','-B','receiver.py'],'Cmd':['python3']},
+                       {'Entrypoint':['python','-B','receiver.py','extra'],'Cmd':[]},
+                       {'Entrypoint':['python','-B','receiver.py'],'Cmd':['']},
+                       {'Entrypoint':'python -B receiver.py','Cmd':None}):
+            with self.assertRaises(RuntimeError):m.admit_process(config,desired,defaults)
+        for value in ('unresolved string',False,[None],['bad\x00arg']):
+            with self.assertRaises(RuntimeError):m.argv(value)
+    def test_closed_row_role_diagnostic_never_emits_unknown_service_values(self):
+        m.runtime_checkpoint('ROW_COMMAND','provider-email-receiver')
+        diagnostic=m.runtime_failure(RuntimeError('private argv'))
+        self.assertEqual(diagnostic['service'],'provider-email-receiver')
+        m.runtime_checkpoint('ROW_COMMAND','private-value-not-a-role')
+        self.assertEqual(m.runtime_failure(RuntimeError())['service'],'OTHER')
+        m.runtime_checkpoint('RESOURCE_IDENTITY')
+        self.assertEqual(m.runtime_failure(RuntimeError())['service'],'OTHER')
     def test_engine_network_ids_are_recorded_under_admitted_names(self):
         runtime=m.OwnedRuntime.__new__(m.OwnedRuntime)
         runtime.project='armoney-replicated-test-'+'a'*32;runtime.nonce='nonce';runtime.daemon='daemon'
