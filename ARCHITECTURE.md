@@ -7,7 +7,7 @@
 The #25 candidate adds service-owned protobuf wire libraries and private unary
 mTLS transport, with default-off core service listeners and opt-in Gateway
 callers. Core and purpose-bound bridge servers, User migration callers, provider
-bridges and Assistant/Gateway transport have scoped local checks. Auth outbound callers have scoped checks; Payment notification-contact wiring is being integrated. Public HTTP and standard OIDC remain
+bridges and Assistant/Gateway transport have scoped local checks. Auth outbound callers and Payment notification-contact adapters have scoped checks. Public HTTP and standard OIDC remain
 unchanged; compatibility callers still default to HTTP. No posting RPC is defined:
 asynchronous financial execution remains the
 Saga responsibility. This is source implementation, not verified deployment or
@@ -45,6 +45,52 @@ TTL and no persistence protect the rebuildable projection. Local module and
 benchmark checks passed; actual deployment and integrated runtime acceptance
 remain separate gates. See [ADR 0064](docs/adr/0064-optional-payment-history-cache.md)
 and [the operations guide](docs/payment-history-cache.md).
+
+The #34 candidate adds explicitly configured ordinary core RPC pools with
+one-second authenticated exact-service health probes, a two-second probe cycle
+and five-second monotonic freshness. Initial and stale endpoints are ineligible.
+Each call selects one endpoint with no automatic retry, hedge or redispatch;
+unknown mutations remain unknown. Purpose-bound Auth/User migration primaries
+remain singleton targets. Auth secondary instances construct the same authority
+resources against the owning PostgreSQL primary while primary-only maintenance
+stays with the selected primary; there is no automatic worker promotion.
+
+The optional runtime renderer prepares two Gateways behind the selected edge and
+fixed Gateway/Assistant pairs. A dedicated ephemeral TLS Redis authority shares
+credential and assistant admission windows; it is separate from the history
+cache and holds no balances, sessions or capabilities. Origin-bound assistant
+handles remain in memory. Draining rejects new work while allowing existing
+bounded callbacks. Source checks and scoped TLS/process evidence do not prove
+full multi-Gateway recovery, actual Redis ACL/UID behavior or deployment.
+See [ADR 0066](docs/adr/0066-replicated-gateway-admission-and-readiness.md) and the
+[replicated runtime guide](docs/replicated-runtime.md).
+
+```mermaid
+flowchart LR
+    Edge["Selected HTTPS edge"] --> G1["Gateway g1 candidate"]
+    Edge --> G2["Gateway g2 candidate"]
+    G1 -->|"Fixed Respond purpose"| AA["Assistant a"]
+    AA -->|"Origin-bound read callback"| G1
+    G2 -->|"Fixed Respond purpose"| AB["Assistant b"]
+    AB -->|"Origin-bound read callback"| G2
+    G1 --> Quota["Dedicated TLS Redis admission counters"]
+    G2 --> Quota
+    G1 --> Core["Ordinary Auth, User, Wallet and Payment RPC pools"]
+    G2 --> Core
+    Core --> Owned["Separate owning PostgreSQL databases"]
+    Core -->|"Wallet and Payment private reads/provisioning"| Ledger["Private Ledger RPC pool"]
+    Ledger --> LedgerDB["Ledger-owned PostgreSQL"]
+    Ops["Private operator metrics credential"] -.->|"Bounded client-start observations"| G1
+    Ops -.-> G2
+```
+
+Optional `GET /internal/rpc-pools` on Gateway and Wallet uses the existing private
+metrics credential and exposes bounded endpoint eligibility and client-start
+counters. It performs no banking reads, contains no identity/token/body data,
+and is not forwarded through the public edge. Health probes do not increment
+business-start counts. These observations prove client dispatch attempts, not
+server hashing, successful processing, journal correctness or readiness by
+themselves. The RPC-only provider artifact excludes this HTTP adapter.
 
 The integration implements registration completion, durable code-intent
 confirmation and strict managed-session admission behind default-off configuration.
@@ -111,6 +157,7 @@ exact-revision CI and independent review; source implementation is not deploymen
 | Local SMS sandbox | Optional authenticated capture API and web inbox, bounded persistent file storage; opt-in Auth registration and migration OTP delivery; no carrier delivery | Transaction SMS producers are an opt-in source candidate; runtime acceptance and rollout remain pending; production carrier delivery is not implemented |
 | Operational metrics (#22) | Source: six-service private readiness, payment backlog counts/oldest unresolved ages, process-local worker failure counters, optional named-replica observations and local collector | Baseline and replica observations deployed with bounded independent audits on 2026-10-16; age local checks passed 272 tests; worker/age exact-head CI and rollout remain pending; counters reset and are unknown until first failure |
 | Private synchronous RPC (#25) | Destination-owned typed wire libraries, mTLS adapters, strict purpose credentials and pinned migration primaries | Opt-in source candidate; full packaged runtime/compatibility acceptance and rollout pending; public HTTP/OIDC unchanged |
+| Replicated process runtime (#34) | Opt-in static ordinary RPC pools, paired Gateways/assistants, separate shared quota authority and primary-only Auth maintenance | Candidate source and scoped checks only; full failover, managed replica, Redis/UID, exact-head CI and deployment gates pending |
 | History projection cache (#40) | Optional owner/query/generation-bound signed Redis entries, transactional invalidation and database fallback | Default-off source candidate; PostgreSQL remains necessary; no balance or payment authority |
 | Kafka infrastructure | Optional three-controller/three-broker KRaft cluster, mutual TLS, exact service ACLs and cold snapshot helper; service-owned Payment/Ledger adapters in the current candidate | Infrastructure and application acceptance are separate; the Saga candidate is not enabled by deploying broker containers |
 

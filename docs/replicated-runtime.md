@@ -140,3 +140,24 @@ Caddy adapter validity, effective UID reads, quota script/ACL behavior, runtime
 health/failover, primary isolation, concurrent real financial recovery or bounded
 drain. Actual disposable acceptance and independent security/financial review,
 required exact-head CI and verified deployment remain completion gates.
+
+Private client dispatch observations
+------------------------------------
+
+When the existing `INTERNAL_METRICS_KEY` is configured, Gateway and Wallet expose
+`GET /internal/rpc-pools` only on their private HTTP listeners. Supply that key
+in `X-Service-Key`; missing/wrong keys return generic 401, observations are
+`no-store`, and a supplier/shape failure returns generic 503 without data. The
+edge and public proxy allowlists do not forward this path. An authenticated
+empty map means no observed RPC pools, not healthy dependencies.
+
+Gateway uses fixed Auth/User/Wallet/Payment names; Wallet uses Ledger. Each
+balanced snapshot contains at most eight validated endpoint authorities,
+eligibility, last-success age, client-initiated business starts and failed
+completions. Health probes are excluded. Counters are process-local and reset
+on restart; they do not prove server execution, hashing starts, financial success
+or a cluster-wide concurrency limit. Snapshot reads perform no I/O. Singleton
+channels report `single_unobserved` with no observed endpoints. Keep the metrics
+credential in private operator inputs and never put it into public requests,
+arguments or reports. Test the actual paired topology and fault behavior before
+using these observations as acceptance witnesses.
