@@ -98,4 +98,110 @@ class ProductionProviderAcceptanceTransportSpec extends Specification {
         then:!accepted;calls.get()==0
         cleanup:borrowed?.close()
     }
+    /** Contract peer deliberately assigns its own message id, as the real sandbox does. */
+    static class SmsContractPeer implements AutoCloseable {
+        final String sendKey='s'*32,readKey='r'*32
+        final UUID messageId=UUID.randomUUID()
+        final HttpServer server
+        String ackMode='good',readMode='good',messageText
+        int posts,gets
+        SmsContractPeer(){
+            server=HttpServer.create(new InetSocketAddress('127.0.0.1',0),0)
+            server.createContext('/api/messages'){exchange->
+                try{
+                    boolean post=exchange.requestMethod=='POST';String expected=post?sendKey:readKey
+                    if(exchange.requestHeaders.getFirst('Authorization')!='Bearer '+expected){exchange.sendResponseHeaders(401,-1);return}
+                    Map document;int status
+                    if(post){
+                        posts++;def input=new JsonSlurper().parse(exchange.requestBody);messageText=input.text
+                        if(ackMode=='error'){exchange.sendResponseHeaders(503,-1);return}
+                        document=[id:ackMode=='bad-id'?'invalid':ackMode=='conflict'?UUID.randomUUID().toString():messageId.toString(),createdAt:1,replay:posts>1]
+                        if(ackMode=='extra')document.extra=true
+                        if(ackMode=='bad-replay')document.replay=!(posts>1)
+                        status=posts>1?200:201
+                    }else{
+                        gets++
+                        if(readMode=='error'){exchange.sendResponseHeaders(503,-1);return}
+                        document=[id:readMode=='wrong-id'?UUID.randomUUID().toString():messageId.toString(),destination:readMode=='wrong-recipient'?'+971521234567':'+971501234567',
+                            purpose:readMode=='wrong-purpose'?'REGISTRATION_PHONE':'LEGACY_MIGRATION_PHONE',text:readMode=='wrong-code'?messageText.replace(CODE,'12x456'):messageText,createdAt:1]
+                        if(readMode=='extra')document.extra=true
+                        status=200
+                    }
+                    byte[] raw=JsonOutput.toJson(exchange.requestMethod=='POST'?document:[document]).bytes
+                    exchange.responseHeaders.set('Content-Type','application/json');exchange.sendResponseHeaders(status,raw.length);exchange.responseBody.write(raw)
+                }finally{exchange.close()}
+            };server.start()
+        }
+        URI origin(){URI.create('http://127.0.0.1:'+server.address.port)}
+        void close(){server.stop(0)}
+        String toString(){'SyntheticSmsContractPeer[redacted]'}
+    }
+    boolean relaySend(ProductionProviderAcceptanceMigration.SmsReceiptRelay relay,VerificationDeliveryTransport transport,PostgresLegacyMigrationOtpStore.DeliveryLease delivery){
+        def payload=new LegacyMigrationOtpCrypto.Payload('+971501234567',CODE)
+        relay.begin(delivery,payload)
+        try{return new LegacyMigrationDeliveryTransport(transport).send(delivery,payload)}finally{relay.end(delivery.deliveryId())}
+    }
+    def smsTransport(ProductionProviderAcceptanceMigration.SmsReceiptRelay relay){new VerificationDeliveryTransport({recipient,subject,text,html->throw new AssertionError('Phone delivery must not send SMTP')} as VerificationDeliveryTransport.MailSender,relay.origin(),'s'*32,true)}
+    def 'real sender relay binds independent successful ACK id to actual authenticated readback'(){
+        given:def peer=new SmsContractPeer();def relay=new ProductionProviderAcceptanceMigration.SmsReceiptRelay(peer.origin(),peer.sendKey,'+971501234567',true)
+        def transport=smsTransport(relay);def delivery=lease(Purpose.PHONE);def reader=java.net.http.HttpClient.newHttpClient()
+        when:boolean accepted=relaySend(relay,transport,delivery)
+        def mapped=relay.messageId(delivery.deliveryId());boolean independent=!mapped.equals(delivery.deliveryId());boolean matchesAck=mapped.equals(peer.messageId)
+        boolean received=ProductionProviderAcceptanceMigration.readSmsCode(reader,peer.origin(),peer.readKey,'+971501234567',mapped,new ProductionProviderAcceptanceController.Deadline()).equals(CODE)
+        then:accepted;independent;matchesAck;received;peer.posts==1;peer.gets==1
+        cleanup:reader?.close();transport?.close();relay?.close();peer?.close()
+    }
+    def 'relay refuses unsuccessful malformed or conflicting real ACK without fabricating a message mapping #fault'(){
+        given:def peer=new SmsContractPeer();peer.ackMode=fault
+        def relay=new ProductionProviderAcceptanceMigration.SmsReceiptRelay(peer.origin(),peer.sendKey,'+971501234567',true)
+        def transport=smsTransport(relay);def delivery=lease(Purpose.PHONE)
+        when:boolean accepted=relaySend(relay,transport,delivery)
+        then:!accepted;peer.posts==1
+        when:relay.messageId(delivery.deliveryId())
+        then:thrown(ProductionProviderAcceptanceController.Rejected)
+        cleanup:transport?.close();relay?.close();peer?.close()
+        where:fault<<['error','bad-id','extra','bad-replay']
+    }
+    def 'same delivery cannot replace an already bound ACK id on replay'(){
+        given:def peer=new SmsContractPeer();def relay=new ProductionProviderAcceptanceMigration.SmsReceiptRelay(peer.origin(),peer.sendKey,'+971501234567',true)
+        def transport=smsTransport(relay);def delivery=lease(Purpose.PHONE)
+        assert relaySend(relay,transport,delivery)
+        when:peer.ackMode='conflict';boolean replaced=relaySend(relay,transport,delivery)
+        boolean originalRetained=relay.messageId(delivery.deliveryId()).equals(peer.messageId)
+        then:!replaced;originalRetained;peer.posts==2
+        cleanup:transport?.close();relay?.close();peer?.close()
+    }
+    def 'readback cannot substitute another id recipient purpose or invalid payload #fault'(){
+        given:def peer=new SmsContractPeer();def relay=new ProductionProviderAcceptanceMigration.SmsReceiptRelay(peer.origin(),peer.sendKey,'+971501234567',true)
+        def transport=smsTransport(relay);def delivery=lease(Purpose.PHONE);def reader=java.net.http.HttpClient.newHttpClient()
+        assert relaySend(relay,transport,delivery)
+        def mapped=relay.messageId(delivery.deliveryId());peer.readMode=fault
+        when:ProductionProviderAcceptanceMigration.readSmsCode(reader,peer.origin(),peer.readKey,'+971501234567',mapped,new ProductionProviderAcceptanceController.Deadline())
+        then:thrown(ProductionProviderAcceptanceController.Rejected)
+        cleanup:reader?.close();transport?.close();relay?.close();peer?.close()
+        where:fault<<['wrong-id','wrong-recipient','wrong-purpose','wrong-code','extra','error']
+    }
+    def 'relay authenticates before body or route handling and never forwards an arbitrary path'(){
+        given:def peer=new SmsContractPeer();def relay=new ProductionProviderAcceptanceMigration.SmsReceiptRelay(peer.origin(),peer.sendKey,'+971501234567',true)
+        def client=java.net.http.HttpClient.newHttpClient()
+        when:
+        def request=java.net.http.HttpRequest.newBuilder(relay.origin().resolve(path)).timeout(java.time.Duration.ofSeconds(3))
+        if(authenticated)request.header('Authorization','Bearer '+peer.sendKey)
+        def response=client.send(request.POST(java.net.http.HttpRequest.BodyPublishers.noBody()).build(),java.net.http.HttpResponse.BodyHandlers.discarding())
+        then:response.statusCode()==status;peer.posts==0
+        cleanup:client?.close();relay?.close();peer?.close()
+        where:path|authenticated|status
+        '/api/messages'|false|401
+        '/api/messages?other=1'|true|404
+        '/api/messages/other'|true|404
+    }
+    def 'relay rejects an expired original presend deadline without contacting upstream'(){
+        given:def peer=new SmsContractPeer();def relay=new ProductionProviderAcceptanceMigration.SmsReceiptRelay(peer.origin(),peer.sendKey,'+971501234567',true)
+        def transport=smsTransport(relay);def original=lease(Purpose.PHONE)
+        def expired=new PostgresLegacyMigrationOtpStore.DeliveryLease(original.deliveryId(),original.fence(),original.envelope(),original.encrypted(),Instant.now().minusSeconds(1))
+        when:boolean accepted=relaySend(relay,transport,expired)
+        then:!accepted;peer.posts==0
+        cleanup:transport?.close();relay?.close();peer?.close()
+    }
+
 }

@@ -1,6 +1,10 @@
 package com.arman.bank.authservice.infrastructure;
 
 import com.arman.bank.runtime.Database;
+import com.sun.net.httpserver.HttpServer;
+import com.sun.net.httpserver.HttpExchange;
+import java.security.MessageDigest;
+import java.nio.charset.StandardCharsets;
 
 import java.net.URI;
 import java.net.http.*;
@@ -49,6 +53,8 @@ final class ProductionProviderAcceptanceMigration implements MigrationOperations
     private final ProductionProviderAcceptanceTransport.LocalSmtp smtp;
     private final VerificationDeliveryTransport transport;
     private final HttpClient reader;
+    private final SmsReceiptRelay smsRelay;
+    private final URI smsOrigin;
     private final LegacyMigrationDeliveryWorker worker;
     private final LegacyMigrationManagedProofCrypto proof;
     private final List<AutoCloseable> resources=new ArrayList<>();
@@ -83,7 +89,7 @@ final class ProductionProviderAcceptanceMigration implements MigrationOperations
         reads=new ProductionProviderAcceptanceEvidence(database,required(env,"SSO_ISSUER"),phone,email);
         var c=LegacyMigrationConfiguration.from(env,Map.of());if(!c.enabled)throw new Rejected(503);
         readToken=required(env,"SMS_SANDBOX_READ_TOKEN");if(!readToken.matches("[A-Za-z0-9_-]{32,128}")||readToken.equals(c.smsKey))throw new Rejected(503);
-        proof=new LegacyMigrationManagedProofCrypto(c.proofId,c.proof());
+        proof=new LegacyMigrationManagedProofCrypto(c.proofId,c.proof());smsOrigin=c.smsOrigin;
         reader=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(1)).followRedirects(HttpClient.Redirect.NEVER).build();resources.add(reader::shutdownNow);
         try{
             baseline(new Deadline());
@@ -96,7 +102,8 @@ final class ProductionProviderAcceptanceMigration implements MigrationOperations
             var outbox=new PostgresLegacyMigrationOtpStore(database,custody,crypto,c.actor,true,binding);
             smtp=new ProductionProviderAcceptanceTransport.LocalSmtp(c.email.smtpUsername,c.email.smtpPassword,ProductionProviderAcceptanceTransport.OtpPurpose.MIGRATION_EMAIL);resources.add(smtp);smtp.recipient(email);
             var mail=new MailtrapSmtp(c.email,"localhost",smtp.port(),smtp.clientTls.getSocketFactory(),3000);
-            transport=new VerificationDeliveryTransport(mail::send,c.smsOrigin,c.smsKey,false);resources.add(transport::close);
+            smsRelay=new SmsReceiptRelay(c.smsOrigin,c.smsKey,phone,false);resources.add(smsRelay);
+            transport=new VerificationDeliveryTransport(mail::send,smsRelay.origin(),c.smsKey,true);resources.add(transport::close);
             var sender=new LegacyMigrationDeliveryTransport(transport);
             worker=new LegacyMigrationDeliveryWorker(new LegacyMigrationDeliveryWorker.Claims(){
                 public void expirePayloads(){workerThread=Thread.currentThread();deliveryPhase=DeliveryPhase.EXPIRE;try{outbox.expirePayloads();}catch(RuntimeException failure){failed(DeliveryReason.EXPIRE_FAILED);throw failure;}}
@@ -116,7 +123,11 @@ final class ProductionProviderAcceptanceMigration implements MigrationOperations
                 String purpose=metadata.get("purpose").toString();
                 if(!purpose.equals(lease.envelope().purpose().name())||!payload.destination().equals(purpose.equals("EMAIL")?email:phone))return failed(DeliveryReason.DESTINATION_REJECTED);
                 synchronized(captures){if(captures.size()>=4||captures.containsKey(lease.deliveryId()))return failed(DeliveryReason.CAPTURE_LIMIT);}
-                deliveryPhase=DeliveryPhase.SEND;count(sendCount);if(!sender.send(lease,payload))return failed(DeliveryReason.SEND_REJECTED);
+                deliveryPhase=DeliveryPhase.SEND;count(sendCount);boolean sent;
+                if(lease.envelope().purpose()==com.arman.bank.authservice.domain.LegacyMigrationOtp.Purpose.PHONE){
+                    smsRelay.begin(lease,payload);try{sent=sender.send(lease,payload);}finally{smsRelay.end(lease.deliveryId());}
+                }else sent=sender.send(lease,payload);
+                if(!sent)return failed(DeliveryReason.SEND_REJECTED);
                 try{
                     deliveryPhase=DeliveryPhase.RECEIVE;String code=purpose.equals("EMAIL")?smtp.code(email):smsCode(lease.deliveryId(),new Deadline());
                     // Only actual received message digits are retained. Payload code is not an evidence API.
@@ -165,8 +176,11 @@ final class ProductionProviderAcceptanceMigration implements MigrationOperations
         }
     }
     private String smsCode(UUID delivery,Deadline deadline) throws Exception {
+        return readSmsCode(reader,smsOrigin,readToken,phone,smsRelay.messageId(delivery),deadline);
+    }
+    static String readSmsCode(HttpClient reader,URI origin,String readToken,String phone,UUID messageId,Deadline deadline) throws Exception {
         var bytes=new ProductionProviderAcceptanceTransport.Bytes(65536);byte[] raw=null;
-        var pending=reader.sendAsync(HttpRequest.newBuilder(URI.create("http://sms-sandbox:8080/api/messages?purpose=LEGACY_MIGRATION_PHONE"))
+        var pending=reader.sendAsync(HttpRequest.newBuilder(origin.resolve("/api/messages?purpose=LEGACY_MIGRATION_PHONE"))
             .timeout(Duration.ofNanos(deadline.remaining())).header("Authorization","Bearer "+readToken).GET().build(),ignored->bytes);
         try{
             var response=pending.get(deadline.remaining(),TimeUnit.NANOSECONDS);raw=response.body();
@@ -174,9 +188,86 @@ final class ProductionProviderAcceptanceMigration implements MigrationOperations
             var array=JSON.readTree(ProductionProviderAcceptanceTransport.strictUtf8(raw));if(!array.isArray()||array.size()!=1)throw new Rejected(503);
             var message=array.get(0);CodeIntentHttp.exact(message,Set.of("id","destination","text","purpose","createdAt"));
             if(!message.path("createdAt").isIntegralNumber()||!message.path("createdAt").canConvertToLong()||message.path("text").asText().length()>4096)throw new Rejected(503);
-            if(!delivery.toString().equals(message.path("id").asText())||!phone.equals(message.path("destination").asText())||!"LEGACY_MIGRATION_PHONE".equals(message.path("purpose").asText()))throw new Rejected(503);
+            if(!messageId.toString().equals(message.path("id").asText())||!phone.equals(message.path("destination").asText())||!"LEGACY_MIGRATION_PHONE".equals(message.path("purpose").asText()))throw new Rejected(503);
             return ProductionProviderAcceptanceTransport.otp(message.path("text").asText(),ProductionProviderAcceptanceTransport.OtpPurpose.MIGRATION_PHONE);
         }finally{pending.cancel(true);bytes.cancel();if(raw!=null)Arrays.fill(raw,(byte)0);}
+    }
+    /** Private test-only relay binds an Auth idempotency key to the REAL sandbox ACK id.
+     * It forwards no arbitrary route, invents no ACK and never exposes either identifier. */
+    static final class SmsReceiptRelay implements AutoCloseable {
+        private record Expected(UUID delivery,String destination,String text,long started,Instant deadline){
+            @Override public String toString(){return "ExpectedSmsDelivery[redacted]";}
+        }
+        private record Receipt(UUID message,byte[] payload){
+            @Override public String toString(){return "ActualSmsReceipt[redacted]";}
+        }
+        private final URI upstream;private final String key,phone;
+        private final HttpServer server;private final HttpClient client;
+        private final ExecutorService executor;
+        private final ScheduledExecutorService deadlines;
+        private final AtomicReference<Expected> active=new AtomicReference<>();
+        private final Map<UUID,Receipt> receipts=new LinkedHashMap<>();
+        private final AtomicBoolean closed=new AtomicBoolean();
+        SmsReceiptRelay(URI upstream,String key,String phone,boolean loopbackContractPeer)throws Exception{
+            if(upstream==null||upstream.getRawUserInfo()!=null||upstream.getRawQuery()!=null||upstream.getRawFragment()!=null||!Set.of("","/").contains(upstream.getRawPath())
+                ||!"http".equals(upstream.getScheme())||(loopbackContractPeer?(!"127.0.0.1".equals(upstream.getHost())||upstream.getPort()<1):(!"sms-sandbox".equals(upstream.getHost())||upstream.getPort()!=8080)))throw new Rejected(503);
+            if(key==null||!key.matches("[A-Za-z0-9_-]{32,128}")||!com.arman.bank.authservice.application.AuthService.canonicalPhone(phone))throw new Rejected(503);
+            this.upstream=upstream;this.key=key;this.phone=phone;
+            server=HttpServer.create(new java.net.InetSocketAddress("127.0.0.1",0),1);
+            client=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(1)).followRedirects(HttpClient.Redirect.NEVER).build();
+            executor=new ThreadPoolExecutor(1,1,0,TimeUnit.MILLISECONDS,new ArrayBlockingQueue<>(1),task->{var thread=new Thread(task,"migration-private-sms-relay");thread.setDaemon(true);return thread;},new ThreadPoolExecutor.AbortPolicy());
+            deadlines=Executors.newSingleThreadScheduledExecutor(task->{var thread=new Thread(task,"migration-private-sms-deadline");thread.setDaemon(true);return thread;});
+            server.setExecutor(executor);server.createContext("/api/messages",this::forward);server.start();
+        }
+        URI origin(){return URI.create("http://127.0.0.1:"+server.getAddress().getPort());}
+        void begin(PostgresLegacyMigrationOtpStore.DeliveryLease lease,LegacyMigrationOtpCrypto.Payload payload){
+            if(closed.get()||lease==null||payload==null||lease.envelope().purpose()!=com.arman.bank.authservice.domain.LegacyMigrationOtp.Purpose.PHONE||!phone.equals(payload.destination())||!payload.code().matches("[0-9]{6}"))throw new Rejected(503);
+            String text="Your ArMoney account migration phone verification code is "+payload.code()+". Do not share this code.";
+            if(!active.compareAndSet(null,new Expected(lease.deliveryId(),phone,text,System.nanoTime(),lease.presendDeadline())))throw new Rejected(503);
+        }
+        void end(UUID delivery){Expected value=active.get();if(value!=null&&value.delivery().equals(delivery))active.compareAndSet(value,null);}
+        synchronized UUID messageId(UUID delivery){Receipt receipt=receipts.get(delivery);if(receipt==null)throw new Rejected(503);return receipt.message();}
+        private static long remaining(Expected expected){
+            long elapsed=System.nanoTime()-expected.started();
+            long nanos=Math.min(TimeUnit.SECONDS.toNanos(4)-elapsed,Duration.between(Instant.now(),expected.deadline()).toNanos());
+            if(elapsed<0||nanos<=0)throw new Rejected(503);return nanos;
+        }
+        private void forward(HttpExchange exchange){
+            byte[] raw=null,responseBody=null;CompletableFuture<HttpResponse<byte[]>> pending=null;ScheduledFuture<?> timeout=null;
+            var bytes=new ProductionProviderAcceptanceTransport.Bytes(4096);
+            try{
+                var auth=exchange.getRequestHeaders().get("Authorization");
+                if(auth==null||auth.size()!=1||!MessageDigest.isEqual(("Bearer "+key).getBytes(StandardCharsets.US_ASCII),auth.getFirst().getBytes(StandardCharsets.US_ASCII))){exchange.sendResponseHeaders(401,-1);return;}
+                if(closed.get()||!"POST".equals(exchange.getRequestMethod())||!"/api/messages".equals(exchange.getRequestURI().toString())){exchange.sendResponseHeaders(404,-1);return;}
+                Expected expected=active.get();if(expected==null)throw new Rejected(503);
+                timeout=deadlines.schedule(exchange::close,remaining(expected),TimeUnit.NANOSECONDS);
+                var id=exchange.getRequestHeaders().get("Idempotency-Key");var types=exchange.getRequestHeaders().get("Content-Type");
+                if(id==null||id.size()!=1||!expected.delivery().toString().equals(id.getFirst())||types==null||types.size()!=1||!"application/json".equalsIgnoreCase(types.getFirst()))throw new Rejected(503);
+                raw=exchange.getRequestBody().readNBytes(4097);remaining(expected);if(raw.length>4096)throw new Rejected(503);
+                var body=JSON.readTree(ProductionProviderAcceptanceTransport.strictUtf8(raw));CodeIntentHttp.exact(body,Set.of("destination","text","purpose"));
+                for(String field:List.of("destination","text","purpose"))if(!body.path(field).isTextual())throw new Rejected(503);
+                if(!expected.destination().equals(body.path("destination").textValue())||!expected.text().equals(body.path("text").textValue())||!"LEGACY_MIGRATION_PHONE".equals(body.path("purpose").textValue()))throw new Rejected(503);
+                byte[] digest=java.security.MessageDigest.getInstance("SHA-256").digest(raw);
+                synchronized(this){Receipt prior=receipts.get(expected.delivery());if(prior!=null&&!MessageDigest.isEqual(prior.payload(),digest)||prior==null&&receipts.size()>=4)throw new Rejected(503);}
+                var request=HttpRequest.newBuilder(upstream.resolve("/api/messages")).timeout(Duration.ofNanos(remaining(expected)))
+                    .header("Authorization","Bearer "+key).header("Idempotency-Key",expected.delivery().toString()).header("Content-Type","application/json")
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(raw)).build();
+                pending=client.sendAsync(request,ignored->bytes);var response=pending.get(remaining(expected),TimeUnit.NANOSECONDS);responseBody=response.body();remaining(expected);
+                if((response.statusCode()!=200&&response.statusCode()!=201)||response.headers().allValues("Content-Type").size()!=1||!"application/json".equalsIgnoreCase(response.headers().firstValue("Content-Type").orElse("").split(";",2)[0].strip()))throw new Rejected(503);
+                var ack=JSON.readTree(ProductionProviderAcceptanceTransport.strictUtf8(responseBody));CodeIntentHttp.exact(ack,Set.of("id","createdAt","replay"));
+                if(!ack.path("id").isTextual()||!ack.path("createdAt").isIntegralNumber()||!ack.path("createdAt").canConvertToLong()||ack.path("createdAt").longValue()<0||!ack.path("replay").isBoolean()||ack.path("replay").booleanValue()!=(response.statusCode()==200))throw new Rejected(503);
+                UUID message=ProductionProviderAcceptanceTransport.uuid(ack.path("id").textValue());
+                synchronized(this){remaining(expected);Receipt prior=receipts.get(expected.delivery());if(prior!=null&&(!prior.message().equals(message)||!MessageDigest.isEqual(prior.payload(),digest)))throw new Rejected(503);if(prior==null){if(receipts.size()>=4)throw new Rejected(503);receipts.put(expected.delivery(),new Receipt(message,digest));}}
+                remaining(expected);exchange.getResponseHeaders().set("Content-Type","application/json");exchange.sendResponseHeaders(response.statusCode(),responseBody.length);exchange.getResponseBody().write(responseBody);
+            }catch(Exception rejected){try{exchange.sendResponseHeaders(502,-1);}catch(Exception ignored){}}
+            finally{if(timeout!=null)timeout.cancel(false);if(pending!=null)pending.cancel(true);bytes.cancel();if(raw!=null)Arrays.fill(raw,(byte)0);if(responseBody!=null)Arrays.fill(responseBody,(byte)0);exchange.close();}
+        }
+        @Override public void close(){
+            if(!closed.compareAndSet(false,true))return;active.set(null);server.stop(0);client.shutdownNow();executor.shutdownNow();deadlines.shutdownNow();
+            try{if(!executor.awaitTermination(5,TimeUnit.SECONDS)||!deadlines.awaitTermination(5,TimeUnit.SECONDS)||!client.awaitTermination(Duration.ofSeconds(5)))throw new Rejected(503);}catch(InterruptedException interrupted){Thread.currentThread().interrupt();throw new Rejected(503);}
+            synchronized(this){receipts.clear();}
+        }
+        @Override public String toString(){return "PrivateActualSmsReceiptRelay[redacted]";}
     }
     @Override public Map<String,?> journal(Deadline deadline){return reads.read(deadline,sql->{
         var rows=sql.fetch("""
