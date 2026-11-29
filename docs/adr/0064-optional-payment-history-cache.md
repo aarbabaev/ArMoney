@@ -90,8 +90,11 @@ for coalesced reads; hit ratio uses reads as its denominator.
 
 Operational PKI/ACL provisioning is external. A guarded Linux local generator
 creates private CA, runtime TLS and secret directories without network or Docker
-operations; actual generation/interoperability and external role permissions
-require independent runtime verification. Offline guard tests do not prove those.
+operations. Nine offline guard cases passed on Linux, and actual OpenSSL/JDK
+generation, certificate-purpose/hostname checks, private permissions and Java
+PKCS12 entries passed in a network-isolated UID-1000 helper with tmpfs-only
+credentials. This developer proof does not establish live Redis TLS handshakes
+or external role permissions; those require independent runtime verification.
 Compose rendering does not establish certificate correctness, non-root file
 permissions or runtime readiness. Disposable Compose acceptance, independent
 review and exact-head CI remain separate delivery gates. Jedis checks the 512 KiB

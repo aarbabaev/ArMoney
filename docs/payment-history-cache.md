@@ -262,8 +262,19 @@ requires native symlink creation support; missing privilege is a blocked/failing
 prerequisite, not a skipped check. On this Windows host, eight guard cases passed
 and the native symlink case was blocked by that privilege. The same suite then
 passed all nine cases in WSL, including real Linux symlinks, without skips.
-Actual OpenSSL/keytool generation and interoperability inspection remain required;
-the inspected WSL environment has OpenSSL but no `keytool` on its PATH.
+Actual OpenSSL/keytool generation then passed in an isolated helper pinned to
+image ID `sha256:7cf4aea277ca4c4710b769b39aa91dac34d51c313cfddc0065d76acc718b7460`.
+It ran as UID 1000, without network, added capabilities, a Docker socket or private
+host mounts; generated credentials existed only in its private `/proof` tmpfs.
+Checks verified 0700 directories/0600 files and ownership, the separate encrypted
+CA, exact TLS layout, independent password files and ACL hashes/roles, 90-day
+leaves with intended-only EKUs, all three server SANs, rejected wrong hostname
+and certificate purpose, matching keys, a Java trusted-certificate-only truststore,
+the client private-key entry with its CA chain, and unchanged files after a
+refused second generation. Captured inspection output was not printed; only
+sanitized assertions were retained. The container exited and its generated keys
+were discarded. This developer proof does not establish Redis ACL loading,
+actual server/client TLS handshakes, deployment file access or independent review.
 
 Independent review, exact-head CI and disposable Compose acceptance
 remain required before delivery. A rendered Compose file is not evidence that
