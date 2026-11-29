@@ -18,6 +18,27 @@ spec=importlib.util.spec_from_file_location('replica_builder',ROOT/'scripts/prep
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 
 class ReplicaBuilder(unittest.TestCase):
+    def test_fault_helpers_admit_only_single_engine_equivalent_net_admin_capability(self):
+        runtime=object.__new__(m.OwnedRuntime)
+        runtime.ids={'app-gateway':'a'*64,'ai-assistant-service':'b'*64}
+        spec={'image':'sha256:'+'c'*64}
+        for role,target in (('fault-gateway','app-gateway'),('fault-assistant','ai-assistant-service')):
+            row={'Image':spec['image'],'Config':{'Labels':{'com.docker.compose.service':role},'Entrypoint':['/bin/sh'],'Cmd':['-ec','exec sleep 2100']},
+                 'HostConfig':{'NetworkMode':'container:'+runtime.ids[target],'CapAdd':['CAP_NET_ADMIN'],'CapDrop':['ALL'],'ReadonlyRootfs':True,'Tmpfs':{'/var/lib/docker':'rw,noexec,nosuid,size=1048576'}},
+                 'NetworkSettings':{'Networks':{}},'Mounts':[{'Type':'tmpfs','Destination':'/var/lib/docker'}]}
+            with patch.object(m,'image',return_value={'Config':{}},create=True):
+                for caps in (['NET_ADMIN'],['CAP_NET_ADMIN']):
+                    row['HostConfig']['CapAdd']=caps;runtime.admit_row(row,spec)
+                for caps in (None,[],['CAP_SYS_ADMIN'],['net_admin'],['CAP_CAP_NET_ADMIN'],['NET_ADMIN','CAP_NET_ADMIN'],['CAP_NET_ADMIN','CAP_NET_ADMIN'],['CAP_NET_ADMIN','CAP_SYS_ADMIN'],'CAP_NET_ADMIN'):
+                    row['HostConfig']['CapAdd']=caps
+                    with self.assertRaises(RuntimeError):runtime.admit_row(row,spec)
+                row['HostConfig']['CapAdd']=['CAP_NET_ADMIN']
+                for field,value in (('CapDrop',['ALL','ALL']),('Privileged',True),('NetworkMode','host')):
+                    bad=copy.deepcopy(row);bad['HostConfig'][field]=value
+                    with self.assertRaises(RuntimeError):runtime.admit_row(bad,spec)
+                bad=copy.deepcopy(row);bad['Image']='sha256:'+'d'*64
+                with self.assertRaises(RuntimeError):runtime.admit_row(bad,spec)
+
     def reader_fixture(self,directory):
         ca=directory/'ca';ca.mkdir();leaf=directory/'sso-service';leaf.mkdir()
         certificate=m.private(ca/'ca.crt','public-ca-shape-fixture')

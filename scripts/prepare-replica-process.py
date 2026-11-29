@@ -135,7 +135,7 @@ def private_failure(error):
     if globals().get('private_render_reason') is not None:result['reason']=private_render_reason
     return result
 
-RUNTIME_STEPS=('COMPOSE','CONTAINER_IDENTITY','RESOURCE_IDENTITY','ROW_IMAGE','ROW_NETWORK','ROW_ALIASES','ROW_USER','ROW_ENVIRONMENT','ROW_COMMAND','ROW_MOUNTS','ROW_BINDS','ROW_TMPFS','RESOURCE_GRAPH','FIXTURE_IMAGE_VOLUMES','TOOL_ADMIT','TOOL_START','TOOL_EXIT','CLEANUP_INVENTORY','CLEANUP_CONTAINERS','CLEANUP_RESOURCES')
+RUNTIME_STEPS=('COMPOSE','CONTAINER_IDENTITY','RESOURCE_IDENTITY','ROW_IMAGE','ROW_CAPABILITIES','ROW_NETWORK','ROW_ALIASES','ROW_USER','ROW_ENVIRONMENT','ROW_COMMAND','ROW_MOUNTS','ROW_BINDS','ROW_TMPFS','RESOURCE_GRAPH','FIXTURE_IMAGE_VOLUMES','TOOL_ADMIT','TOOL_START','TOOL_EXIT','CLEANUP_INVENTORY','CLEANUP_CONTAINERS','CLEANUP_RESOURCES')
 runtime_step=None
 RUNTIME_ROLES=frozenset((*JAVA,'gateway-g2','auth-b','user-b','wallet-b','payment-b','ledger-b','ai-assistant-service','assistant-b','edge','sso-service','sso-auth-peer','production-controller','rpc-probe','provider-email-receiver','sms-sandbox','replica-proof-probe','redis-quota','fault-gateway','fault-assistant','auth-db','user-db','wallet-db','payment-db','ledger-db','assistant-db','sso-db'))
 runtime_role=None
@@ -426,7 +426,8 @@ class OwnedRuntime:
             target='app-gateway' if role=='fault-gateway' else 'ai-assistant-service'
             need(target in self.ids and hc['NetworkMode']=='container:'+self.ids[target])
             need(row['Image']==spec['image'] and row['Config'].get('Entrypoint')==['/bin/sh'] and row['Config'].get('Cmd')==['-ec','exec sleep 2100'])
-            need(not hc.get('Privileged') and set(hc.get('CapAdd') or [])=={'NET_ADMIN'} and set(hc.get('CapDrop') or [])=={'ALL'})
+            runtime_checkpoint('ROW_CAPABILITIES',role)
+            need(not hc.get('Privileged') and hc.get('CapAdd') in (['NET_ADMIN'],['CAP_NET_ADMIN']) and hc.get('CapDrop')==['ALL'])
             need(not any(hc.get(k) for k in ('PortBindings','PublishAllPorts','Devices','DeviceRequests','VolumesFrom','PidMode','UTSMode','UsernsMode','Binds')))
             need(hc.get('ReadonlyRootfs') and not row['NetworkSettings']['Networks'])
             need(set(hc.get('Tmpfs') or {})=={'/var/lib/docker'})
