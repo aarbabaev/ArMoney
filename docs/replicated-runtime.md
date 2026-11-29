@@ -193,3 +193,10 @@ deduplicated Payment inbox application; it does not mean one physical Kafka
 delivery. Image provenance, live resource custody, selected case results and
 cleanup receipts must all pass independently. Source review and offline guards
 do not establish that these runtime cases have executed successfully.
+
+The disposable probe installs Git from signature-checked default Alpine package
+repositories during image build only. Its base images are pinned, but the APK
+indexes are mutable; the proof records the installed package manifest, Git
+version, image identity and manifest hash. A read-only, network-disabled image
+audit checks that provenance before use. Runtime probes use the exact mounted
+checkout as their working directory and disable optional Git index writes.

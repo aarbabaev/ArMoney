@@ -64,6 +64,7 @@ class ReplicaBuilder(unittest.TestCase):
                 changed=copy.deepcopy(row);changed['HostConfig'][field]=value;bad.append(changed)
             changed=copy.deepcopy(row);changed['Mounts'][0]['Type']='bind';bad.append(changed)
             changed=copy.deepcopy(row);changed['Image']='sha256:'+'d'*64;bad.append(changed)
+            changed=copy.deepcopy(row);changed['Config']['WorkingDir']='/outside-checkout';bad.append(changed)
             changed=copy.deepcopy(row);changed['NetworkSettings']['Networks'][network]['Aliases'].append('gateway-g1');bad.append(changed)
             for changed in bad:
                 with self.assertRaises(RuntimeError):runtime.admit_row(changed,desired)
@@ -179,5 +180,51 @@ class ReplicaBuilder(unittest.TestCase):
         with self.assertRaises(RuntimeError):m.validate_database_scopes(changed)
         changed=copy.deepcopy(model);changed['services']['user-b']['environment']['USER_SHARD_IDS']='external'
         with self.assertRaises(RuntimeError):m.validate_database_scopes(changed)
+
+    def test_probe_recipe_has_build_only_git_and_explicit_checkout_workdir(self):
+        recipe=m.probe_recipe()
+        self.assertIn('FROM '+m.PINS['python'],recipe)
+        self.assertIn('RUN apk add --no-cache git',recipe)
+        self.assertIn('WORKDIR /work/ArMoney/ArMoney',recipe)
+        self.assertIn('git --version > /usr/local/share/replica-proof/git-version',recipe)
+        self.assertIn('apk info -v > /tmp/replica-proof-packages',recipe)
+        self.assertNotIn('--allow-untrusted',recipe)
+        self.assertNotIn('--no-check-certificate',recipe)
+        text=(ROOT/'scripts/prepare-replica-process.py').read_text()
+        self.assertIn("'--network=default'",text)
+        self.assertIn("'working_dir':str(ROOT)",text)
+        self.assertIn("'GIT_OPTIONAL_LOCKS':'0'",text)
+        self.assertIn('working_dir: /work/ArMoney/ArMoney',(ROOT/'compose.replicated-runtime-acceptance.yaml').read_text())
+
+    def test_actual_public_package_provenance_bound_to_image_and_successful_audit_exit(self):
+        identity='sha256:'+'a'*64;audit='b'*64;nonce='c'*32
+        image={'Config':{'WorkingDir':'/work/ArMoney/ArMoney','Labels':{'io.armoney.replica.probe.recipe-version':'1','io.armoney.replica.probe.package-policy':'signed-apk-index-mutable-build-only'}}}
+        calls=[];created=[];exit_code=[0]
+        def docker(*args,**kwargs):
+            calls.append(args)
+            if args[0]=='create':created.extend(args);return audit
+            if args[0]=='inspect':
+                return json.dumps([{'Id':audit,'Image':identity,'Name':'/replica-probe-package-audit-'+nonce,
+                    'Config':{'Labels':{m.LABEL:nonce},'Entrypoint':['/bin/sh'],'Cmd':['-ec',created[-1]]},
+                    'HostConfig':{'NetworkMode':'none','Privileged':False,'ReadonlyRootfs':True,'Tmpfs':{'/tmp':''}},
+                    'Mounts':[],'State':{'Running':False,'ExitCode':exit_code[0]}}])
+            if args[0]=='start':return 'git version 2.52.0\nalpine-baselayout-3.7.0-r0\ngit-2.52.0-r0\n'
+            if args[0]=='rm':return ''
+            raise AssertionError('unexpected fake operation')
+        with tempfile.TemporaryDirectory() as temp,patch.object(m,'image',return_value=image,create=True),patch.object(m,'docker',side_effect=docker,create=True):
+            proof=m.probe_provenance(identity,Path(temp),nonce)
+            self.assertEqual(proof['image'],identity)
+            self.assertEqual(proof['git_version'],'git version 2.52.0')
+            self.assertEqual(proof['recipe_version'],1)
+            self.assertIn('mutable',proof['package_policy'])
+            self.assertEqual(len(proof['apk_manifest_sha256']),64)
+            self.assertIn('git-2.52.0-r0',proof['apk_manifest'])
+            self.assertTrue(all('apk add' not in str(call) for call in calls))
+            exit_code[0]=1
+            with self.assertRaises(RuntimeError):m.probe_provenance(identity,Path(temp),nonce)
+        bad=copy.deepcopy(image);bad['Config']['WorkingDir']='/'
+        with tempfile.TemporaryDirectory() as temp,patch.object(m,'image',return_value=bad,create=True),patch.object(m,'docker',create=True) as engine,self.assertRaises(RuntimeError):
+            m.probe_provenance(identity,Path(temp),nonce)
+        engine.assert_not_called()
 
 if __name__=='__main__':unittest.main()

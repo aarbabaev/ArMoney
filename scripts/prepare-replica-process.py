@@ -92,6 +92,51 @@ def private_input(path):
     need(not any(parent.is_symlink() for parent in (path,*path.parents)))
     return path
 
+def probe_recipe():
+    return ('FROM '+PINS['netadmin']+' AS cli\nFROM '+PINS['python']+'\n'
+            'RUN apk add --no-cache git\n'
+            'COPY --from=cli /usr/local/bin/docker /usr/local/bin/docker\n'
+            'RUN set -eu; mkdir -p /usr/local/share/replica-proof; '
+            'git --version > /usr/local/share/replica-proof/git-version; '
+            'apk info -v > /tmp/replica-proof-packages; '
+            'LC_ALL=C sort /tmp/replica-proof-packages > /usr/local/share/replica-proof/apk-manifest; '
+            'rm /tmp/replica-proof-packages\n'
+            'WORKDIR /work/ArMoney/ArMoney\nENTRYPOINT []\n')
+
+def probe_provenance(identity,directory,nonce):
+    """Actual installed public package metadata, without any runtime package fetch."""
+    row=image(identity);labels=row['Config'].get('Labels') or {}
+    need(labels.get('io.armoney.replica.probe.recipe-version')=='1')
+    need(labels.get('io.armoney.replica.probe.package-policy')=='signed-apk-index-mutable-build-only')
+    need(row['Config'].get('WorkingDir')=='/work/ArMoney/ArMoney')
+    name='replica-probe-package-audit-'+nonce
+    script=('set -eu; test "$(git --version)" = "$(cat /usr/local/share/replica-proof/git-version)"; '
+            'apk info -v > /tmp/current; LC_ALL=C sort /tmp/current > /tmp/sorted; '
+            'cmp /tmp/sorted /usr/local/share/replica-proof/apk-manifest; '
+            'git --version; cat /usr/local/share/replica-proof/apk-manifest')
+    audit=docker('create','--name',name,'--network=none','--entrypoint','/bin/sh','--read-only','--cap-drop=ALL','--security-opt=no-new-privileges:true','--tmpfs','/tmp',
+                 '--label',LABEL+'='+nonce,identity,'-ec',script).strip()
+    try:
+        actual=json.loads(docker('inspect',audit))[0];hc=actual['HostConfig']
+        need(actual['Id']==audit and actual['Image']==identity and actual['Name']=='/'+name and actual['Config']['Labels'].get(LABEL)==nonce)
+        need(hc['NetworkMode']=='none' and not hc['Privileged'] and hc['ReadonlyRootfs'] and not hc.get('Binds'))
+        need(not any(hc.get(k) for k in ('PortBindings','Devices','DeviceRequests','VolumesFrom','CapAdd')))
+        need(actual['Config']['Entrypoint']==['/bin/sh'] and actual['Config']['Cmd']==['-ec',script])
+        need(set(hc.get('Tmpfs') or {})=={'/tmp'} and all(m['Type']=='tmpfs' and m['Destination']=='/tmp' for m in actual['Mounts']))
+        raw=docker('start','-a',audit,timeout=60)
+        state=json.loads(docker('inspect',audit))[0]['State'];need(not state['Running'] and state['ExitCode']==0)
+        lines=raw.splitlines();need(lines and re.fullmatch(r'git version [0-9][A-Za-z0-9.+_-]*',lines[0]) is not None)
+        packages=lines[1:];need(0<len(packages)<=512 and all(re.fullmatch(r'[\x20-\x7e]{1,1024}',line) for line in packages))
+        need(any(line.startswith('git-') for line in packages))
+        manifest='\n'.join(packages)+'\n';digest=hashlib.sha256(manifest.encode('utf-8')).hexdigest()
+        private(directory/'probe-apk-manifest.txt',manifest)
+        return {'schema_version':1,'recipe_version':1,'package_policy':'signed-apk-index-mutable-build-only','base_image':PINS['python'],
+                'image':identity,'git_version':lines[0],'apk_manifest_sha256':digest,'apk_manifest':packages,'index_mutability':'Alpine signed package indexes may change between builds'}
+    finally:
+        actual=json.loads(docker('inspect',audit))[0]
+        need(actual['Id']==audit and actual['Name']=='/'+name and actual['Config']['Labels'].get(LABEL)==nonce)
+        docker('rm','-f',audit)
+
 def strip_known_ports(name,row):
     if row.get('ports'):
         need(name in ('app-gateway','edge'))
@@ -162,14 +207,15 @@ def build_images(directory, revision, archive_sha, nonce, source_context):
         docker('rm',audit)
     # Probe includes the actual Docker CLI, never a mocked financial adapter.
     context = directory / 'probe'; context.mkdir()
-    (context / 'Dockerfile').write_text('FROM '+PINS['netadmin']+' AS cli\nFROM '+PINS['python']+'\nCOPY --from=cli /usr/local/bin/docker /usr/local/bin/docker\nENTRYPOINT []\n')
+    (context / 'Dockerfile').write_text(probe_recipe())
     tag = 'armoney-replica-proof/probe:' + nonce
-    docker('build','--pull=false','--network=none','--label','io.armoney.replica.source-revision='+revision,'--label','io.armoney.replica.source-archive-sha256='+archive_sha,'--tag',tag,str(context),timeout=600)
+    docker('build','--pull=false','--network=default','--label','io.armoney.replica.source-revision='+revision,'--label','io.armoney.replica.source-archive-sha256='+archive_sha,
+           '--label','io.armoney.replica.probe.recipe-version=1','--label','io.armoney.replica.probe.package-policy=signed-apk-index-mutable-build-only','--tag',tag,str(context),timeout=600)
     images['probe'] = image(tag)['Id']
     for role, identity in images.items():
         labels = image(identity)['Config'].get('Labels') or {}
         need(labels.get('io.armoney.replica.source-revision') == revision and labels.get('io.armoney.replica.source-archive-sha256') == archive_sha)
-    return images
+    return images,probe_provenance(images['probe'],directory,nonce)
 
 class OwnedRuntime:
     def __init__(self, project, nonce, path, revision, daemon):
@@ -237,6 +283,7 @@ class OwnedRuntime:
             wanted=set((settings or {}).get('aliases',[]));actual=set(row['NetworkSettings']['Networks'][self.model['networks'][network]['name']].get('Aliases') or [])
             need(wanted<=actual and actual<=wanted|{role,row['Name'].removeprefix('/'),row['Id'][:12]})
         need(row['Config'].get('User','') == spec.get('user',defaults.get('User','')))
+        need(row['Config'].get('WorkingDir','') == spec.get('working_dir',defaults.get('WorkingDir','')))
         pairs=[value.split('=',1) for value in row['Config'].get('Env') or []]
         need(all(len(value)==2 for value in pairs) and len({value[0] for value in pairs})==len(pairs))
         actual_env=dict(pairs)
@@ -528,8 +575,9 @@ def main():
         report['source_archive_sha256']=canonical_source(archive,revision,os.environ['REPLICA_PROCESS_EXPECTED_ARCHIVE_SHA256'])
         context=directory/'source';context.mkdir();safe_extract(archive,context)
         stage='BUILD_NORMAL_IMAGES'
-        images=build_images(directory,revision,report['source_archive_sha256'],nonce,context)
+        images,package_provenance=build_images(directory,revision,report['source_archive_sha256'],nonce,context)
         report['artifact_attestation']={'version':1,'source_revision':revision,'source_archive_sha256':report['source_archive_sha256'],'roles':images}
+        report['probe_package_provenance']=package_provenance
         report['normal_publish_fixture_absent']=True
         stage='FRESH_KAFKA'
         K=module(ROOT/'scripts/kafka-smoke.py','replica_kafka_custody')
@@ -557,10 +605,10 @@ def main():
         admin=directory/'admin'
         faults_json=private(directory/'faults.json',{'admin':{'host':'redis-quota','port':6379,'ca':str(admin/'ca.crt'),'cert':str(admin/'certificate.crt'),
             'key':str(admin/'key.pem'),'username':'replica-proof-admin','password_file':str(admin/'password')},'gateways_helper':'fault-gateway','assistant_helper':'fault-assistant'})
-        probe_env={'CI':'true','ARMONEY_DISPOSABLE_CI':'true','ARMONEY_REPLICA_ACCEPTANCE_ISOLATED':'true','DOCKER_HOST':HOST,'GITHUB_WORKSPACE':str(ROOT),
+        probe_env={'CI':'true','ARMONEY_DISPOSABLE_CI':'true','ARMONEY_REPLICA_ACCEPTANCE_ISOLATED':'true','DOCKER_HOST':HOST,'GITHUB_WORKSPACE':str(ROOT),'GIT_OPTIONAL_LOCKS':'0',
                    'REPLICA_PROCESS_EXPECTED_ARCHIVE_SHA256':report['source_archive_sha256']}
         helper_env=private(directory/'helper.env',''.join(key+'='+value+'\n' for key,value in probe_env.items()))
-        probe={'image':images['probe'],'user':'0:0','read_only':True,'cap_drop':['ALL'],'security_opt':['no-new-privileges:true'],'tmpfs':['/tmp'],
+        probe={'image':images['probe'],'user':'0:0','working_dir':str(ROOT),'read_only':True,'cap_drop':['ALL'],'security_opt':['no-new-privileges:true'],'tmpfs':['/tmp'],
                'entrypoint':['python3','-B',str(ROOT/'scripts/replicated-runtime-acceptance.py')],
                'command':['--marker',str(marker_path),'--model',str(project_path),'--sessions',str(sessions),'--quota',str(quota_json),'--metrics',str(metrics_json),'--faults',str(faults_json),'--edge',str(edge_json),'--output',str(output/'qa.json'),'--mode',mode],
                'environment':probe_env,'networks':{'bank':None,'quota-admission':None},'labels':{LABEL:nonce},

@@ -4,6 +4,7 @@ services:
   replica-proof-probe:
     image: ${REPLICA_PROOF_PROBE_IMAGE:?Immutable probe image required}
     pull_policy: never
+    working_dir: /work/ArMoney/ArMoney
     entrypoint: [python3, -B, /work/ArMoney/ArMoney/scripts/replicated-runtime-acceptance.py]
     command: [--marker, /work/proof/marker.json, --model, /work/proof/runtime.json, --sessions, /work/proof/sessions.json, --quota, /work/proof/quota.json, --metrics, /work/proof/metrics.json, --faults, /work/proof/faults.json, --edge, /work/proof/edge.json, --output, /artifacts/replicas/result.json, --mode, full]
     read_only: true
