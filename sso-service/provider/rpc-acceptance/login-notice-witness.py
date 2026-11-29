@@ -215,6 +215,23 @@ class ObservedWire:
         return result
 
 
+def concurrent_result(core,responses):
+    """One completed admission; an in-flight loser has no token authority."""
+    statuses=[response[0] for response in responses]
+    require(len(statuses)==2 and sorted(statuses) in ([200,401],[200,503]),19,
+            http_status=next((status for status in statuses if status not in (200,401)),statuses[0] if statuses else 0))
+    loser=next(response for response in responses if response[0]!=200)
+    document=core.parse_json(loser[2])
+    def no_token(value):
+        if type(value) is dict:return all(key not in {'access_token','refresh_token','id_token','token'} and no_token(item) for key,item in value.items())
+        if type(value) is list:return all(no_token(item) for item in value)
+        return True
+    require(type(document) is dict and no_token(document),19,http_status=loser[0])
+    winner=core.parse_json(next(response for response in responses if response[0]==200)[2])
+    require(type(winner) is dict and type(winner.get('access_token')) is str and re.fullmatch(r'[A-Za-z0-9_-]{43}',winner['access_token']),8)
+    return winner
+
+
 def execute(core, wire, ports, sink, deadline, diagnostic=None):
     """Only real public/Keycloak calls and fixed read-only evidence ports at runtime.
     ports.snapshot(deadline) returns counts from fixed-owner Auth outbox/proof rows.
@@ -257,14 +274,18 @@ def execute(core, wire, ports, sink, deadline, diagnostic=None):
     stage(26);form,nonce=core.fresh_code(wire)
     stage(27);tokens=core.token_response(wire,form,nonce)
     stage(28);core.proof(core.introspect(wire,tokens['access_token']),True)
+    sessions_before=core.session_count(wire)
     # Independent HTTP clients avoid sharing the browser cookie jar across threads.
     def concurrent_exchange(_):
         own=core.Wire(wire.data);own.deadline=deadline
-        return own.request(wire.data['gateway_origin']+'/v1/auth/sso',document={'access_token':tokens['access_token']})[0]
+        return own.request(wire.data['gateway_origin']+'/v1/auth/sso',document={'access_token':tokens['access_token']})
     with ThreadPoolExecutor(max_workers=2) as executor:
         futures=[executor.submit(concurrent_exchange,i) for i in range(2)]
-        statuses=[future.result(timeout=max(.1,deadline-time.monotonic())) for future in futures]
-    require(sorted(statuses)==[200,401],19,http_status=next((status for status in statuses if status not in (200,401)),statuses[0]))
+        responses=[future.result(timeout=max(.1,deadline-time.monotonic())) for future in futures]
+    concurrent_result(core,responses)
+    require(core.session_count(wire)==sessions_before+1,20)
     final=settle();require(final['intent_count']==after['intent_count']+1 and final['sent_count']==after['sent_count']+1 and sink.snapshot()['accepted']==accepted+2,20)
+    require_http(exchange(tokens['access_token'])[0],401,12);stable(final)
+    require(core.session_count(wire)==sessions_before+1 and sink.snapshot()['accepted']==accepted+2,20)
     require_http(wire.request(wire.data['gateway_origin']+'/v1/auth/me',headers={'Authorization':'Bearer '+session['access_token']})[0],200,21)
     return ['genuine_login_notice_starttls','login_notice_refresh_replay_exclusion','login_notice_concurrent_event_dedup','managed_cutover_legacy_admission_denied']

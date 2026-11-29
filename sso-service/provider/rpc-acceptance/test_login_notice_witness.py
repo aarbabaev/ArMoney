@@ -18,6 +18,53 @@ N=importlib.util.module_from_spec(spec);spec.loader.exec_module(N)
 OPENSSL=shutil.which('openssl') or (r'C:\Program Files\Git\usr\bin\openssl.exe' if Path(r'C:\Program Files\Git\usr\bin\openssl.exe').is_file() else None)
 
 class EvidenceTests(unittest.TestCase):
+    def test_concurrent_result_requires_one_winner_and_token_free_loser(self):
+        import json
+        from types import SimpleNamespace
+        core=SimpleNamespace(parse_json=json.loads)
+        winner=(200,{},json.dumps({'access_token':'a'*43}).encode())
+        for status in (401,503):
+            self.assertEqual(N.concurrent_result(core,[winner,(status,{},b'{"error":"rejected"}')]),{'access_token':'a'*43})
+        for pair in ([(503,{},b'{}')]*2,[winner,winner],
+                [winner,(503,{},b'{"access_token":"forbidden"}')],
+                [winner,(401,{},b'{"error":{"token":"forbidden"}}')],
+                [winner,(429,{},b'{}')]):
+            with self.subTest(statuses=[row[0] for row in pair]),self.assertRaises(N.NoticeRejected):N.concurrent_result(core,pair)
+    def test_concurrency_sequence_keeps_exact_session_notice_and_terminal_replay_checks(self):
+        import ast
+        source=(HERE/'login-notice-witness.py').read_text();tree=ast.parse(source)
+        execute=next(node for node in tree.body if isinstance(node,ast.FunctionDef) and node.name=='execute')
+        segment=ast.get_source_segment(source,execute)
+        self.assertLess(segment.index('concurrent_result(core,responses)'),segment.rindex('require_http(exchange(tokens'))
+        self.assertEqual(segment.count('core.session_count(wire)==sessions_before+1'),2)
+        self.assertIn("final['intent_count']==after['intent_count']+1",segment)
+        self.assertIn("final['sent_count']==after['sent_count']+1",segment)
+        self.assertIn('stable(final)',segment)
+
+    def test_actual_concurrency_tail_rejects_bad_terminal_replay_and_count_deltas(self):
+        import ast,json,copy
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        tree=ast.parse((HERE/'login-notice-witness.py').read_text())
+        execute=next(node for node in tree.body if isinstance(node,ast.FunctionDef) and node.name=='execute')
+        start=next(i for i,node in enumerate(execute.body) if isinstance(node,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='sessions_before' for t in node.targets))
+        for replay,sessions,delta,valid in ((401,1,1,True),(200,1,1,False),(401,2,1,False),(401,1,2,False)):
+            with self.subTest(replay=replay,sessions=sessions,delta=delta):
+                responses=iter([(200,{},json.dumps({'access_token':'a'*43}).encode()),(503,{},b'{"error":"unavailable"}')])
+                core=SimpleNamespace(Wire=lambda data:SimpleNamespace(request=lambda *a,**k:next(responses)),
+                    parse_json=json.loads,session_count=Mock(side_effect=[0,sessions,sessions]))
+                wire=SimpleNamespace(data={'gateway_origin':'https://fixture.local:8443'},request=lambda *a,**k:(200,{},b'{}'))
+                final=dict(intent_count=1+delta,sent_count=1+delta,pending_count=0,trusted_event_count=1+delta)
+                scope=dict(vars(N),core=core,wire=wire,deadline=time.monotonic()+2,tokens={'access_token':'private'},
+                    after=dict(intent_count=1,sent_count=1),accepted=0,sink=SimpleNamespace(snapshot=lambda:{'accepted':2}),
+                    settle=lambda:final,exchange=lambda token:(replay,{},b'{}'),stable=Mock(),session={'access_token':'old'})
+                function=ast.FunctionDef(name='tail',args=ast.arguments(posonlyargs=[],args=[],kwonlyargs=[],kw_defaults=[],defaults=[]),
+                    body=copy.deepcopy(execute.body[start:]),decorator_list=[])
+                module=ast.fix_missing_locations(ast.Module(body=[function],type_ignores=[]));exec(compile(module,'actual-witness-tail','exec'),scope)
+                if valid:self.assertEqual(len(scope['tail']()),4)
+                else:
+                    with self.assertRaises(N.NoticeRejected):scope['tail']()
+
     def test_actual_witness_refreshes_before_consumed_code_detaches_client_session(self):
         from types import SimpleNamespace
         from unittest.mock import Mock
