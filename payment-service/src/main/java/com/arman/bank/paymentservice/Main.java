@@ -46,10 +46,7 @@ public final class Main {
         PaymentResultLookup lookup;
         try {
             if (configuration.outboundEnabled()) {
-                var grpcPeers = new GrpcPaymentPeers(configuration,
-                    RpcEndpoint.parse(ServiceRuntime.required("USER_GRPC_TARGET")),
-                    RpcEndpoint.parse(ServiceRuntime.required("WALLET_GRPC_TARGET")),
-                    RpcEndpoint.parse(ServiceRuntime.required("LEDGER_GRPC_TARGET")), httpPeers);
+                var grpcPeers = new GrpcPaymentPeers(configuration, System.getenv(), httpPeers);
                 peers = grpcPeers;
                 lookup = grpcPeers;
             } else {
@@ -105,8 +102,7 @@ public final class Main {
             if (!sagaConfig.recoveryFenced) worker.start();
             if (sagaWorker != null) sagaWorker.start();
             if (configuration.outboundEnabled() && !sagaConfig.recoveryFenced && (emailConfig.enabled || smsConfig.enabled))
-                contacts = new GrpcNotificationContacts(configuration, RpcEndpoint.parse(ServiceRuntime.required("AUTH_GRPC_TARGET")),
-                    emailConfig.enabled ? RpcEndpoint.parse(ServiceRuntime.required("USER_GRPC_TARGET")) : null);
+                contacts = new GrpcNotificationContacts(configuration, System.getenv(), emailConfig.enabled);
             if (emailConfig.enabled && !sagaConfig.recoveryFenced) {
                 delivery = new MailtrapDelivery(emailConfig, contacts);
                 emailWorker = new EmailWorker(new PostgresEmailOutbox(db), delivery, emailConfig.mode,

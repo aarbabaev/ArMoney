@@ -26,6 +26,18 @@ public final class GrpcNotificationContacts implements EmailRecipientLookup, Sms
         }
         auth = a; users = u;
     }
+    /** Optional profile reads stay separate from the mandatory current Auth contact authority. */
+    public GrpcNotificationContacts(RpcConfiguration config, java.util.Map<String, String> environment,
+            boolean profileReads) throws IOException {
+        RpcChannels a = null, u = null;
+        try {
+            a = RpcChannels.openCore(config, environment, "AUTH_GRPC_TARGET", AuthRpcGrpc.SERVICE_NAME);
+            if (profileReads) u = RpcChannels.openCore(config, environment, "USER_GRPC_TARGET", UserRpcGrpc.SERVICE_NAME);
+        } catch (IOException | RuntimeException failure) {
+            if (u != null) u.close(); if (a != null) a.close(); throw failure;
+        }
+        auth = a; users = u;
+    }
     private AuthRpcGrpc.AuthRpcBlockingStub auth(UUID owner, int seconds) {
         return RpcCalls.bounded(RpcCalls.withContext(AuthRpcGrpc.newBlockingStub(auth.channel()).withMaxInboundMessageSize(8192), owner, null, null), Duration.ofSeconds(seconds));
     }

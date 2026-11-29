@@ -26,6 +26,20 @@ public final class GrpcPaymentPeers implements PaymentPeers, PaymentResultLookup
         catch (IOException | RuntimeException e) { if (u != null) u.close(); if (w != null) w.close(); if (l != null) l.close(); throw e; }
         users = u; wallets = w; ledger = l;
     }
+    /** Deployment-owned ordinary peers; migration purpose channels never enter these pools. */
+    public GrpcPaymentPeers(RpcConfiguration config, java.util.Map<String, String> environment,
+            HttpPaymentPeers posting) throws IOException {
+        this.posting = posting;
+        RpcChannels u = null, w = null, l = null;
+        try {
+            u = RpcChannels.openCore(config, environment, "USER_GRPC_TARGET", UserRpcGrpc.SERVICE_NAME);
+            w = RpcChannels.openCore(config, environment, "WALLET_GRPC_TARGET", WalletRpcGrpc.SERVICE_NAME);
+            l = RpcChannels.openCore(config, environment, "LEDGER_GRPC_TARGET", LedgerRpcGrpc.SERVICE_NAME);
+        } catch (IOException | RuntimeException failure) {
+            if (l != null) l.close(); if (w != null) w.close(); if (u != null) u.close(); throw failure;
+        }
+        users = u; wallets = w; ledger = l;
+    }
     private static Duration remaining(long deadline) throws IOException {
         long n = Math.min(TimeUnit.SECONDS.toNanos(6), deadline - System.nanoTime());
         if (n <= 0) throw new IOException("Peer deadline exceeded");

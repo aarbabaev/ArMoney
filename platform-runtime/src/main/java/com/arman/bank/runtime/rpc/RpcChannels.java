@@ -16,6 +16,22 @@ public final class RpcChannels implements AutoCloseable {
         RpcClientMethodPolicy core = RpcClientMethodPolicy.core(configuration.serviceKey());
         return open(configuration, endpoint, method -> core, RpcLimits.RESPONSE_BYTES);
     }
+    /** Ordinary core destination; opt-in static membership never applies to purpose channels. */
+    public static RpcChannels openCore(RpcConfiguration configuration, Map<String, String> env,
+            String singularTargetName, String exactHealthServiceName) throws IOException {
+        if (!RpcPoolConfiguration.enabled(env)) return open(configuration, RpcEndpoint.parse(env.get(singularTargetName)));
+        var endpoints = RpcPoolConfiguration.endpoints(env, singularTargetName);
+        var channels = new java.util.ArrayList<ManagedChannel>();
+        try {
+            for (RpcEndpoint endpoint : endpoints) channels.add(open(configuration, endpoint).channel());
+            return new RpcChannels(new RpcEndpointPool(channels, exactHealthServiceName));
+        } catch (IOException | RuntimeException failure) {
+            channels.forEach(ManagedChannel::shutdownNow);
+            throw failure;
+        }
+    }
+    /** Pool readiness is exact-service authenticated health; singleton behavior remains unchanged. */
+    public boolean ready() { return channel instanceof RpcEndpointPool pool ? pool.ready() : !channel.isShutdown(); }
     /** Exact method allowlist. No shared service key is read, required or attached. */
     public static RpcChannels openPurpose(RpcConfiguration configuration, RpcEndpoint endpoint,
             Map<String, RpcClientMethodPolicy> methodPolicies) throws IOException {
@@ -92,7 +108,7 @@ public final class RpcChannels implements AutoCloseable {
     }
     public ManagedChannel channel() { return channel; }
     private static void cancelResponse(ClientCall<?, ?> call) { call.cancel("Private RPC response exceeds limit", null); }
-    private static <Q, A> ClientCall<Q, A> rejected(Status status) {
+    static <Q, A> ClientCall<Q, A> rejected(Status status) {
         return new ClientCall<>() {
             @Override public void start(Listener<A> listener, Metadata headers) { listener.onClose(status, new Metadata()); }
             @Override public void request(int count) {}

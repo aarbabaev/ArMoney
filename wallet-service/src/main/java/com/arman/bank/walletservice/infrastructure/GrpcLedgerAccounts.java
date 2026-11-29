@@ -15,6 +15,10 @@ public final class GrpcLedgerAccounts implements LedgerPeer {
     public GrpcLedgerAccounts(RpcConfiguration configuration, RpcEndpoint endpoint) throws IOException {
         channel = RpcChannels.open(configuration, endpoint);
     }
+    /** Deployment-owned ordinary ledger membership; the platform owns validation and routing. */
+    public GrpcLedgerAccounts(RpcConfiguration configuration, java.util.Map<String, String> environment) throws IOException {
+        channel = RpcChannels.openCore(configuration, environment, "LEDGER_GRPC_TARGET", LedgerRpcGrpc.SERVICE_NAME);
+    }
     private LedgerRpcGrpc.LedgerRpcBlockingStub stub(Wallet wallet) {
         return RpcCalls.bounded(RpcCalls.withContext(LedgerRpcGrpc.newBlockingStub(channel.channel()),
             wallet.ownerId(), null, null), Duration.ofSeconds(5));

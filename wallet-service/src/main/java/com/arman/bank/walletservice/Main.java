@@ -23,7 +23,7 @@ public final class Main {
         String key = ServiceRuntime.required("INTERNAL_AUTH_KEY");
         var configuration = RpcConfiguration.from(System.getenv());
         LedgerPeer ledger = configuration.outboundEnabled()
-            ? new GrpcLedgerAccounts(configuration, com.arman.bank.runtime.rpc.RpcEndpoint.parse(ServiceRuntime.required("LEDGER_GRPC_TARGET")))
+            ? new GrpcLedgerAccounts(configuration, System.getenv())
             : new HttpLedgerAccounts(ServiceRuntime.required("LEDGER_BASE_URL"), key);
         Database database = null;
         WalletProvisioner provisioner = null;
