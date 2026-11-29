@@ -217,4 +217,22 @@ class GrpcPaymentPeersSpec extends Specification {
         cleanup:
         http?.stop(0)
     }
+    def 'ledger not found with unexpected retry metadata remains unknown'() {
+        given:
+        def retry = retrySeconds
+        connect(new LedgerRpcGrpc.LedgerRpcImplBase() {
+            @Override void getConfirmedResult(PaymentIdRequest r, StreamObserver<ConfirmedResultReply> o) {
+                o.onNext(ConfirmedResultReply.newBuilder().setRejection(Rejection.newBuilder()
+                    .setCode(RejectionCode.NOT_FOUND_REJECTED).setRetryAfterSeconds(retry)).build())
+                o.onCompleted()
+            }
+        })
+        com.arman.bank.paymentservice.application.PaymentResultLookup lookup = client
+        when:
+        lookup.lookup(payment())
+        then:
+        thrown(IOException)
+        where:
+        retrySeconds << [0, 30, -1]
+    }
 }

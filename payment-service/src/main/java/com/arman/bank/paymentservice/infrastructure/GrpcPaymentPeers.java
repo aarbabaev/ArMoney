@@ -85,7 +85,9 @@ public final class GrpcPaymentPeers implements PaymentPeers, PaymentResultLookup
             var reply = RpcCalls.bounded(RpcCalls.withContext(LedgerRpcGrpc.newBlockingStub(ledger.channel()), payment.requesterId(), null, null), Duration.ofSeconds(6))
                 .getConfirmedResult(com.arman.bank.rpc.ledger.v1.PaymentIdRequest.newBuilder().setPaymentId(payment.id().toString()).build());
             if (!reply.hasConfirmedResult()) {
-                if (reply.hasRejection() && reply.getRejection().getCode() == com.arman.bank.rpc.ledger.v1.RejectionCode.NOT_FOUND_REJECTED)
+                if (reply.hasRejection() && reply.getRejection().hasCode()
+                        && reply.getRejection().getCode() == com.arman.bank.rpc.ledger.v1.RejectionCode.NOT_FOUND_REJECTED
+                        && !reply.getRejection().hasRetryAfterSeconds())
                     return java.util.Optional.empty();
                 throw new IOException("Ledger result unavailable");
             }

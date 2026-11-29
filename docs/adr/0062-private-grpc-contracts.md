@@ -5,8 +5,9 @@ libraries, technical mTLS transport, all five core service servers and Gateway
 callers are implemented. Named purpose-credential policies, User/Auth migration
 servers, Assistant/Gateway transport and provider observation adapters have
 scoped local checks. Their final integration remains pending; default callers
-remain HTTP. Dedicated enrollment/proof/code-intent and remaining client wiring
-are under implementation. Discovery and replicated
+remain HTTP. Dedicated enrollment/proof/code-intent servers and provider callers
+have scoped local checks; remaining Auth outbound clients are under implementation.
+Discovery and replicated
 deployment for #34 remain planned; no deployment is asserted here.
 
 ## Decision and ownership
