@@ -4,6 +4,7 @@ No Docker, database, service, real account or user credential is accessed. PKI u
 only the built JDK helper and short-lived synthetic keytool material.
 """
 import argparse
+import base64
 import importlib.util
 import json
 import os
@@ -18,7 +19,7 @@ ROOT = HERE.parents[2]
 SPEC = importlib.util.spec_from_file_location('production_synthetic_bundle', ROOT / 'scripts/production-provider-fixture-environment.py')
 B = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(B)
-ROLES = ('auth-backend', 'auth-secondary', 'sso-service', 'auth-service', 'rpc-probe', 'edge')
+ROLES = ('auth-backend', 'auth-secondary', 'user-service', 'production-controller', 'sso-service', 'auth-service', 'rpc-probe', 'edge')
 BUILT = ('SSO', 'AUTH', 'USER', 'GATEWAY', 'SMS', 'CONTROLLER', 'DRIVER')
 
 
@@ -108,6 +109,7 @@ def material(receipt):
     env['controller.env']['AUTH_BASE_URL'] = 'http://auth-backend:8080'
     env['driver.env'] = {'CI': 'true', 'ARMONEY_DISPOSABLE_CI': 'true'}
     control = fresh()
+    migration_edge = fresh()
     status = provider['AUTH_TO_SSO_STATUS_KEY']
     peer = dict(tls('auth-service'), mode='peer', INTERNAL_GRPC_ENABLED='true', INTERNAL_RPC_TRANSPORT='grpc',
         SSO_TARGET='sso-service:9090', AUTH_BACKEND_TARGET='auth-backend:9090', AUTH_SECONDARY_TARGET='auth-secondary:9090', INTERNAL_AUTH_KEY=auth['INTERNAL_AUTH_KEY'], CONTROL_KEY=control, AUTH_TO_SSO_STATUS_KEY=status)
@@ -116,11 +118,65 @@ def material(receipt):
     peer['SSO_LOGIN_PROOF_RESOLVE_KEY'] = resolve
     probe = dict(tls('rpc-probe'), mode='probe', INTERNAL_GRPC_ENABLED='false', INTERNAL_RPC_TRANSPORT='grpc',
         SSO_TARGET='sso-service:9090', CONTROL_KEY=control, AUTH_TO_SSO_STATUS_KEY=status)
+    # Separate target account from the native baseline; no credentials or authority are shared.
+    target = strict(B.bundle(True, True, '/run/armoney-rpc/ca.crt')['acceptance.json'])
+    target['username']='+971501234568'
+    require(target['username']!=strict(base['acceptance.json'])['username'])
+    historical = dict(auth,AUTH_REPLICA_ROLE='primary')
+    for name in ('AUTH_VERIFICATION_AUTHORITY_BRIDGE_ENABLED','AUTH_REGISTRATION_AUTHORITY_COMPLETION_ENABLED',
+                 'AUTH_REGISTRATION_ELIGIBILITY_GRANTS_ENABLED','AUTH_VERIFICATION_PROJECTION_ENABLED',
+                 'AUTH_SSO_CODE_INTENT_STAGE_ENABLED','AUTH_SSO_CODE_INTENT_CONFIRMATION_ENABLED',
+                 'AUTH_MANAGED_BANKING_ENABLED','AUTH_BANKING_ELIGIBILITY_ENFORCED'):
+        historical[name]='false'
+    for name in ('ARMONEY_SSO_MANAGED_PAIRS','ARMONEY_SSO_LEGACY_PAIRS','AUTH_MANAGED_BANKING_KEY_ID','AUTH_MANAGED_BANKING_KEY','AUTH_MANAGED_BANKING_PREVIOUS_KEYS'):
+        historical.pop(name,None)
+    env['auth-historical.env']=historical
+    migration = dict(auth)
+    migration.update(AUTH_MIGRATION_BROWSER_ENABLED='true',AUTH_MIGRATION_ACTOR_ID='migration',AUTH_REPLICA_ROLE='primary',JAVA_OPTS='@/run/armoney-rpc/http-trust.args',
+        MIGRATION_PUBLIC_ORIGIN=B.ORIGIN, MIGRATION_GATEWAY_TO_AUTH_KEY=fresh(),
+        AUTH_MIGRATION_LEGACY_CLIENT_ID='armoney-migration-account',AUTH_MIGRATION_MANAGED_CLIENT_ID='armoney-android',
+        AUTH_TO_USER_MIGRATION_STAGE_KEY=fresh(),AUTH_TO_USER_MIGRATION_PUBLICATION_KEY=fresh(),
+        USER_TO_AUTH_MIGRATION_DECISION_KEY=fresh())
+    for role in ('CUSTODY','DIGEST','PROOF','OTP'):
+        migration['AUTH_MIGRATION_'+role+'_CURRENT_KEY_ID']='k1'
+    for role in ('CUSTODY_ENCRYPTION','DIGEST','PROOF','OTP_HMAC','OTP_ENCRYPTION'):
+        migration['AUTH_MIGRATION_'+role+'_KEYS']=json.dumps({'k1':base64.b64encode(bytes.fromhex(fresh())).decode('ascii')},separators=(',',':'))
+    for mode in ('LEGACY','MANAGED'):
+        for suffix,path in (('AUTHORIZATION_ENDPOINT','auth'),('TOKEN_ENDPOINT','token'),('JWKS_URI','certs')):
+            migration['AUTH_MIGRATION_'+mode+'_'+suffix]=B.ISSUER+'/protocol/openid-connect/'+path
+    migration['ARMONEY_SSO_LEGACY_PAIRS']=json.dumps([{'issuer':B.ISSUER,'client_id':'armoney-migration-account'}],separators=(',',':'))
+    controller=env['controller.env']
+    for name in ('VERIFICATION_SMS_BASE_URL','VERIFICATION_SMS_SEND_TOKEN','MAILTRAP_SMTP_USERNAME','MAILTRAP_SMTP_PASSWORD','MAILTRAP_FROM_EMAIL','MAILTRAP_FROM_NAME'):
+        migration[name]=controller[name]
+    env['auth-migration.env']=migration
+    env['auth-migration-secondary.env']=dict(migration,**tls('auth-secondary'),AUTH_REPLICA_ROLE='secondary')
+    env['auth-migration-primary-secondary.env']=dict(migration,AUTH_REPLICA_ROLE='secondary')
+    migration_controller=dict(controller);migration_controller.update(migration)
+    migration_controller.update(PORT='8092',AUTH_PRODUCTION_ACCEPTANCE_MIGRATION_ENABLED='true',
+        AUTH_PRODUCTION_ACCEPTANCE_USERNAME=target['username'],AUTH_PRODUCTION_ACCEPTANCE_EMAIL=target['email'])
+    migration_controller.update(tls('production-controller'),INTERNAL_GRPC_ENABLED='false',INTERNAL_RPC_TRANSPORT='grpc',SSO_GRPC_TARGET='sso-service:9090')
+    env['controller-migration.env']=migration_controller
+    user=env['user.env'];user.update(tls('user-service'),INTERNAL_GRPC_ENABLED='true',INTERNAL_RPC_TRANSPORT='grpc',
+        USER_MIGRATION_BASELINE_ENABLED='true',USER_MIGRATION_WRITER_ID='migration',
+        AUTH_MIGRATION_PRIMARY_ORIGIN='http://auth-backend:8080',AUTH_PRIMARY_GRPC_TARGET='auth-backend:9090',
+        **{name:migration[name] for name in ('AUTH_TO_USER_MIGRATION_STAGE_KEY','AUTH_TO_USER_MIGRATION_PUBLICATION_KEY','USER_TO_AUTH_MIGRATION_DECISION_KEY')})
+    gateway=env['gateway.env'];gateway.update(GATEWAY_MIGRATION_BROWSER_ENABLED='true',MIGRATION_PUBLIC_ORIGIN=B.ORIGIN,
+        MIGRATION_EDGE_TO_GATEWAY_KEY=migration_edge,MIGRATION_GATEWAY_TO_AUTH_KEY=migration['MIGRATION_GATEWAY_TO_AUTH_KEY'],
+        MIGRATION_LEGACY_CLIENT_ID='armoney-migration-account',MIGRATION_MANAGED_CLIENT_ID='armoney-android',
+        MIGRATION_LEGACY_AUTHORIZATION_ENDPOINT=B.ISSUER+'/protocol/openid-connect/auth',
+        MIGRATION_MANAGED_AUTHORIZATION_ENDPOINT=B.ISSUER+'/protocol/openid-connect/auth')
+    peer['MIGRATION_DECISION_KEY']=migration['USER_TO_AUTH_MIGRATION_DECISION_KEY']
+    env['auth.env']=historical
+    target['controller_key']=strict(base['acceptance.json'])['controller_key']
+    target['introspection_secret']=strict(base['acceptance.json'])['introspection_secret']
+    target['password']=fresh()
     output = {name: raw for name, raw in base.items() if not name.endswith('.env')}
     output.update({name: B.env_bytes(values) for name, values in env.items()})
     output.update({'peer.properties': properties(peer), 'probe.properties': properties(probe),
-        '.pki.properties': properties(passwords), 'control.key': control.encode('ascii'),
-        'Caddyfile': (HERE / 'Caddyfile.template').read_bytes()})
+        'migration.json': json.dumps(target,separators=(',',':')).encode('ascii'), '.pki.properties': properties(passwords), 'control.key': control.encode('ascii'),
+        'Caddyfile': (HERE / 'Caddyfile.template').read_text().replace('@@MIGRATION_EDGE_KEY@@',migration_edge).encode('ascii')})
+    for role in ('auth-backend','auth-secondary','production-controller'):
+        output[role+'-http-trust.args']=('-Djavax.net.ssl.trustStore=/run/armoney-rpc/trust.p12\n-Djavax.net.ssl.trustStoreType=PKCS12\n-Djavax.net.ssl.trustStorePassword='+passwords[role+'.trust_password']+'\n').encode('ascii')
     def injected(role, **extra):
         return dict({'trust.p12': role + '-trust.p12', 'key.p12': role + '-key.p12'}, **extra)
     images = dict(plan['external_images'])
@@ -129,12 +185,12 @@ def material(receipt):
         'source_archive_sha256': receipt['source_archive_sha256'], 'images': images,
         'built_sources': {role: value['source_sha256'] for role, value in receipts.items()},
         'environments': {name: name.lower().replace('_', '-') + '.env' for name in
-            ('AUTH_DB', 'USER_DB', 'SSO_DB', 'SSO', 'USER', 'SMS', 'AUTH', 'AUTH_SECONDARY', 'GATEWAY', 'CONTROLLER', 'DRIVER')},
-        'inject': {'sso-service': injected('sso-service'), 'user-service': {}, 'auth-backend': injected('auth-backend'), 'auth-secondary': injected('auth-secondary'),
+            ('AUTH_DB', 'USER_DB', 'SSO_DB', 'SSO', 'USER', 'SMS', 'AUTH', 'AUTH_HISTORICAL', 'AUTH_MIGRATION', 'AUTH_MIGRATION_SECONDARY', 'AUTH_MIGRATION_PRIMARY_SECONDARY', 'CONTROLLER_MIGRATION', 'AUTH_SECONDARY', 'GATEWAY', 'CONTROLLER', 'DRIVER')},
+        'inject': {'sso-service': injected('sso-service'), 'user-service': injected('user-service'), 'auth-backend': injected('auth-backend',**{'http-trust.args':'auth-backend-http-trust.args'}), 'auth-secondary': injected('auth-secondary',**{'http-trust.args':'auth-secondary-http-trust.args'}),
             'auth-service': injected('auth-service', **{'peer.properties': 'peer.properties'}),
             'rpc-probe': injected('rpc-probe', **{'probe.properties': 'probe.properties'}), 'app-gateway': {},
-            'production-controller': {}, 'acceptance-edge': {'Caddyfile': 'Caddyfile', 'server.crt': 'edge.crt', 'server.key': 'edge.key'},
-            'tools': {'provision.json': 'provision.json', 'acceptance.json': 'acceptance.json', 'control.key': 'control.key', 'ca.crt': 'ca.crt'}}}
+            'production-controller': injected('production-controller',**{'http-trust.args':'production-controller-http-trust.args'}), 'acceptance-edge': {'Caddyfile': 'Caddyfile', 'server.crt': 'edge.crt', 'server.key': 'edge.key'},
+            'tools': {'provision.json': 'provision.json', 'acceptance.json': 'acceptance.json', 'migration.json': 'migration.json', 'control.key': 'control.key', 'ca.crt': 'ca.crt'}}}
     output['manifest.json'] = json.dumps(manifest, separators=(',', ':')).encode('ascii')
     return output
 

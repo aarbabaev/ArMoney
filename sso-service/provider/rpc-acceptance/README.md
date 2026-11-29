@@ -284,3 +284,26 @@ leave that control operation. The migration-purpose primary outage case remains
 NOT_RUN until genuine migration stage/command/hash evidence is available; no
 random identifiers or fabricated grant substitute for that workflow. These new
 source cases have not yet passed packaged runtime acceptance.
+
+The phased migration source uses one original fixture deadline no later than
+900 seconds from peer release. Its disposable peer process lifetime is also
+900 seconds; parent/child use the lesser remaining bound across cutovers.
+This changes only the technical fixture lifetime, not RPC deadlines, OTP,
+banking-session, receipt or grant lifetimes. A PRIMARY restoration allowance
+in failure cleanup is not evidence that an expired acceptance phase passed.
+All baseline cases run first with primary A/secondary B; both are secondary
+only during controller-owned real migration delivery. The controller worker
+must close before A returns to primary and DECISION is submitted. The witness
+stops before PUBLICATION/FINAL; positive typed readback plus A-only outage
+never establishes whole migration completion.
+
+Historical selection removes managed classification/key material, not merely its
+feature booleans. The migration target uses a distinct canonical phone from the
+native baseline. The migration controller has its own TLS leaf/private key and
+outbound gRPC purpose channel; it shares only the fixture CA, never an Auth key.
+JDK HTTPS clients trust that exact CA through private 0600 tmpfs JVM @argfiles;
+Auth application scripts consume JAVA_OPTS and the controller uses an explicit
+@argfile argument, retaining the security properties option. Passwords are not
+placed in JAVA_TOOL_OPTIONS or diagnostic output. The immutable binding carries
+only owner/profile/email/phone privately; bearer/password/journal context remains
+in memory and the duplex transcript contains fixed labels only.

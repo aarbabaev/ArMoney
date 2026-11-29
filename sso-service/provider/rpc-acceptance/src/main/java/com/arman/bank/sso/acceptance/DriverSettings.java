@@ -11,18 +11,18 @@ import java.util.*;
 final class DriverSettings {
     private static final Set<String> KEYS=Set.of("mode","INTERNAL_GRPC_ENABLED","INTERNAL_RPC_TRANSPORT","INTERNAL_GRPC_BIND_ADDRESS","INTERNAL_GRPC_PORT",
         "RPC_TLS_TRUSTSTORE_LOCATION","RPC_TLS_TRUSTSTORE_PASSWORD","RPC_TLS_KEYSTORE_LOCATION","RPC_TLS_KEYSTORE_PASSWORD","RPC_TLS_KEY_PASSWORD",
-        "AUTH_BACKEND_TARGET","AUTH_SECONDARY_TARGET","INTERNAL_AUTH_KEY","SSO_TARGET","SSO_VERIFICATION_BRIDGE_KEY","SSO_LOGIN_PROOF_WRITE_KEY","SSO_LOGIN_PROOF_RESOLVE_KEY",
+        "AUTH_BACKEND_TARGET","AUTH_SECONDARY_TARGET","MIGRATION_DECISION_KEY","INTERNAL_AUTH_KEY","SSO_TARGET","SSO_VERIFICATION_BRIDGE_KEY","SSO_LOGIN_PROOF_WRITE_KEY","SSO_LOGIN_PROOF_RESOLVE_KEY",
         "SSO_CODE_INTENT_LOOKUP_KEY","SSO_LOGIN_PROOF_CONFIRM_KEY","AUTH_TO_SSO_STATUS_KEY","CONTROL_KEY");
     private final Map<String,String> values;
     DriverSettings(Map<String,String> values){
         if(!KEYS.containsAll(values.keySet())||!Set.of("peer","probe").contains(values.get("mode")))throw refused();
-        if(values.get("mode").equals("probe")&&(values.containsKey("INTERNAL_AUTH_KEY")||values.containsKey("AUTH_SECONDARY_TARGET")))throw refused();
+        if(values.get("mode").equals("probe")&&(values.containsKey("INTERNAL_AUTH_KEY")||values.containsKey("AUTH_SECONDARY_TARGET")||values.containsKey("MIGRATION_DECISION_KEY")))throw refused();
         this.values=Map.copyOf(values);
         if(!get("SSO_TARGET").equals("sso-service:9090"))throw refused();
         if(mode().equals("peer")&&!get("AUTH_BACKEND_TARGET").equals("auth-backend:9090"))throw refused();
-        if(mode().equals("peer")){if(!get("AUTH_SECONDARY_TARGET").equals("auth-secondary:9090"))throw refused();credential(get("INTERNAL_AUTH_KEY"));}
+        if(mode().equals("peer")){if(!get("AUTH_SECONDARY_TARGET").equals("auth-secondary:9090"))throw refused();credential(get("INTERNAL_AUTH_KEY"));if(get("INTERNAL_AUTH_KEY").length()>256)throw refused();}
         for(String key:List.of("AUTH_TO_SSO_STATUS_KEY","CONTROL_KEY"))credential(get(key));
-        var secrets=new HashSet<String>();for(String key:List.of("AUTH_TO_SSO_STATUS_KEY","CONTROL_KEY","SSO_VERIFICATION_BRIDGE_KEY","SSO_LOGIN_PROOF_WRITE_KEY","SSO_LOGIN_PROOF_RESOLVE_KEY","SSO_CODE_INTENT_LOOKUP_KEY","SSO_LOGIN_PROOF_CONFIRM_KEY")){
+        var secrets=new HashSet<String>();for(String key:List.of("INTERNAL_AUTH_KEY","MIGRATION_DECISION_KEY","AUTH_TO_SSO_STATUS_KEY","CONTROL_KEY","SSO_VERIFICATION_BRIDGE_KEY","SSO_LOGIN_PROOF_WRITE_KEY","SSO_LOGIN_PROOF_RESOLVE_KEY","SSO_CODE_INTENT_LOOKUP_KEY","SSO_LOGIN_PROOF_CONFIRM_KEY")){
             if(values.containsKey(key)){credential(get(key));if(!secrets.add(get(key)))throw refused();}
         }
         if(mode().equals("peer"))for(String key:List.of("SSO_VERIFICATION_BRIDGE_KEY","SSO_LOGIN_PROOF_WRITE_KEY","SSO_LOGIN_PROOF_RESOLVE_KEY","SSO_CODE_INTENT_LOOKUP_KEY","SSO_LOGIN_PROOF_CONFIRM_KEY"))credential(get(key));

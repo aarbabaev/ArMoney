@@ -31,7 +31,7 @@ class ManifestTests(unittest.TestCase):
             'rpc-probe': ('probe.properties', 'trust.p12', 'key.p12'),
             'sso-service': ('trust.p12', 'key.p12'),
             'acceptance-edge': ('Caddyfile', 'server.crt', 'server.key'),
-            'tools': ('provision.json', 'acceptance.json', 'control.key', 'ca.crt'),
+            'tools': ('provision.json', 'acceptance.json', 'migration.json', 'control.key', 'ca.crt'),
         }.items():
             inject[role] = {name: 'private.dat' for name in names}
         acceptance = root / 'acceptance.json'
@@ -101,8 +101,10 @@ class ManifestTests(unittest.TestCase):
             root = Path(directory)
             data = self.fixture(root)
             runner = R.Runner(data, root)
+            data['images']['CONTROLLER']='sha256:'+'c'*64
             def image_read(arguments, **kwargs):
                 self.assertEqual(arguments[:3], ['docker', 'image', 'inspect'])
+                if '.Entrypoint' in arguments[-2] and arguments[-1]==data['images']['CONTROLLER']:return b'["java","ControllerMain"]'
                 return b'["/original-main","literal$argument"]' if '.Entrypoint' in arguments[-2] else b'[]'
             runner.call = image_read
             runner.wait_for_injection()

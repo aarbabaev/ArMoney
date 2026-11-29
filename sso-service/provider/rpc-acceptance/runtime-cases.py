@@ -9,7 +9,9 @@ import time
 import urllib.request
 
 HERE = Path(__file__).parent
-SPEC = importlib.util.spec_from_file_location('rpc_production_core', HERE / 'test_production_provider_acceptance.py')
+CORE=HERE/'test_production_provider_acceptance.py'
+if not CORE.is_file():CORE=HERE.parent/'acceptance-fixture/test_production_provider_acceptance.py'
+SPEC = importlib.util.spec_from_file_location('rpc_production_core',CORE)
 C = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(C)
 
@@ -103,16 +105,159 @@ def execute(data, key):
     return completed
 
 
+
+class MigrationPorts:
+    """Live fixed-origin ports; private credentials/context never enter receipts."""
+    def __init__(self,wire,deadline):
+        self.wire=wire
+        self.deadline=deadline
+    def require_custody(self,deadline):
+        C.require(deadline<=self.deadline and time.monotonic()<deadline
+            and os.environ.get('CI')=='true' and os.environ.get('ARMONEY_DISPOSABLE_CI')=='true'
+            and self.wire.data['origin']=='https://fixture.local:8443','migration_custody')
+    def exchange_signal(self,signal,expected,deadline):
+        import sys
+        self.require_custody(deadline)
+        C.require((signal,expected) in (('HISTORICAL_READY','CUTOVER_COMPLETE'),
+            ('BASELINE_COMPLETE','MIGRATION_DELIVERY_READY'),('DELIVERY_CLOSED','PRIMARY_RESTORED'),
+            ('PURPOSE_READS_READY','PRIMARY_STOPPED')),'migration_signal')
+        print(signal,flush=True)
+        observed=sys.stdin.buffer.readline(65)
+        C.require(observed==(expected+'\n').encode('ascii'),'migration_ack')
+        self.require_custody(deadline)
+    def public_request(self,method,path,body,bearer,deadline):
+        self.require_custody(deadline)
+        C.require((method,path) in (('POST','/v1/auth/register'),('POST','/v1/auth/login'),
+            ('GET','/v1/auth/me'),('PUT','/v1/users/me'),('GET','/v1/users/me')),'historical_public_route')
+        headers={} if bearer is None else {'Authorization':'Bearer '+bearer}
+        raw_body=None if body is None else json.dumps(body,separators=(',',':')).encode('ascii')
+        if body is not None:headers['Content-Type']='application/json'
+        request=urllib.request.Request(self.wire.data['gateway_origin']+path,data=raw_body,headers=headers,method=method)
+        try:response=self.wire.opener.open(request,timeout=min(10,deadline-time.monotonic()))
+        except urllib.error.HTTPError as failure:response=failure
+        with response:
+            raw=response.read(C.LIMIT+1)
+            C.require(len(raw)<=C.LIMIT,'historical_response_bound')
+            status=response.status
+        self.require_custody(deadline)
+        return status,C.parse_json(raw)
+    def migration_control(self,operation,payload,deadline):
+        self.require_custody(deadline)
+        C.require(operation in ('bind_migration_context','migration_read_delivery','migration_journal','close_migration_delivery'),'migration_control_route')
+        self.wire.control_pacer.before_post()
+        status,_,raw=self.wire.request(self.wire.data['controller_origin']+'/fixture/production-provider/'+operation,
+            document=payload,headers={'X-ArMoney-Production-Acceptance-Key':self.wire.data['controller_key']})
+        self.require_custody(deadline)
+        C.require(status==200,'migration_control_status')
+        result=C.parse_json(raw);C.require(type(result) is dict,'migration_control_schema')
+        return result
+    def acquire_code(self,channel,issue_command_id,deadline):
+        import uuid
+        C.require(channel in ('EMAIL','PHONE') and str(uuid.UUID(issue_command_id))==issue_command_id,'migration_issue')
+        purpose='LEGACY_MIGRATION_'+channel
+        result=self.migration_control('migration_read_delivery',{'username':self.wire.data['username'],
+            'purpose':purpose,'issue_command_id':issue_command_id},deadline)
+        C.require(set(result)=={'code','issue_command_id','purpose'} and result['issue_command_id']==issue_command_id
+            and result['purpose']==purpose and type(result['code']) is str and re.fullmatch(r'[0-9]{6}',result['code']), 'migration_delivery')
+        return result['code']
+    def capture_queries(self,owner,profile,deadline):
+        # Controller binding fixes the scope; witness validates returned owner/profile/hash chain.
+        return self.migration_control('migration_journal',{},deadline)
+    def before_decision(self,deadline):
+        C.require(self.migration_control('close_migration_delivery',{},deadline)=={'state':'closed'},'migration_delivery_closed')
+        self.exchange_signal('DELIVERY_CLOSED','PRIMARY_RESTORED',deadline)
+
+
+def peer_document(key,path,document,deadline):
+    C.require(path in ('retain-ordinary-session','migration-readback','migration-outage'),'purpose_peer_route')
+    body=b'' if document is None else json.dumps(document,separators=(',',':')).encode('ascii')
+    C.require(len(body)<=12288 and time.monotonic()<deadline,'purpose_peer_bound')
+    request=urllib.request.Request('http://auth-service:9091/control/'+path,data=body,method='POST',
+        headers={'X-ArMoney-Rpc-Control-Key':key,'Content-Type':'application/json'})
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),C.NoRedirect())
+    with opener.open(request,timeout=min(15,deadline-time.monotonic())) as response:
+        raw=response.read(1025);C.require(response.status==200 and len(raw)<=1024,'purpose_peer_reply')
+        return C.parse_json(raw)
+
+
+def initialize_migration_provider(target,deadline):
+    spec=importlib.util.spec_from_file_location('migration_admin',HERE/'provision.py')
+    provision=importlib.util.module_from_spec(spec);spec.loader.exec_module(provision)
+    config=provision.configuration(C.read_private('/run/armoney-rpc/provision.json'))
+    admin=provision.Provisioner(provision.Transport())
+    C.require(time.monotonic()<deadline,'provider_setup_deadline')
+    token=admin.call('POST',provision.BASE+'/realms/master/protocol/openid-connect/token',200,
+        {'client_id':'admin-cli','grant_type':'password','username':config['admin_username'],'password':config['admin_password']},form=True)['access_token']
+    import urllib.parse
+    path=provision.REALM+'/users?username='+urllib.parse.quote(target['username'],safe='')+'&exact=true'
+    C.require(admin.call('GET',path,200,token=token)==[],'fresh_provider_target')
+    admin.call('POST',provision.REALM+'/users',201,{'username':target['username'],'email':target['email'],
+        'firstName':target['first_name'],'lastName':target['last_name'],'enabled':True,'emailVerified':False,
+        'credentials':[{'type':'password','value':target['password'],'temporary':False}]},token=token,document=False)
+    users=admin.call('GET',path,200,token=token)
+    C.require(type(users) is list and len(users)==1,'provider_target_singleton')
+    subject=provision.canonical_id(users[0]['id'])
+    actual=admin.call('GET',provision.REALM+'/users/'+subject,200,token=token)
+    C.require(actual.get('username')==target['username'] and actual.get('email')==target['email']
+        and actual.get('enabled') is True and actual.get('emailVerified') is False
+        and not actual.get('attributes') and not actual.get('federatedIdentities'),'provider_target_unverified')
+    C.require(time.monotonic()<deadline,'provider_setup_deadline')
+
+
+def execute_phased(data,key,original_deadline):
+    deadline=min(time.monotonic()+900,original_deadline)
+    C.require(time.monotonic()<deadline,'original_fixture_deadline')
+    target=C.configuration(C.read_private('/run/armoney-rpc/migration.json'))
+    wire=C.Wire(target);wire.deadline=deadline;wire.control_pacer=C.ControlPacer(deadline)
+    ports=MigrationPorts(wire,deadline)
+    spec=importlib.util.spec_from_file_location('live_migration_witness',HERE/'migration-witness.py')
+    witness=importlib.util.module_from_spec(spec);spec.loader.exec_module(witness)
+    credentials={'email':target['email'],'password':target['password'],'phone_number':target['username'],'display_name':'Historical synthetic owner'}
+    original=witness.provision_historical(credentials,ports,deadline)
+    ports.exchange_signal('HISTORICAL_READY','CUTOVER_COMPLETE',deadline)
+    baseline=execute(data,key)
+    C.require(baseline==['actual_authority_and_standard_oidc','real_enrollment_observation','real_code_session_observation',
+        'edge_http_private_path_denial','separate_authorization_and_token_budgets','shared_lookup_confirmation_budget_no_false_token',
+        'managed_session_cross_node_validation','verified_registration_sms_contact','managed_logout_cross_node_revocation'],'baseline_case_inventory')
+    # A second genuine interactive authorization establishes the ordinary B witness.
+    ordinary=C.Wire(data);ordinary.deadline=deadline;ordinary.control_pacer=C.ControlPacer(deadline)
+    form,nonce=C.fresh_code(ordinary);tokens=C.token_response(ordinary,form,nonce)
+    C.proof(C.introspect(ordinary,tokens['access_token']),True)
+    C.require(peer_document(key,'retain-ordinary-session',{'provider_token':tokens['access_token']},deadline)=={'state':'ordinary_session_retained'},'ordinary_retention')
+    del tokens
+    ports.exchange_signal('BASELINE_COMPLETE','MIGRATION_DELIVERY_READY',deadline)
+    binding={'owner_id':original.fields['original_owner'],'profile_id':original.fields['original_profile'],
+        'email':credentials['email'],'phone':credentials['phone_number']}
+    C.require(ports.migration_control('bind_migration_context',binding,deadline)=={'state':'bound'},'migration_binding')
+    initialize_migration_provider(target,deadline)
+    queries=witness.witness_until_decision(original,target,ports,deadline)
+    fields=queries.fields;query=fields['decision_query']
+    document={name:query[name] for name in ('migration_id','stage_operation_id','command_id','payload_hash')}
+    document.update(decision_id=fields['evidence_query']['decision_id'],baseline_hash=fields['baseline_hash'],
+        stage_ack_hash=fields['stage_ack_hash'],identity_id=original.fields['original_owner'])
+    C.require(peer_document(key,'migration-readback',document,deadline)=={'state':'purpose_reads_verified'},'purpose_positive')
+    ports.exchange_signal('PURPOSE_READS_READY','PRIMARY_STOPPED',deadline)
+    C.require(peer_document(key,'migration-outage',None,deadline)=={'state':'pinned_outage_verified'},'purpose_outage')
+    ports.require_custody(deadline)
+    print('COMPLETE',flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument('--input', required=True)
     parser.add_argument('--control-key', required=True)
+    parser.add_argument('--phased',action='store_true')
+    parser.add_argument('--deadline',type=float)
     args = parser.parse_args()
     try:
         C.require(os.environ.get('CI') == 'true' and os.environ.get('ARMONEY_DISPOSABLE_CI') == 'true', 'custody')
         data = C.configuration(C.read_private(args.input))
         key = C.read_private(args.control_key).decode('ascii').strip()
         C.require(re.fullmatch(r'[!-~]{32,512}', key) is not None, 'rpc_control_key')
+        if args.phased:
+            C.require(args.deadline is not None and 0<args.deadline-time.monotonic()<=900,'original_fixture_deadline')
+            execute_phased(data,key,args.deadline)
+            return 0
         cases = execute(data, key)
         print(json.dumps({'phase': 'packaged_rpc_runtime', 'status': 'scoped_passed', 'cases': cases,
             'pending': ['migration_v2_positive', 'untrusted_client_certificate', 'missing_client_certificate',
@@ -120,6 +265,7 @@ def main():
             'whole_issue_complete': False}, separators=(',', ':')))
         return 0
     except Exception:
+        if args.phased:return 1
         print('{"phase":"packaged_rpc_runtime","status":"not_verified","whole_issue_complete":false}')
         return 1
 

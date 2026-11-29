@@ -43,6 +43,8 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(error.exception.metadata['build_failure_category'],'dependency_resolution')
         self.assertNotIn('PRIVATE_SENTINEL',json.dumps(error.exception.metadata))
         self.assertEqual(R.classify_build_output([b'PRIVATE_SENTINEL',b'']), 'unclassified')
+        self.assertEqual(R.classify_build_output([b'Downloading from https://services.gradle.org/distributions/gradle-8.14.3-bin.zip failed: timeout',b'']), 'wrapper_distribution_timeout')
+        self.assertEqual(R.classify_build_stage([b'Downloading https://services.gradle.org/distributions/gradle-8.14.3-bin.zip',b'']), 'gradle_wrapper_distribution')
         self.assertEqual(R.classify_build_stage([b'RUN bash sso-service/provider/package-provider.sh',b'> Task :test']), 'provider_tests')
         self.assertEqual(R.classify_build_stage([b'PRIVATE_SENTINEL arbitrary-task',b'']), 'unclassified')
 

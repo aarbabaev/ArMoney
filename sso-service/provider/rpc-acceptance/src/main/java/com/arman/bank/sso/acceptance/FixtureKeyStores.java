@@ -8,7 +8,7 @@ import java.util.concurrent.TimeUnit;
 
 /** Creates only short-lived synthetic TLS fixtures; no Docker, network or service operation. */
 public final class FixtureKeyStores {
-    static final List<String> ROLES=List.of("auth-backend","auth-secondary","sso-service","auth-service","rpc-probe","edge");
+    static final List<String> ROLES=List.of("auth-backend","auth-secondary","user-service","production-controller","sso-service","auth-service","rpc-probe","edge");
     private static void require(boolean valid){if(!valid)throw DriverSettings.refused();}
     private static void command(String password,List<String> arguments)throws Exception{
         var all=new ArrayList<String>();all.add(Path.of(System.getProperty("java.home"),"bin","keytool").toString());all.addAll(arguments);

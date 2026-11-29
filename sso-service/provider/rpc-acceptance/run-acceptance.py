@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import queue
 import secrets
 import signal
 import stat
@@ -21,15 +22,16 @@ import time
 
 ROOT = Path(__file__).resolve().parents[3]
 IMAGES = ('POSTGRES', 'SSO', 'USER', 'SMS', 'AUTH', 'DRIVER', 'GATEWAY', 'CONTROLLER', 'CADDY', 'PYTHON')
-ENVS = ('AUTH_DB', 'USER_DB', 'SSO_DB', 'SSO', 'USER', 'SMS', 'AUTH', 'AUTH_SECONDARY', 'GATEWAY', 'CONTROLLER', 'DRIVER')
+ENVS = ('AUTH_DB', 'USER_DB', 'SSO_DB', 'SSO', 'USER', 'SMS', 'AUTH', 'AUTH_HISTORICAL', 'AUTH_MIGRATION', 'AUTH_MIGRATION_SECONDARY', 'AUTH_MIGRATION_PRIMARY_SECONDARY', 'CONTROLLER_MIGRATION', 'AUTH_SECONDARY', 'GATEWAY', 'CONTROLLER', 'DRIVER')
 SERVICES = ('sso-service', 'user-service', 'auth-backend', 'auth-secondary', 'auth-service', 'rpc-probe', 'app-gateway',
             'production-controller', 'acceptance-edge', 'tools')
 ALLOWED_NAMES = frozenset(('peer.properties', 'probe.properties', 'trust.p12', 'key.p12', 'ca.crt',
-                          'Caddyfile', 'server.crt', 'server.key', 'provision.json', 'acceptance.json', 'control.key'))
+                          'http-trust.args', 'Caddyfile', 'server.crt', 'server.key', 'provision.json', 'acceptance.json', 'migration.json', 'control.key'))
 RUNTIME_CASES = ('actual_authority_and_standard_oidc', 'real_enrollment_observation', 'real_code_session_observation',
                  'edge_http_private_path_denial', 'separate_authorization_and_token_budgets',
                  'shared_lookup_confirmation_budget_no_false_token', 'managed_session_cross_node_validation',
-                 'verified_registration_sms_contact', 'managed_logout_cross_node_revocation')
+                 'verified_registration_sms_contact', 'managed_logout_cross_node_revocation', 'genuine_historical_migration_decision',
+                 'purpose_primary_readback_positive', 'purpose_primary_outage_ordinary_secondary_healthy')
 PENDING = ('migration_v2_positive', 'untrusted_client_certificate', 'missing_client_certificate',
            'server_hostname_mismatch', 'session_expiry_removal', 'runtime_shutdown_recovery',
            'client_only_startup', 'listener_only_startup', 'enabled_augmentation_without_network',
@@ -108,7 +110,7 @@ def parse_manifest(path):
     require({'probe.properties', 'trust.p12', 'key.p12'} <= set(data['inject']['rpc-probe']))
     require({'trust.p12', 'key.p12'} <= set(data['inject']['sso-service']))
     require({'Caddyfile', 'server.crt', 'server.key'} <= set(data['inject']['acceptance-edge']))
-    require({'provision.json', 'acceptance.json', 'control.key', 'ca.crt'} <= set(data['inject']['tools']))
+    require({'provision.json', 'acceptance.json', 'migration.json', 'control.key', 'ca.crt'} <= set(data['inject']['tools']))
     supplied = data['inject']['tools']
     acceptance = json.loads((directory / supplied['acceptance.json']).read_bytes(), object_pairs_hook=pairs)
     require(type(acceptance) is dict and all(acceptance.get(key) == 'https://fixture.local:8443'
@@ -181,6 +183,7 @@ def classify_build_output(streams):
     categories=(
         ('context_input', (b'failed to compute cache key', b'copy failed:', b'failed to calculate checksum')),
         ('dependency_resolution', (b'could not resolve all', b'could not resolve ', b'could not get resource', b'plugin [id:')),
+        ('wrapper_distribution_timeout', (b'downloading from https://services.gradle.org/distributions/gradle-8.14.3-bin.zip failed: timeout',)),
         ('network_resolution', (b'temporary failure in name resolution', b'unknownhostexception', b'network is unreachable')),
         ('gradle_configuration', (b'a problem occurred configuring', b'a problem occurred evaluating', b'project directory does not exist')),
         ('java_compilation', (b'compilation failed', b'error: cannot find symbol', b'error: package ')),
@@ -195,6 +198,7 @@ def classify_build_stage(streams):
     text=b'\n'.join(bytes(value) for value in streams).lower()
     # Only exact reviewed commands/task identifiers are emitted, never captured names.
     candidates={
+        'gradle_wrapper_distribution': b'downloading https://services.gradle.org/distributions/gradle-8.14.3-bin.zip',
         'provider_package': b'run bash sso-service/provider/package-provider.sh',
         'keycloak_augmentation': b'/opt/keycloak/bin/kc.sh build',
         'provider_tests': b'> task :test',
@@ -293,6 +297,82 @@ class Runner:
             raise failure
         return bytes(buffers[0])
 
+    def duplex(self, arguments, exchanges, timeout):
+        """Fixed-state private tools channel: context remains in child memory only."""
+        allowed={'HISTORICAL_READY','MANAGED_READY','BASELINE_COMPLETE','DELIVERY_CLOSED',
+                 'PURPOSE_READS_READY','PRIMARY_RESTORED','CUTOVER_COMPLETE',
+                 'MIGRATION_DELIVERY_READY','PRIMARY_STOPPED','COMPLETE'}
+        require(type(timeout) in (int,float) and 0<timeout<=900)
+        require(all(expected in allowed and answer in allowed for expected,_,answer in exchanges))
+        verify_source(self.data)
+        if self.manual is not None:
+            admitted=manual_guard(self.source)
+            require(admitted['acceptance_project']==self.project and admitted['inner_daemon_id']==self.manual['inner_daemon_id'])
+        deadline=time.monotonic()+timeout
+        completed=False
+        tools_id=self.cid('tools')
+        process=subprocess.Popen(arguments,cwd=ROOT,env=self.environment,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        messages=queue.Queue(maxsize=16)
+        invalid=threading.Event()
+        def receive():
+            try:
+                while True:
+                    raw=process.stdout.readline(65)
+                    if not raw: return
+                    if len(raw)>64 or not raw.endswith(b'\n'):
+                        invalid.set();process.kill();return
+                    try: signal=raw[:-1].decode('ascii')
+                    except UnicodeError: invalid.set();process.kill();return
+                    if signal not in allowed:
+                        invalid.set();process.kill();return
+                    try: messages.put_nowait(signal)
+                    except queue.Full: invalid.set();process.kill();return
+            except Exception:
+                invalid.set()
+                if process.poll() is None:process.kill()
+            finally: process.stdout.close()
+        def discard():
+            total=0
+            try:
+                while True:
+                    raw=process.stderr.read(8192)
+                    if not raw:return
+                    total+=len(raw)
+                    if total>131072:invalid.set();process.kill();return
+            except Exception:
+                invalid.set()
+                if process.poll() is None:process.kill()
+            finally:process.stderr.close()
+        threads=[threading.Thread(target=receive,daemon=True),threading.Thread(target=discard,daemon=True)]
+        for thread in threads:thread.start()
+        try:
+            for expected,mutation,answer in exchanges:
+                require(messages.get(timeout=max(0.001,deadline-time.monotonic()))==expected and not invalid.is_set())
+                verify_source(self.data)
+                if self.manual is not None:manual_guard(self.source)
+                require(time.monotonic()<deadline)
+                mutation(deadline)
+                require(time.monotonic()<deadline)
+                process.stdin.write((answer+'\n').encode('ascii'));process.stdin.flush()
+            require(messages.get(timeout=max(0.001,deadline-time.monotonic()))=='COMPLETE' and not invalid.is_set())
+            process.stdin.close()
+            require(process.wait(timeout=max(0.001,deadline-time.monotonic()))==0)
+            for thread in threads:thread.join(timeout=min(2,max(0.001,deadline-time.monotonic())))
+            require(time.monotonic()<deadline and messages.empty() and not invalid.is_set() and not any(thread.is_alive() for thread in threads))
+            completed=True
+        finally:
+            if process.poll() is None:process.kill();process.wait(timeout=10)
+            if not process.stdin.closed:process.stdin.close()
+            for thread in threads:thread.join(timeout=2)
+            if not completed:self.stop_duplex_tools(tools_id)
+        require(not invalid.is_set() and not any(thread.is_alive() for thread in threads))
+
+    def stop_duplex_tools(self, expected):
+        # Re-admit exact project ownership before destroying private process memory.
+        identifier=self.cid('tools')
+        require(identifier==expected)
+        self.call(['docker','stop','--time','5',identifier],timeout=15)
+
     def cid(self, service):
         value = self.call(self.compose + ['ps', '-aq', service]).decode('ascii').strip()
         require(re.fullmatch(r'[0-9a-f]{12,64}', value) is not None)
@@ -338,6 +418,9 @@ class Runner:
                 command = json.loads(self.call(['docker', 'image', 'inspect', '--format', '{{json .Config.Cmd}}', image])) or []
                 require(type(entry) is list and type(command) is list)
                 original = entry + command
+                if service == 'production-controller':
+                    require(original[0]=='java')
+                    original.insert(1,'@/run/armoney-rpc/http-trust.args')
                 if service == 'sso-service':
                     original = entry + ['start', '--optimized']
                 elif service in ('auth-service', 'rpc-probe'):
@@ -354,12 +437,36 @@ class Runner:
     def tools(self, *arguments, timeout=60):
         return self.call(['docker', 'exec', self.cid('tools'), 'python', '-B', *arguments], timeout)
 
-    def ready(self, url):
+    def ready(self, url, deadline=None):
         # Only fixed local read-only readiness requests can retry. No mutation is retried.
         require(url in ('http://sso-service:8080/sso/realms/master', 'http://auth-backend:8080/ready', 'http://auth-secondary:8080/ready',
                         'http://user-service:8080/ready', 'http://sso-service:8080/sso/realms/armoney/armoney-status/rpc-ready'))
         code = 'import urllib.request,time\nu=urllib.request.build_opener(urllib.request.ProxyHandler({}))\nfor i in range(90):\n try:\n  r=u.open(' + repr(url) + ',timeout=2); ok=r.status==200; r.close()\n  if ok: raise SystemExit(0)\n except Exception: pass\n time.sleep(1)\nraise SystemExit(1)'
-        self.tools('-c', code, timeout=280)
+        self.tools('-c', code, timeout=280 if deadline is None else min(280,max(0.001,deadline-time.monotonic())))
+
+    def restart_phase(self, name, services, deadline):
+        require(name in ('managed','migration_delivery','decision_primary'))
+        require(time.monotonic()<deadline)
+        selections={
+            'managed': {'auth-backend':'AUTH_MIGRATION','auth-secondary':'AUTH_MIGRATION_SECONDARY'},
+            'migration_delivery': {'auth-backend':'AUTH_MIGRATION_PRIMARY_SECONDARY','auth-secondary':'AUTH_MIGRATION_SECONDARY','production-controller':'CONTROLLER_MIGRATION'},
+            'decision_primary': {'auth-backend':'AUTH_MIGRATION'},
+        }[name]
+        require(set(services)==set(selections))
+        verify_source(self.data)
+        self.call(self.compose+['stop','--timeout','20',*services],timeout=min(90,max(1,deadline-time.monotonic())))
+        self.call(self.compose+['rm','-f',*services],timeout=min(60,max(1,deadline-time.monotonic())))
+        path=self.directory/('phase-'+name+'-'+secrets.token_hex(8)+'.json')
+        descriptor=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+        with os.fdopen(descriptor,'w') as stream:
+            json.dump({'services':{service:{'env_file':[str(self.directory/self.data['environments'][role])]} for service,role in selections.items()}},stream,separators=(',',':'))
+        self.compose.extend(['--file',str(path)])
+        self.call(self.compose+['--profile','controller','up','--no-build','--no-deps','-d',*services],timeout=min(90,max(1,deadline-time.monotonic())))
+        for service in services:
+            self.inject(service,self.data['inject'][service]);self.release(service)
+        for service in services:
+            if service in ('auth-backend','auth-secondary'):self.ready('http://'+service+':8080/ready',deadline)
+        require(time.monotonic()<deadline)
 
     def execute(self):
         verify_source(self.data)
@@ -398,7 +505,10 @@ class Runner:
         self.source(fixture / 'test_production_provider_acceptance.py', 'test_production_provider_acceptance.py')
         self.source(fixture / 'test_production_provider_concurrency.py', 'test_production_provider_concurrency.py')
         self.source(ROOT / 'sso-service/provider/rpc-acceptance/runtime-cases.py', 'runtime-cases.py')
-        for service in ('user-service', 'auth-backend', 'auth-secondary', 'sms-sandbox'):
+        for module in ('test_production_provider_prefinal_migration.py','test_production_provider_complete_migration.py'):
+            self.source(fixture/module,module)
+        self.source(ROOT/'sso-service/provider/rpc-acceptance/migration-witness.py','migration-witness.py')
+        for service in ('user-service', 'auth-backend', 'sms-sandbox'):
             self.release(service)
         self.phase = 'provision'
         self.ready('http://sso-service:8080/sso/realms/master')
@@ -411,10 +521,10 @@ class Runner:
         self.phase = 'runtime'
         self.call(self.compose + profiles + ['up', '--no-build', '-d', 'sso-service'], timeout=90)
         self.inject('sso-service', self.data['inject']['sso-service'])
+        self.peer_deadline=time.monotonic()+900
         for service in ('auth-service', 'sso-service', 'app-gateway', 'acceptance-edge'):
             self.release(service)
         self.ready('http://auth-backend:8080/ready')
-        self.ready('http://auth-secondary:8080/ready')
         self.ready('http://user-service:8080/ready')
         self.ready('http://sso-service:8080/sso/realms/armoney/armoney-status/rpc-ready')
         self.cases.append('fresh_realm_runtime_listener_ready')
@@ -428,12 +538,18 @@ class Runner:
         require(b'{"phase":"sso_rpc_transport_probe","status":"scoped_passed","cases":5}' in probe_output)
         self.cases.append('mtls_health_schema_and_wrong_purpose_key')
         self.phase = 'authority_budgets'
-        raw = self.tools('/run/armoney-rpc/runtime-cases.py', '--input', '/run/armoney-rpc/acceptance.json', '--control-key', '/run/armoney-rpc/control.key', timeout=420)
-        receipt = json.loads(raw)
-        require(type(receipt) is dict and set(receipt) == {'phase', 'status', 'cases', 'pending', 'whole_issue_complete'}
-                and receipt.get('phase') == 'packaged_rpc_runtime' and receipt.get('status') == 'scoped_passed'
-                and receipt.get('whole_issue_complete') is False and receipt.get('cases') == list(RUNTIME_CASES))
-        self.cases.extend(receipt['cases'])
+        exchanges=[
+            ('HISTORICAL_READY',lambda deadline:self.restart_phase('managed',('auth-backend','auth-secondary'),deadline),'CUTOVER_COMPLETE'),
+            ('BASELINE_COMPLETE',lambda deadline:self.restart_phase('migration_delivery',('auth-backend','auth-secondary','production-controller'),deadline),'MIGRATION_DELIVERY_READY'),
+            ('DELIVERY_CLOSED',lambda deadline:self.restart_phase('decision_primary',('auth-backend',),deadline),'PRIMARY_RESTORED'),
+            ('PURPOSE_READS_READY',lambda deadline:self.call(self.compose+['stop','--timeout','20','auth-backend'],timeout=min(40,max(1,deadline-time.monotonic()))),'PRIMARY_STOPPED')]
+        try:
+            self.duplex(['docker','exec','-i',self.cid('tools'),'python','-B','/run/armoney-rpc/runtime-cases.py',
+                '--input','/run/armoney-rpc/acceptance.json','--control-key','/run/armoney-rpc/control.key','--phased','--deadline',str(self.peer_deadline)],exchanges,timeout=min(900,self.peer_deadline-time.monotonic()))
+        finally:
+            # Restoration is required even if the witness fails after stopping PRIMARY.
+            self.restart_phase('decision_primary',('auth-backend',),time.monotonic()+120)
+        self.cases.extend(RUNTIME_CASES)
         return {'phase': 'sso_rpc_acceptance', 'status': 'scoped_passed', 'execution_kind': self.execution_kind, 'github_ci_green': False, 'source_revision': self.data['source_revision'],
                 'source_archive_sha256': self.data['source_archive_sha256'], 'cases': self.cases, 'pending': list(PENDING), 'whole_issue_complete': False}
 

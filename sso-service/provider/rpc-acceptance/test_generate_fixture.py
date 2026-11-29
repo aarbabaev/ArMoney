@@ -42,7 +42,7 @@ class BundleTests(unittest.TestCase):
             self.assertEqual(auth['INTERNAL_RPC_TRANSPORT'], 'http')
             secondary = G.environment(output['auth-secondary.env'])
             self.assertEqual(secondary['AUTH_REPLICA_ROLE'], 'secondary')
-            for key in ('DB_URL', 'INTERNAL_AUTH_KEY', 'AUTH_MANAGED_BANKING_KEY'):
+            for key in ('DB_URL', 'INTERNAL_AUTH_KEY'):
                 self.assertEqual(secondary[key], auth[key])
             self.assertNotEqual(secondary['RPC_TLS_KEYSTORE_PASSWORD'], auth['RPC_TLS_KEYSTORE_PASSWORD'])
             self.assertEqual(provider['INTERNAL_RPC_TRANSPORT'], 'grpc')
@@ -57,13 +57,46 @@ class BundleTests(unittest.TestCase):
             self.assertEqual(G.environment(output['controller.env'])['PORT'], '8092')
             process.assert_not_called()
 
+    def test_historical_cutover_and_private_jdk_trust_are_explicit(self):
+        output=G.material(self.receipts())
+        old=G.environment(output['auth-historical.env'])
+        self.assertEqual(old['AUTH_MANAGED_BANKING_ENABLED'],'false')
+        for key in ('ARMONEY_SSO_MANAGED_PAIRS','ARMONEY_SSO_LEGACY_PAIRS','AUTH_MANAGED_BANKING_KEY_ID','AUTH_MANAGED_BANKING_KEY'):
+            self.assertNotIn(key,old)
+        native=G.strict(output['acceptance.json']);target=G.strict(output['migration.json'])
+        self.assertNotEqual(native['username'],target['username'])
+        self.assertNotEqual(native['email'],target['email'])
+        selected=G.environment(output['auth-migration.env'])
+        self.assertEqual(selected['JAVA_OPTS'],'@/run/armoney-rpc/http-trust.args')
+        controller=G.environment(output['controller-migration.env'])
+        self.assertEqual(controller['INTERNAL_GRPC_ENABLED'],'false')
+        self.assertEqual(controller['INTERNAL_RPC_TRANSPORT'],'grpc')
+        self.assertEqual(controller['SSO_GRPC_TARGET'],'sso-service:9090')
+        self.assertNotEqual(controller['RPC_TLS_KEYSTORE_PASSWORD'],selected['RPC_TLS_KEYSTORE_PASSWORD'])
+        self.assertIn(b'-Djavax.net.ssl.trustStorePassword=',output['auth-backend-http-trust.args'])
+        self.assertNotIn('trustStorePassword',selected.get('JAVA_TOOL_OPTIONS',''))
+        manifest=G.strict(output['manifest.json'])
+        self.assertEqual(manifest['inject']['production-controller']['key.p12'],'production-controller-key.p12')
+        self.assertEqual(manifest['inject']['production-controller']['http-trust.args'],'production-controller-http-trust.args')
+
+    def test_migration_edge_is_exact_and_strips_caller_authority(self):
+        output=G.material(self.receipts())
+        edge=output['Caddyfile'].decode('ascii')
+        self.assertNotIn('@@MIGRATION_EDGE_KEY@@',edge)
+        self.assertIn('request_header -X-ArMoney-Migration-*',edge)
+        self.assertIn('header_up -Authorization',edge)
+        self.assertIn('keepalive off',edge)
+        self.assertIn('@migrationDenied path /migration /migration/*',edge)
+        self.assertIn('handle @migrationDenied {\n    respond 404',edge)
+        self.assertNotIn('handle /migration/*',edge)
+
     def test_tls_material_is_independent_between_roles_and_bundles(self):
         first, second = G.material(self.receipts()), G.material(self.receipts())
         for filename in ('auth.env', 'sso.env', 'peer.properties', 'probe.properties', '.pki.properties'):
             self.assertNotEqual(first[filename], second[filename])
         values = dict(line.split('=', 1) for line in first['.pki.properties'].decode().splitlines())
-        self.assertEqual(len(values), 13)
-        self.assertEqual(len(set(values.values())), 13)
+        self.assertEqual(len(values), 17)
+        self.assertEqual(len(set(values.values())), 17)
 
     def test_manifest_uses_only_reviewed_external_pins_and_private_leaf_files(self):
         output = G.material(self.receipts())

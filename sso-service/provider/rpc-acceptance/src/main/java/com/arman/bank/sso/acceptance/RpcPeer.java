@@ -31,6 +31,9 @@ final class RpcPeer implements BindableService,AutoCloseable {
     private HttpServer control;
     private ExecutorService controls;
     private final AtomicBoolean managedStarted=new AtomicBoolean();
+    private volatile String ordinaryWitness;
+    private volatile MigrationWitness migrationWitness;
+    private record MigrationWitness(String migration,String stage,String command,String hash,String decision,String baseline,String ack,String owner){@Override public String toString(){return "MigrationWitness[REDACTED]";}}
     private volatile boolean closed;
     private record EnrollmentCapture(EnrollmentBinding binding,String email,String phone){@Override public String toString(){return "EnrollmentCapture[REDACTED]";}}
     RpcPeer(DriverSettings settings)throws Exception{
@@ -115,14 +118,18 @@ final class RpcPeer implements BindableService,AutoCloseable {
             var supplied=exchange.getRequestHeaders().get("X-ArMoney-Rpc-Control-Key");
             if(supplied==null||supplied.size()!=1||supplied.getFirst().length()>512||!MessageDigest.isEqual(supplied.getFirst().getBytes(StandardCharsets.US_ASCII),settings.get("CONTROL_KEY").getBytes(StandardCharsets.US_ASCII))){reply(exchange,401,"{}");return;}
             if(exchange.getRequestURI().getRawQuery()!=null||exchange.getRequestHeaders().containsKey("Transfer-Encoding")){reply(exchange,400,"{}");return;}
-            if(exchange.getRequestURI().getPath().equals("/control/managed-session")){
+            if(List.of("/control/managed-session","/control/retain-ordinary-session","/control/migration-readback").contains(exchange.getRequestURI().getPath())){
                 if(!exchange.getRequestMethod().equals("POST")){reply(exchange,400,"{}");return;}
                 var lengths=exchange.getRequestHeaders().get("Content-Length");
                 if(lengths==null||lengths.size()!=1||!lengths.getFirst().matches("[1-9][0-9]{0,4}")){reply(exchange,400,"{}");return;}
                 int size=Integer.parseInt(lengths.getFirst());if(size>12288){reply(exchange,400,"{}");return;}
                 byte[] bytes=exchange.getRequestBody().readNBytes(size+1);
                 if(bytes.length!=size){reply(exchange,400,"{}");return;}
-                String token=managedToken(new String(bytes,StandardCharsets.US_ASCII));
+                String content=new String(bytes,StandardCharsets.US_ASCII);
+                String operation=exchange.getRequestURI().getPath();
+                if(operation.equals("/control/migration-readback")){migrationPositive(content);reply(exchange,200,"{\"state\":\"purpose_reads_verified\"}");return;}
+                String token=managedToken(content);
+                if(operation.equals("/control/retain-ordinary-session")){retainOrdinary(token);reply(exchange,200,"{\"state\":\"ordinary_session_retained\"}");return;}
                 managedSession(token);reply(exchange,200,"{\"cases\":[\"managed_session_cross_node_validation\",\"verified_registration_sms_contact\",\"managed_logout_cross_node_revocation\"]}");return;
             }
             var requestLength=exchange.getRequestHeaders().get("Content-Length");
@@ -131,6 +138,7 @@ final class RpcPeer implements BindableService,AutoCloseable {
             if(exchange.getRequestMethod().equals("GET")&&path.equals("/control/state")){reply(exchange,200,state());return;}
             var length=exchange.getRequestHeaders().get("Content-Length");
             if(!exchange.getRequestMethod().equals("POST")||length==null||length.size()!=1||!length.getFirst().equals("0")){reply(exchange,400,"{}");return;}
+            if(path.equals("/control/migration-outage")){migrationOutage();reply(exchange,200,"{\"state\":\"pinned_outage_verified\"}");return;}
             if(path.equals("/control/observe-enrollment"))observeEnrollment();
             else if(path.equals("/control/observe-session"))observeSession();
             else if(path.matches("/control/arm/(stage|lookup|confirm)/[1-9][0-9]{0,3}")){var parts=path.split("/");arm(parts[3],Integer.parseInt(parts[4]));}
@@ -170,6 +178,72 @@ final class RpcPeer implements BindableService,AutoCloseable {
         }
     }
     private static void requireManaged(boolean value){if(!value)throw DriverSettings.refused();}
+    private synchronized void retainOrdinary(String token)throws Exception{
+        requireManaged(ordinaryWitness==null);
+        try(var channel=RpcChannels.open(settings.coreTransport(),RpcEndpoint.parse(settings.get("AUTH_BACKEND_TARGET")))){
+            var stub=RpcCalls.withContext(RpcCalls.bounded(AuthRpcGrpc.newBlockingStub(channel.channel()),Duration.ofSeconds(4)),null,null,"Bearer "+token);
+            var reply=stub.exchangeSso(com.arman.bank.rpc.auth.v1.Empty.getDefaultInstance());
+            requireManaged(reply.hasSession()&&reply.getSession().hasAccessToken()&&reply.getSession().getAccessToken().matches("[A-Za-z0-9_-]{43}"));
+            ordinaryWitness=reply.getSession().getAccessToken();
+        }
+        ordinaryHealthy();
+    }
+    private void ordinaryHealthy()throws Exception{
+        requireManaged(ordinaryWitness!=null);
+        try(var channel=RpcChannels.open(settings.coreTransport(),RpcEndpoint.parse(settings.get("AUTH_SECONDARY_TARGET")))){
+            var reply=RpcCalls.withContext(RpcCalls.bounded(AuthRpcGrpc.newBlockingStub(channel.channel()),Duration.ofSeconds(4)),null,null,"Bearer "+ordinaryWitness).validateSession(com.arman.bank.rpc.auth.v1.Empty.getDefaultInstance());
+            requireManaged(reply.hasIdentity()&&reply.getIdentity().hasId());
+        }
+    }
+    static Map<String,String> migrationInput(String raw){
+        var keys=List.of("migration_id","stage_operation_id","command_id","payload_hash","decision_id","baseline_hash","stage_ack_hash","identity_id");
+        StringBuilder pattern=new StringBuilder("\\{");
+        for(int i=0;i<keys.size();i++){
+            if(i>0)pattern.append(',');
+            pattern.append(java.util.regex.Pattern.quote("\""+keys.get(i)+"\":\"")).append("([a-f0-9-]{1,64})").append(java.util.regex.Pattern.quote("\""));
+        }
+        pattern.append("\\}");var matcher=java.util.regex.Pattern.compile(pattern.toString()).matcher(raw);requireManaged(matcher.matches());
+        var values=new LinkedHashMap<String,String>();for(int i=0;i<keys.size();i++){
+            String key=keys.get(i),value=matcher.group(i+1);
+            if(key.endsWith("hash"))requireManaged(value.matches("[a-f0-9]{64}"));
+            else requireManaged(UUID.fromString(value).toString().equals(value)&&!UUID.fromString(value).equals(new UUID(0,0)));
+            values.put(key,value);
+        }return Map.copyOf(values);
+    }
+    private RpcChannels migrationChannel()throws Exception{
+        var policy=RpcClientMethodPolicy.purpose("x-armoney-migration-decision-key",settings.get("MIGRATION_DECISION_KEY"),12288,12288,Duration.ofSeconds(3));
+        return RpcChannels.openPurpose(settings.transport(),RpcEndpoint.parse(settings.get("AUTH_BACKEND_TARGET")),Map.of(
+            AuthMigrationRpcGrpc.getGetDecisionMethod().getFullMethodName(),policy,AuthMigrationRpcGrpc.getGetPublicationEvidenceMethod().getFullMethodName(),policy));
+    }
+    private MigrationDecisionRequest decisionRequest(MigrationWitness w){return MigrationDecisionRequest.newBuilder().setMigrationId(w.migration()).setStageOperationId(w.stage()).setCommandId(w.command()).setPayloadHash(w.hash()).build();}
+    private MigrationEvidenceRequest evidenceRequest(MigrationWitness w){return MigrationEvidenceRequest.newBuilder().setMigrationId(w.migration()).setStageOperationId(w.stage()).setCommandId(w.command()).setPayloadHash(w.hash()).setDecisionId(w.decision()).build();}
+    private synchronized void migrationPositive(String raw)throws Exception{
+        requireManaged(migrationWitness==null);var v=migrationInput(raw);
+        var w=new MigrationWitness(v.get("migration_id"),v.get("stage_operation_id"),v.get("command_id"),v.get("payload_hash"),v.get("decision_id"),v.get("baseline_hash"),v.get("stage_ack_hash"),v.get("identity_id"));
+        try(var channel=migrationChannel()){
+            var stub=AuthMigrationRpcGrpc.newBlockingStub(channel.channel());
+            var decision=RpcCalls.boundedPurpose(stub,Duration.ofSeconds(3)).getDecision(decisionRequest(w));
+            requireManaged(decision.hasDecision());var d=decision.getDecision();
+            requireManaged(d.hasDecisionId()&&d.getDecisionId().equals(w.decision())&&d.hasMigrationId()&&d.getMigrationId().equals(w.migration())&&d.hasStageOperationId()&&d.getStageOperationId().equals(w.stage())&&d.hasPayloadHash()&&d.getPayloadHash().equals(w.hash())&&d.hasState()&&d.getState()==MigrationPublicationState.PUBLICATION_AUTHORIZED);
+            var evidence=RpcCalls.boundedPurpose(stub,Duration.ofSeconds(3)).getPublicationEvidence(evidenceRequest(w));
+            requireManaged(evidence.hasEvidence());var e=evidence.getEvidence();
+            requireManaged(e.hasProtocolVersion()&&e.getProtocolVersion()==1&&e.hasDecisionId()&&e.getDecisionId().equals(w.decision())&&e.hasMigrationId()&&e.getMigrationId().equals(w.migration())&&e.hasStageOperationId()&&e.getStageOperationId().equals(w.stage())&&e.hasIdentityId()&&e.getIdentityId().equals(w.owner())&&e.hasPayloadHash()&&e.getPayloadHash().equals(w.hash())&&e.hasBaselineHash()&&e.getBaselineHash().equals(w.baseline())&&e.hasStageAckHash()&&e.getStageAckHash().equals(w.ack())&&e.hasState()&&e.getState()==MigrationPublicationState.PUBLICATION_AUTHORIZED);
+            requireManaged(e.hasEmailContactVersion()&&e.getEmailContactVersion()>0&&e.hasEmailDigest()&&e.getEmailDigest().matches("[a-f0-9]{64}")
+                &&e.hasEmailReceiptId()&&UUID.fromString(e.getEmailReceiptId()).toString().equals(e.getEmailReceiptId())&&e.hasEmailReceiptGeneration()&&e.getEmailReceiptGeneration()>0
+                &&e.hasPhoneReceiptId()&&UUID.fromString(e.getPhoneReceiptId()).toString().equals(e.getPhoneReceiptId())&&e.hasPhoneReceiptGeneration()&&e.getPhoneReceiptGeneration()>0
+                &&e.hasReceiptSnapshotHash()&&e.getReceiptSnapshotHash().matches("[a-f0-9]{64}")&&e.hasPolicyVersion()&&e.getPolicyVersion()>0);
+        }
+        migrationWitness=w;
+    }
+    private synchronized void migrationOutage()throws Exception{
+        var w=migrationWitness;requireManaged(w!=null);ordinaryHealthy();
+        try(var channel=migrationChannel()){
+            var stub=AuthMigrationRpcGrpc.newBlockingStub(channel.channel());
+            try{RpcCalls.boundedPurpose(stub,Duration.ofSeconds(3)).getDecision(decisionRequest(w));throw DriverSettings.refused();}catch(StatusRuntimeException error){requireManaged(error.getStatus().getCode()==Status.Code.UNAVAILABLE);}
+            try{RpcCalls.boundedPurpose(stub,Duration.ofSeconds(3)).getPublicationEvidence(evidenceRequest(w));throw DriverSettings.refused();}catch(StatusRuntimeException error){requireManaged(error.getStatus().getCode()==Status.Code.UNAVAILABLE);}
+        }
+        ordinaryHealthy();
+    }
     private String state(){
         var out=new StringBuilder("{\"captured_enrollment\":").append(enrollment!=null).append(",\"captured_session\":").append(session!=null)
             .append(",\"enrollment_probes\":").append(enrollmentProbes.get()).append(",\"session_probes\":").append(sessionProbes.get()).append(",\"methods\":{");
@@ -180,5 +254,5 @@ final class RpcPeer implements BindableService,AutoCloseable {
         }return out.append("}}").toString();
     }
     private static void reply(HttpExchange exchange,int status,String body)throws Exception{byte[] bytes=body.getBytes(StandardCharsets.US_ASCII);exchange.getResponseHeaders().set("Content-Type","application/json");exchange.getResponseHeaders().set("Cache-Control","no-store");exchange.sendResponseHeaders(status,bytes.length);try(var stream=exchange.getResponseBody()){stream.write(bytes);}finally{exchange.close();}}
-    @Override public synchronized void close(){if(closed)return;closed=true;if(control!=null)control.stop(0);if(controls!=null)controls.shutdownNow();if(host!=null)host.close();pending.forEach(future->future.cancel(true));timer.shutdownNow();sso.close();auth.close();enrollment=null;session=null;}
+    @Override public synchronized void close(){if(closed)return;closed=true;if(control!=null)control.stop(0);if(controls!=null)controls.shutdownNow();if(host!=null)host.close();pending.forEach(future->future.cancel(true));timer.shutdownNow();sso.close();auth.close();enrollment=null;session=null;ordinaryWitness=null;migrationWitness=null;}
 }

@@ -31,7 +31,12 @@ public final class RpcAcceptanceMain {
         }
         return cases;
     }
+    static long fixtureRemaining(long started,long now,long budget){
+        if(budget<=0||budget>TimeUnit.SECONDS.toNanos(900))throw DriverSettings.refused();
+        return Math.max(0,budget-Math.max(0,now-started));
+    }
     public static void main(String[] args){
+        long started=System.nanoTime();
         int result=1;
         try{
             if(args.length!=1)throw DriverSettings.refused();var settings=DriverSettings.load(Path.of(args[0]),System.getenv());
@@ -40,7 +45,7 @@ public final class RpcAcceptanceMain {
             }else{
                 try(var peer=new RpcPeer(settings)){
                     Thread hook=new Thread(peer::close,"rpc-acceptance-shutdown");Runtime.getRuntime().addShutdownHook(hook);
-                    try{System.out.println("{\"phase\":\"sso_rpc_peer\",\"status\":\"started\"}");new java.util.concurrent.CountDownLatch(1).await(600,TimeUnit.SECONDS);}
+                    try{System.out.println("{\"phase\":\"sso_rpc_peer\",\"status\":\"started\"}");new java.util.concurrent.CountDownLatch(1).await(fixtureRemaining(started,System.nanoTime(),TimeUnit.SECONDS.toNanos(900)),TimeUnit.NANOSECONDS);}
                     finally{Runtime.getRuntime().removeShutdownHook(hook);}
                 }
                 // A peer lifetime alone never constitutes a successful authority/acceptance result.
