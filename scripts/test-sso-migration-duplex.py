@@ -10,6 +10,19 @@ ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('migration_runner',ROOT/'sso-service/provider/rpc-acceptance/run-acceptance.py')
 R=importlib.util.module_from_spec(spec);spec.loader.exec_module(R)
 class DuplexTests(unittest.TestCase):
+ def test_actual_notice_replay_status_survives_child_and_report_sanitization(self):
+  directory=ROOT/'sso-service/provider/rpc-acceptance'
+  script="import importlib.util;from pathlib import Path;root=Path("+repr(str(directory))+");\n"
+  script+="def load(name,file):\n s=importlib.util.spec_from_file_location(name,root/file);m=importlib.util.module_from_spec(s);s.loader.exec_module(m);return m\n"
+  script+="r=load('actual_runtime','runtime-cases.py');n=load('actual_notice','login-notice-witness.py');r.notice_rejection_type=n.NoticeRejected;r.checkpoint(10)\n"
+  script+="try:n.require_http(429,401,12)\nexcept n.NoticeRejected as error:\n sys.stderr.write('PRIVATE_BODY');sys.stdout.buffer.write(r.failure_frame(error));sys.stdout.buffer.flush();sys.exit(7)\n"
+  with self.assertRaises(R.CommandFailure) as caught:self.run_child(script,[],3)
+  value=R.closed_runtime_failure(caught.exception)
+  self.assertEqual(value['child_assertion'],'NOTICE_REPLAY_EXCLUSION');self.assertEqual(value['child_http_status'],429)
+  self.assertEqual(value['exit_code'],7);self.assertNotIn('PRIVATE',repr(value))
+  import json
+  retained=R.sanitized_child_receipts([json.dumps(dict(value,phase='sso_rpc_acceptance',status='not_verified')).encode()+b'\n',b''])
+  self.assertEqual(retained[0]['child_http_status'],429)
  def test_actual_child_sink_codes_reach_closed_failure_metadata(self):
   with self.assertRaises(R.CommandFailure) as caught:
    self.run_child("print('FAIL 10 9 26 0');print('SMTP 6 1 1,3,1,4');sys.stderr.write('PRIVATE_AUTH_BASE64');sys.exit(7)",[],3)

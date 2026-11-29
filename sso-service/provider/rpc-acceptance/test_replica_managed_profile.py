@@ -3,6 +3,8 @@ import copy
 import importlib.util
 import json
 import os
+import re
+from urllib.parse import urlsplit
 from pathlib import Path
 import stat
 import tempfile
@@ -67,6 +69,33 @@ class ProfileTests(unittest.TestCase):
    self.assertNotIn('ports',receiver);self.assertTrue(receiver['read_only'])
    self.assertEqual(receiver['networks'],{'bank':{'aliases':['sandbox.smtp.mailtrap.io']}})
    self.assertEqual(profile.model['services']['sso-service']['environment']['KC_TRUSTSTORE_PATHS'],'/run/replica-managed/ca.crt')
+ def test_bridge_url_preserves_production_allowed_host_and_rpc_peer_is_separate(self):
+  source=(P.ROOT/'sso-service/provider/src/main/java/com/arman/bank/sso/Bridge.java').read_text()
+  allowed=re.findall(r'"http"\.equals\(base\.getScheme\(\)\).*?"([^" ]+)"\.equals\(base\.getHost\(\)\)',source,re.S)
+  self.assertEqual(allowed,['auth-service'])
+  with tempfile.TemporaryDirectory() as directory:
+   profile,_=self.build(Path(directory))
+   env=profile.model['services']['sso-service']['environment']
+   uri=urlsplit(env['ARMONEY_AUTH_BRIDGE_URL'])
+   self.assertEqual((uri.scheme,uri.hostname,uri.port,uri.path,uri.query,uri.fragment,uri.username),('http',allowed[0],8080,'','','',None))
+   self.assertEqual(env['AUTH_PRIMARY_GRPC_TARGET'],'sso-auth-peer:9090')
+   self.assertEqual(env['INTERNAL_RPC_TRANSPORT'],'grpc')
+   self.assertNotEqual(uri.hostname,env['AUTH_PRIMARY_GRPC_TARGET'].split(':')[0])
+ def test_base_generator_technical_http_alias_regression_fails_before_startup(self):
+  original_load=P.load
+  def load(name,filename):
+   generated=original_load(name,filename)
+   if filename=='generate-fixture.py':
+    environment=generated.environment
+    def wrong(value):
+     parsed=environment(value)
+     if 'ARMONEY_AUTH_BRIDGE_URL' in parsed:parsed['ARMONEY_AUTH_BRIDGE_URL']='http://sso-auth-peer:8080'
+     return parsed
+    generated.environment=wrong
+   return generated
+  with tempfile.TemporaryDirectory() as directory:
+   root=Path(directory);model,images,credentials=self.fixture(root)
+   with patch.object(P,'load',side_effect=load),self.assertRaises(ValueError):P.build_profile(model,root,images,'a'*40,'b'*64,credentials)
  def test_profile_files_and_specific_readonly_mounts_do_not_include_ca_private_material(self):
   with tempfile.TemporaryDirectory() as directory:
    profile,_=self.build(Path(directory))

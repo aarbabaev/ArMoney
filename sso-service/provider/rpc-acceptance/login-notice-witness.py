@@ -21,6 +21,7 @@ SMTP_PHASES=('ACCEPT','GREETING','COMMAND','STARTTLS','AUTH','AUTH_LOGIN','AUTH_
 SMTP_REASONS=('NONE','ASSERTION_REJECTED','UNKNOWN_COMMAND','EARLY_EOF','INVALID_LINE','TLS_ERROR','IO_ERROR',
     'MIME_ERROR','MALFORMED_AUTH','UNEXPECTED_EXCEPTION')
 SMTP_VERBS=('OTHER','EHLO','HELO','STARTTLS','AUTH','MAIL','RCPT','DATA','RSET','QUIT','NOOP')
+NOTICE_HTTP_STATUSES=(0,200,201,202,204,302,303,400,401,403,404,409,415,422,429,500,502,503,504)
 
 class SinkRejected(RuntimeError):
     def __init__(self,reason):
@@ -35,14 +36,18 @@ NOTICE_ASSERTIONS={1:'NOTICE_SMTP_PROTOCOL',2:'NOTICE_EVIDENCE_SCHEMA',3:'NOTICE
     18:'NOTICE_LEGACY_REGISTER',19:'NOTICE_CONCURRENT_EXCHANGE',20:'NOTICE_CONCURRENT_DELTA',21:'NOTICE_FINAL_SESSION'}
 
 class NoticeRejected(RuntimeError):
-    def __init__(self,code,smtp=None):
+    def __init__(self,code,smtp=None,http_status=0):
         if type(code) is not int or code not in NOTICE_ASSERTIONS:raise ValueError('notice_assertion_code_rejected') from None
         self.code=code
         self.smtp=smtp
+        self.http_status=http_status if type(http_status) is int and http_status in NOTICE_HTTP_STATUSES else 0
         super().__init__('Login notice assertion rejected')
 
-def require(value,code=1):
-    if not value:raise NoticeRejected(code) from None
+def require(value,code=1,http_status=0):
+    if not value:raise NoticeRejected(code,http_status=http_status) from None
+
+def require_http(actual,expected,code):
+    require(actual==expected,code,http_status=actual)
 
 
 class SmtpSink:
@@ -217,22 +222,22 @@ def execute(core, wire, ports, sink, deadline):
     before=settle();accepted=sink.snapshot()['accepted']
     form,nonce=core.fresh_code(wire);tokens=core.token_response(wire,form,nonce)
     core.proof(core.introspect(wire,tokens['access_token']),True)
-    status,_,raw=exchange(tokens['access_token']);require(status==200,7)
+    status,_,raw=exchange(tokens['access_token']);require_http(status,200,7)
     session=core.parse_json(raw);require(type(session.get('access_token')) is str and re.fullmatch(r'[A-Za-z0-9_-]{43}',session['access_token']),8)
     after=settle();require(after['intent_count']==before['intent_count']+1 and after['sent_count']==before['sent_count']+1 and sink.snapshot()['accepted']==accepted+1,9)
-    require(wire.request(wire.data['gateway_origin']+'/v1/auth/me',headers={'Authorization':'Bearer '+session['access_token']})[0]==200,10);stable(after)
-    require(exchange(tokens['access_token'])[0]==401,12);stable(after)
+    require_http(wire.request(wire.data['gateway_origin']+'/v1/auth/me',headers={'Authorization':'Bearer '+session['access_token']})[0],200,10);stable(after)
+    require_http(exchange(tokens['access_token'])[0],401,12);stable(after)
     wire.cookies.clear();failed_page,_,_,_=core.authorize(wire)
     failed=core.submit(wire,failed_page,'kc-form-login',{'username':wire.data['username'],'password':'synthetic-wrong-password-never-accepted'})
-    require(failed[0]==200 and 'Location' not in failed[1],13);stable(after)
-    require(wire.request(wire.data['origin']+'/sso/realms/armoney/protocol/openid-connect/token',form=form)[0]==400,14);stable(after)
+    require(failed[0]==200 and 'Location' not in failed[1],13,http_status=failed[0]);stable(after)
+    require_http(wire.request(wire.data['origin']+'/sso/realms/armoney/protocol/openid-connect/token',form=form)[0],400,14);stable(after)
     require(type(tokens.get('refresh_token')) is str,15)
     refreshed=core.token_response(wire,{'grant_type':'refresh_token','client_id':core.CLIENT,'refresh_token':tokens['refresh_token']})
     core.proof(core.introspect(wire,refreshed['access_token']),False)
-    require(exchange(refreshed['access_token'])[0]==401,16);stable(after)
+    require_http(exchange(refreshed['access_token'])[0],401,16);stable(after)
     for path,body in (('/v1/auth/login',{'email':wire.data['email'],'password':wire.data['password']}),
                       ('/v1/auth/register',{'email':wire.data['email'],'password':wire.data['password'],'phone_number':wire.data['username']})):
-        require(wire.request(wire.data['gateway_origin']+path,document=body)[0]==401,17 if path.endswith('/login') else 18);stable(after)
+        require_http(wire.request(wire.data['gateway_origin']+path,document=body)[0],401,17 if path.endswith('/login') else 18);stable(after)
     form,nonce=core.fresh_code(wire);tokens=core.token_response(wire,form,nonce)
     core.proof(core.introspect(wire,tokens['access_token']),True)
     # Independent HTTP clients avoid sharing the browser cookie jar across threads.
@@ -242,7 +247,7 @@ def execute(core, wire, ports, sink, deadline):
     with ThreadPoolExecutor(max_workers=2) as executor:
         futures=[executor.submit(concurrent_exchange,i) for i in range(2)]
         statuses=[future.result(timeout=max(.1,deadline-time.monotonic())) for future in futures]
-    require(sorted(statuses)==[200,401],19)
+    require(sorted(statuses)==[200,401],19,http_status=next((status for status in statuses if status not in (200,401)),statuses[0]))
     final=settle();require(final['intent_count']==after['intent_count']+1 and final['sent_count']==after['sent_count']+1 and sink.snapshot()['accepted']==accepted+2,20)
-    require(wire.request(wire.data['gateway_origin']+'/v1/auth/me',headers={'Authorization':'Bearer '+session['access_token']})[0]==200,21)
+    require_http(wire.request(wire.data['gateway_origin']+'/v1/auth/me',headers={'Authorization':'Bearer '+session['access_token']})[0],200,21)
     return ['genuine_login_notice_starttls','login_notice_refresh_replay_exclusion','login_notice_concurrent_event_dedup','managed_cutover_legacy_admission_denied']

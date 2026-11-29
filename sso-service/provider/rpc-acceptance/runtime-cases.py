@@ -46,15 +46,16 @@ def checkpoint(value):
 def failure_frame(error):
     # Exact known types only. Never inspect arbitrary message/cause/toString.
     kinds={C.Rejected:1,RuntimeError:2,ValueError:3,KeyError:4,OSError:5,TimeoutError:6}
-    kind=kinds.get(type(error),0);assertion=0
+    kind=kinds.get(type(error),0);assertion=0;observed_status=child_http_status
     if notice_rejection_type is not None and type(error) is notice_rejection_type:
         if type(error.code) is int and 20+error.code in NOTICE_ASSERTION_CODES:kind=9;assertion=20+error.code
+        if type(error.http_status) is int and error.http_status in CHILD_HTTP_STATUSES:observed_status=error.http_status
     reason=error.reason if type(error) is urllib.error.URLError else error
     if type(reason) is ssl.SSLCertVerificationError:
         kind=7 if getattr(reason,'verify_code',None)==92 else 8
     if type(error) is C.Rejected and type(error.args) is tuple and len(error.args)==1 and type(error.args[0]) is str:
         assertion=next((code for code,label in CHILD_ASSERTIONS.items() if error.args[0]==label),0)
-    frame=('FAIL %d %d %d %d\n'%(child_checkpoint,kind,assertion,child_http_status)).encode('ascii')
+    frame=('FAIL %d %d %d %d\n'%(child_checkpoint,kind,assertion,observed_status)).encode('ascii')
     smtp=error.smtp if kind==9 and assertion==26 else None
     if type(smtp) is dict and set(smtp)=={'phase','reason','verbs'} and type(smtp['phase']) is str and smtp['phase'] in SMTP_PHASES and type(smtp['reason']) is str and smtp['reason'] in SMTP_REASONS[1:] and type(smtp['verbs']) is list and len(smtp['verbs'])<=16 and all(type(verb) is str and verb in SMTP_VERBS for verb in smtp['verbs']):
         verbs=','.join(str(SMTP_VERBS.index(verb)) for verb in smtp['verbs']) or '-'

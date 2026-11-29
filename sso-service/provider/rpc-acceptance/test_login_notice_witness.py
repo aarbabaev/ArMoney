@@ -18,6 +18,13 @@ N=importlib.util.module_from_spec(spec);spec.loader.exec_module(N)
 OPENSSL=shutil.which('openssl') or (r'C:\Program Files\Git\usr\bin\openssl.exe' if Path(r'C:\Program Files\Git\usr\bin\openssl.exe').is_file() else None)
 
 class EvidenceTests(unittest.TestCase):
+    def test_status_failures_preserve_predicate_and_only_closed_http_status(self):
+        N.require_http(401,401,12)
+        for status in (200,400,429,503):
+            with self.assertRaises(N.NoticeRejected) as caught:N.require_http(status,401,12)
+            self.assertEqual(caught.exception.code,12);self.assertEqual(caught.exception.http_status,status)
+        with self.assertRaises(N.NoticeRejected) as caught:N.require_http('PRIVATE_STATUS',401,12)
+        self.assertEqual(caught.exception.http_status,0);self.assertNotIn('PRIVATE_STATUS',repr(caught.exception))
     def test_real_witness_rejection_has_only_a_fixed_code(self):
         with self.assertRaises(N.NoticeRejected) as caught:N.evidence({'PRIVATE_SENTINEL':'private recipient'})
         self.assertEqual(caught.exception.code,2)

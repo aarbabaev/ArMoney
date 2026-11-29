@@ -9,6 +9,14 @@ ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('migration_runtime',ROOT/'sso-service/provider/rpc-acceptance/runtime-cases.py')
 R=importlib.util.module_from_spec(spec);spec.loader.exec_module(R)
 class PortsTests(unittest.TestCase):
+ def test_real_notice_replay_failure_reports_actual_http_status_only(self):
+  spec=importlib.util.spec_from_file_location('notice_status_contract',ROOT/'sso-service/provider/rpc-acceptance/login-notice-witness.py')
+  notice=importlib.util.module_from_spec(spec);spec.loader.exec_module(notice);R.checkpoint(10)
+  self.assertEqual(set(notice.NOTICE_HTTP_STATUSES),R.CHILD_HTTP_STATUSES)
+  for status in (200,400,429,503):
+   with patch.object(R,'notice_rejection_type',notice.NoticeRejected):
+    with self.assertRaises(notice.NoticeRejected) as caught:notice.require_http(status,401,12)
+    self.assertEqual(R.failure_frame(caught.exception),('FAIL 10 9 32 %d\n'%status).encode())
  def test_real_notice_witness_rejection_uses_closed_typed_code(self):
   spec=importlib.util.spec_from_file_location('real_notice_witness',ROOT/'sso-service/provider/rpc-acceptance/login-notice-witness.py')
   notice=importlib.util.module_from_spec(spec);spec.loader.exec_module(notice)
