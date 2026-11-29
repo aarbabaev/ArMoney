@@ -806,8 +806,9 @@ def managed_mounts(profile):
 
 def managed_ready(runtime,probe,role,environment,mounts):
     need(role in ('auth-service','auth-b','production-controller','sso-service','sso-auth-peer','sms-sandbox'))
-    path='/sso/realms/master' if role=='sso-service' else '/health/ready' if role=='sms-sandbox' else '/ready'
-    # Actual AuthMain and controller expose /ready; peer readiness is gRPC-only.
+    path='/sso/realms/master' if role=='sso-service' else '/health/ready'
+    # Auth uses ServiceRuntime /health/ready. The controller uses the TCP gate
+    # below; peer readiness is gRPC-only and is never claimed by this helper.
     need(role!='sso-auth-peer')
     port=8092 if role=='production-controller' else 8080
     script=("import time,urllib.request\nu=urllib.request.build_opener(urllib.request.ProxyHandler({}))\nend=time.monotonic()+150\nwhile True:\n try:\n  r=u.open("+repr('http://'+role+':'+str(port)+path)+",timeout=2);ok=r.status==200;r.close()\n  if ok:break\n except Exception:pass\n if time.monotonic()>end:raise SystemExit(1)\n time.sleep(.5)\n")

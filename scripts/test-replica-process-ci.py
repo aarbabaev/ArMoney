@@ -78,6 +78,26 @@ class ReplicaBuilder(unittest.TestCase):
             with patch.object(m,'docker',return_value='',create=True),patch.object(m,'validate_database_scopes'),self.assertRaises(RuntimeError):
                 runtime.transition_managed_phase('managed_sender')
             self.assertEqual(runtime.managed_phase,'historical')
+    def test_managed_auth_readiness_uses_production_runtime_route_and_controller_remains_tcp(self):
+        runtime_source=(ROOT/'platform-runtime/src/main/java/com/arman/bank/runtime/ServiceRuntime.java').read_text()
+        self.assertIn('config.routes.get("/health/ready",',runtime_source)
+        self.assertNotIn('config.routes.get("/ready",',runtime_source)
+        for role,path in [('auth-service','/health/ready'),('auth-b','/health/ready'),('sms-sandbox','/health/ready'),('sso-service','/sso/realms/master')]:
+            with patch.object(m,'tool') as tool:
+                m.managed_ready('owned-runtime','immutable-probe',role,'private-env',[])
+                args=tool.call_args;script=args.args[2][-1];ast.parse(script)
+                self.assertIn('http://'+role+':8080'+path,script)
+                self.assertNotIn(':8080/ready',script)
+                self.assertIn('time.monotonic()+150',script)
+                self.assertEqual(args.kwargs['timeout'],170)
+        with patch.object(m,'tool') as tool:
+            m.managed_ready('owned-runtime','immutable-probe','production-controller','private-env',[])
+            script=tool.call_args.args[2][-1];ast.parse(script)
+            self.assertIn("socket.create_connection(('production-controller',8092)",script)
+            self.assertNotIn('urllib',script)
+            self.assertNotIn('/health/ready',script)
+        with patch.object(m,'tool') as tool,self.assertRaises(RuntimeError):m.managed_ready('owned','probe','sso-auth-peer','private',[])
+        tool.assert_not_called()
     def test_pinned_gradle_fixture_volume_is_covered_by_exact_private_ram_only(self):
         roles=('sso-auth-peer','rpc-probe','production-controller')
         model={'services':{role:{'image':'sha256:'+'a'*64,'user':'1000:1000','tmpfs':['/tmp:rw'],'volumes':[{'type':'bind','source':'/work/private/key.p12','target':'/run/armoney-rpc/key.p12','read_only':True}]} for role in roles}}
