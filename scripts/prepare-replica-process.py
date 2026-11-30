@@ -816,10 +816,15 @@ def managed_failure_metadata(stderr):
     if type(value) is not dict:return None
     expected={'phase','exception_type','http_status','trace'}
     if value.get('phase')=='provision':expected.add('provision_stage')
+    if 'native_delivery_read' in value:expected.add('native_delivery_read')
     if set(value)!=expected:return None
     if value.get('phase')=='provision' and value['provision_stage'] not in ('config','token','absent','create','clients','roles','flows','actions','profiles','policies','activate','readback'):return None
     if value['phase'] not in ('provision','historical','enroll_sender','enroll_recipient','migration','OTHER'):return None
     if value['exception_type'] not in ('RuntimeError','ValueError','KeyError','TypeError','AssertionError','HTTPError','URLError','TimeoutError','KeyboardInterrupt','OTHER'):return None
+    if 'native_delivery_read' in value:
+        native=value['native_delivery_read']
+        if value.get('phase') not in ('enroll_sender','enroll_recipient') or value.get('http_status')!=503 or type(native) is not dict or set(native)!={'diagnostic','read_stage','failure_kind'}:return None
+        if native.get('diagnostic')!='NATIVE_DELIVERY_READ_V1' or native.get('read_stage') not in ('ADMISSION','DB_ACCEPTANCE','CAPTURE','METADATA','FENCE','READY','CLOSED') or native.get('failure_kind') not in ('DEADLINE','INTERRUPTED','SQL_OR_UNAVAILABLE','OTHER'):return None
     status=value['http_status']
     if status is not None and (type(status) is not int or not 100<=status<=599):return None
     if type(value['trace']) is not list or len(value['trace'])>6:return None
@@ -844,6 +849,10 @@ def readiness_failure_metadata(stderr):
     if value['role'] not in ('auth-service','auth-b','production-controller','sso-service','sms-sandbox'):return None
     if value['gate'] not in ('HTTP','TCP'):return None
     if value['exception_type'] not in ('NONE','OTHER','HTTPError','URLError','TimeoutError','ConnectionError','ConnectionRefusedError','OSError'):return None
+    if 'native_delivery_read' in value:
+        native=value['native_delivery_read']
+        if value.get('phase') not in ('enroll_sender','enroll_recipient') or value.get('http_status')!=503 or type(native) is not dict or set(native)!={'diagnostic','read_stage','failure_kind'}:return None
+        if native.get('diagnostic')!='NATIVE_DELIVERY_READ_V1' or native.get('read_stage') not in ('ADMISSION','DB_ACCEPTANCE','CAPTURE','METADATA','FENCE','READY','CLOSED') or native.get('failure_kind') not in ('DEADLINE','INTERRUPTED','SQL_OR_UNAVAILABLE','OTHER'):return None
     status=value['http_status']
     if status is not None and (type(status) is not int or not 100<=status<=599):return None
     return value

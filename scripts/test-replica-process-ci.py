@@ -18,6 +18,17 @@ spec=importlib.util.spec_from_file_location('replica_builder',ROOT/'scripts/prep
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 
 class ReplicaBuilder(unittest.TestCase):
+    def test_native_delivery_read_metadata_parser_accepts_only503_exact_closed_schema(self):
+        native={'diagnostic':'NATIVE_DELIVERY_READ_V1','read_stage':'CAPTURE','failure_kind':'DEADLINE'}
+        value={'phase':'enroll_recipient','exception_type':'OTHER','http_status':503,'trace':[],'native_delivery_read':native}
+        def envelope(v):return json.dumps({'managed_failure':v})+'\nManaged replica preparation non-PASS; private diagnostics withheld'
+        self.assertEqual(m.managed_failure_metadata(envelope(value)),value)
+        for bad in (dict(native,raw='PRIVATE_CANARY'),dict(native,read_stage='UNKNOWN'),dict(native,failure_kind='UNKNOWN'),dict(native,diagnostic='UNKNOWN')):
+            self.assertIsNone(m.managed_failure_metadata(envelope(dict(value,native_delivery_read=bad))))
+        self.assertIsNone(m.managed_failure_metadata(envelope(dict(value,http_status=200))))
+        self.assertIsNone(m.managed_failure_metadata(envelope(dict(value,phase='migration'))))
+        self.assertIsNotNone(m.managed_failure_metadata(envelope({key:item for key,item in value.items() if key!='native_delivery_read'})))
+
     def test_core_registration_rejection_round_trips_existing_closed_trace_contract(self):
         spec=importlib.util.spec_from_file_location('core_trace_witness',ROOT/'scripts/replica-managed-witness.py');w=importlib.util.module_from_spec(spec);spec.loader.exec_module(w)
         core,_=w.drivers()

@@ -16,6 +16,61 @@ spec.loader.exec_module(W)
 
 
 class Witness(unittest.TestCase):
+    def test_native_success_body_is_not_parsed_for_diagnostics_or_rewritten(self):
+        core,_=W.drivers();wire,opener=self.native_wire(core,b'{"code":"123456","challenge_id":"synthetic"}',200)
+        with patch.object(W,'native_delivery_diagnostic',side_effect=AssertionError('Diagnostic parser called on200')) as parser:
+            result=wire.control('read_delivery',{})
+        self.assertEqual(result,{'code':'123456','challenge_id':'synthetic'});parser.assert_not_called()
+        opener.open.assert_called_once();wire.control_pacer.before_post.assert_called_once()
+    def test_native_pacer_rejection_has_no_request_or_stale_failure_metadata(self):
+        core,_=W.drivers();wire,opener=self.native_wire(core,b'{}')
+        original=core.Rejected('deadline');wire.control_pacer.before_post.side_effect=original
+        with self.assertRaises(core.Rejected) as caught:wire.control('read_delivery',{})
+        self.assertIs(caught.exception,original);opener.open.assert_not_called()
+        self.assertIsNone(W.failure_diagnostic(original,'enroll_recipient')['http_status'])
+
+    def native_wire(self,core,body,status=503):
+        import io,urllib.error
+        from unittest.mock import Mock
+        origin='https://fixture.local:8443';data={'origin':origin,'gateway_origin':origin,'controller_origin':origin,
+            'ca_file':'unused','controller_key':'synthetic-control','controller_paths':{'read_delivery':'/fixture/production-provider/read_delivery'}}
+        failure=urllib.error.HTTPError(origin+'/fixture/production-provider/read_delivery',status,'PRIVATE_CANARY',{},io.BytesIO(body));self.addCleanup(failure.close)
+        opener=Mock();opener.open.side_effect=failure
+        with patch.object(core.ssl,'create_default_context'),patch.object(core.urllib.request,'build_opener',return_value=opener):wire=W.native_delivery_wire(core,data)
+        wire.control_pacer=Mock();return wire,opener
+    def test_real_core_control_throws_same_original_with_closed_actual503_metadata_once(self):
+        core,_=W.drivers();value={'diagnostic':'NATIVE_DELIVERY_READ_V1','read_stage':'CAPTURE','failure_kind':'DEADLINE'}
+        wire,opener=self.native_wire(core,json.dumps(value).encode());actual=core.Wire.control;original=[]
+        def control(instance,*args):
+            try:return actual(instance,*args)
+            except Exception as error:original.append(error);raise
+        with patch.object(core.Wire,'control',control):
+            with self.assertRaises(core.Rejected) as caught:wire.control('read_delivery',{'username':'synthetic','purpose':'REGISTRATION_PHONE'})
+        self.assertIs(caught.exception,original[0]);self.assertEqual(caught.exception.args,('controller_status',))
+        result=W.failure_diagnostic(caught.exception,'enroll_recipient')
+        self.assertEqual(result['http_status'],503);self.assertEqual(result['native_delivery_read'],value)
+        opener.open.assert_called_once();wire.control_pacer.before_post.assert_called_once();self.assertIsNone(getattr(wire._control_observation,'value',None))
+        self.assertNotIn('PRIVATE',json.dumps(result))
+    def test_native_failure_malformed_unknown_duplicate_or_private_body_is_not_retained(self):
+        core,_=W.drivers();good={'diagnostic':'NATIVE_DELIVERY_READ_V1','read_stage':'CAPTURE','failure_kind':'DEADLINE'}
+        bodies=[b'{}',b'PRIVATE_CANARY',b' '*513,b'{"diagnostic":"NATIVE_DELIVERY_READ_V1","diagnostic":"duplicate"}',
+            json.dumps(dict(good,private='PRIVATE_CANARY')).encode(),json.dumps(dict(good,read_stage='PRIVATE_CANARY')).encode(),json.dumps(dict(good,failure_kind='UNKNOWN')).encode()]
+        for body in bodies:
+            wire,opener=self.native_wire(core,body)
+            with self.assertRaises(core.Rejected) as caught:wire.control('read_delivery',{'username':'synthetic','purpose':'REGISTRATION_PHONE'})
+            result=W.failure_diagnostic(caught.exception,'enroll_recipient')
+            self.assertEqual(result['http_status'],503);self.assertNotIn('native_delivery_read',result)
+            self.assertNotIn('PRIVATE',json.dumps(result));opener.open.assert_called_once()
+    def test_native_context_never_adopts_previous_or_unrelated_response(self):
+        core,_=W.drivers();wire,opener=self.native_wire(core,b'PRIVATE_CANARY',429)
+        with self.assertRaises(core.Rejected) as first:wire.control('read_delivery',{})
+        self.assertEqual(W.failure_diagnostic(first.exception,'enroll_recipient')['http_status'],429)
+        opener.open.side_effect=OSError('PRIVATE_CANARY')
+        with self.assertRaises(core.Rejected) as second:wire.control('read_delivery',{})
+        result=W.failure_diagnostic(second.exception,'enroll_recipient')
+        self.assertIsNone(result['http_status']);self.assertNotIn('native_delivery_read',result)
+        self.assertEqual(opener.open.call_count,2);self.assertEqual(wire.control_pacer.before_post.call_count,2)
+
     def test_real_core_rejection_from_enrollment_like_path_has_closed_core_frames(self):
         core,_=W.drivers()
         wire=SimpleNamespace(data={'username':'synthetic','email':'synthetic@fixture.test','first_name':'Synthetic','last_name':'Owner','password':'private-synthetic'},

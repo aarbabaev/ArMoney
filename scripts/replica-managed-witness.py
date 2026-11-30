@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import ssl
 import time
+import threading
 import urllib.error
 import urllib.request
 import uuid
@@ -34,6 +35,49 @@ def drivers():
     core = module(fixture / 'test_production_provider_acceptance.py', 'replica_managed_core')
     migration = module(ROOT / 'sso-service/provider/rpc-acceptance/migration-witness.py', 'replica_migration')
     return core, migration
+
+
+NATIVE_READ_STAGES=('ADMISSION','DB_ACCEPTANCE','CAPTURE','METADATA','FENCE','READY','CLOSED')
+NATIVE_READ_FAILURE_KINDS=('DEADLINE','INTERRUPTED','SQL_OR_UNAVAILABLE','OTHER')
+
+
+def native_delivery_diagnostic(core,raw):
+    if type(raw) is not bytes or len(raw)>512:return None
+    try:value=core.parse_json(raw)
+    except core.Rejected:return None
+    if type(value) is not dict or set(value)!={'diagnostic','read_stage','failure_kind'} or value['diagnostic']!='NATIVE_DELIVERY_READ_V1':return None
+    if type(value['read_stage']) is not str or value['read_stage'] not in NATIVE_READ_STAGES:return None
+    if type(value['failure_kind']) is not str or value['failure_kind'] not in NATIVE_READ_FAILURE_KINDS:return None
+    return {'diagnostic':'NATIVE_DELIVERY_READ_V1','read_stage':value['read_stage'],'failure_kind':value['failure_kind']}
+
+
+def native_delivery_wire(core,data):
+    class NativeDeliveryWire(core.Wire):
+        def __init__(self,data):
+            super().__init__(data);self._control_observation=threading.local()
+        def request(self,url,**kwargs):
+            response=super().request(url,**kwargs)
+            current=getattr(self._control_observation,'value',None)
+            if current is not None and url==current['url']:
+                current['responses']+=1;status=response[0]
+                current['status']=status if type(status) is int and 100<=status<=599 else None
+                if status==503 and current['operation']=='read_delivery':current['diagnostic']=native_delivery_diagnostic(core,response[2])
+            return response
+        def control(self,operation,payload):
+            previous=getattr(self._control_observation,'value',None)
+            current={'operation':operation,'url':self.data['controller_origin']+self.data['controller_paths'].get(operation,''),
+                'responses':0,'status':None,'diagnostic':None}
+            self._control_observation.value=current
+            try:return super().control(operation,payload)
+            except Exception as error:
+                error.__dict__.pop('native_control_http_status',None);error.__dict__.pop('native_delivery_read',None)
+                status=current['status']
+                if current['responses']==1 and status is not None and status!=200:
+                    error.native_control_http_status=status
+                    if current['diagnostic'] is not None:error.native_delivery_read=dict(current['diagnostic'])
+                raise
+            finally:self._control_observation.value=previous
+    return NativeDeliveryWire(data)
 
 
 def profile_inputs(value):
@@ -526,7 +570,8 @@ def prepare_phase(profile, phase, original=None, barrier=None):
         return provision_phase(profile)
     role = {'historical': 'migration', 'enroll_sender': 'sender', 'enroll_recipient': 'recipient', 'migration': 'migration'}[phase]
     target = core.configuration(core.read_private(profile['acceptance'][role]))
-    wire = core.Wire(target); wire.deadline = deadline; wire.control_pacer = core.ControlPacer(deadline)
+    wire = native_delivery_wire(core,target) if phase in ('enroll_sender','enroll_recipient') else core.Wire(target)
+    wire.deadline = deadline; wire.control_pacer = core.ControlPacer(deadline)
     ports = PreparationPorts(core, wire, deadline, barrier)
     ports.require_custody(deadline)
     if phase == 'historical':
@@ -572,8 +617,13 @@ def failure_diagnostic(error, phase):
                         frames.append({'module':label,'function':code.co_name,'line':tb.tb_lineno});break
         tb=tb.tb_next
     status=error.code if isinstance(error,urllib.error.HTTPError) else None
+    control_status=getattr(error,'native_control_http_status',None)
+    if type(control_status) is int and 100<=control_status<=599 and control_status!=200:status=control_status
     result={'phase':phase if phase in phases else 'OTHER','exception_type':type(error).__name__ if type(error).__name__ in names else 'OTHER',
             'http_status':status if type(status) is int and 100<=status<=599 else None,'trace':frames[-6:]}
+    native=getattr(error,'native_delivery_read',None)
+    if type(native) is dict and set(native)=={'diagnostic','read_stage','failure_kind'} and native.get('diagnostic')=='NATIVE_DELIVERY_READ_V1' and native.get('read_stage') in NATIVE_READ_STAGES and native.get('failure_kind') in NATIVE_READ_FAILURE_KINDS and status==503 and phase in ('enroll_sender','enroll_recipient'):
+        result['native_delivery_read']=dict(native)
     if phase=='provision':
         result['provision_stage']=getattr(error,'provision_stage','config')
         result['http_status']=getattr(error,'provision_http_status',None)
