@@ -657,9 +657,30 @@ def full_migration_readmission_config(text):
     handler="    handle @migrationGet {\n        import migrationUpstream\n    }"
     need(type(text) is str and '_proof_ready' not in text)
     need(text.count(expression)==1 and text.count(handler)==1)
-    # All exact-source guards complete before changing the generated private configuration.
-    return text.replace(expression,expression.replace('^/migration/(legacy|','^/migration/(_proof_ready|legacy|'),1).replace(
-        handler,"    handle @migrationGet {\n        rewrite /migration/_proof_ready /health/ready\n        import migrationUpstream\n    }",1)
+    # Admit only the two known fixture sites. The template itself stays unchanged.
+    markers=('https://replica.fixture.local:443 {','https://fixture.local:8443 {')
+    need(text.count('\nhttps://')==2 and all(text.count(marker)==1 for marker in markers))
+    need('    route {' not in text)
+    first,financial=text.split(markers[0],1)
+    financial,managed=financial.split(markers[1],1)
+    tls='    tls /run/replica-managed/edge.crt /run/replica-managed/edge.key\n'
+    sites=[]
+    for host,body in (('replica.fixture.local',financial),('fixture.local',managed)):
+        need(body.startswith('\n'+tls) and body.endswith('}\n'))
+        handlers=body[len('\n'+tls):-2]
+        guard='    @wrongSni expression `{http.request.tls.server_name} != "" && {http.request.tls.server_name} != "'+host+'"`\n    respond @wrongSni 404\n'
+        need(handlers.count(guard)==1 and handlers.count('@wrongSni expression')==1 and handlers.count('    respond @wrongSni 404\n')==1)
+        need(handlers.index(guard)<handlers.index('    handle '))
+        sites.append((host,handlers))
+    # route preserves literal directive order: SNI denial must precede every proxy/handle.
+    output=first
+    for marker,(host,handlers) in zip(markers,sites):
+        handlers=handlers.replace(expression,expression.replace('^/migration/(legacy|','^/migration/(_proof_ready|legacy|'),1).replace(
+            handler,"    handle @migrationGet {\n        rewrite /migration/_proof_ready /health/ready\n        import migrationUpstream\n    }",1)
+        output+=marker+'\n'+tls+'    route {\n'+''.join('    '+line if line.strip() else line for line in handlers.splitlines(keepends=True))+'    }\n}\n'
+    # Caddy otherwise answers unmatched Host routes with an empty 200 on these listeners.
+    output+='https://:443, https://:8443 {\n'+tls+'    respond 404\n}\n'
+    return output
 
 
 def prepare_model(directory,revision,images,pinned,nonce,kafka_network,managed_images=None,archive_sha=None):

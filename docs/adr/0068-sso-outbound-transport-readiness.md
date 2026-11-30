@@ -36,6 +36,16 @@ before the same reverse-proxy import. Probe it with the real migration hostname
 and trusted CA within that same deadline. Normal/default/scoped configurations
 are unchanged. This makes no business request or new proxy pool.
 
+In that same Full-only generated variant, preserve each site's literal handler
+order with `route`, so its existing SNI rejection runs before proxy handlers.
+Add a hostless 404 fallback on both private listeners using the same TLS leaf.
+The source template and ordinary ingress remain unchanged. An actual isolated
+eight-cell SNI/Host/listener characterization found five cross-origin requests
+returning 200 in the earlier generated variant; collection success did not meet
+the six required negative assertions. Require the corrected variant to reject
+all six while preserving valid routes. Caddy's [route directive](https://caddyserver.com/docs/caddyfile/directives/route)
+retains literal handler order; actual adaptation and routing remain separate gates.
+
 Caddy stores active health on individual upstream objects; another handler's
 health is not sufficient evidence for the migration handler. See the pinned
 [Caddy 2.11.4 upstream implementation](https://github.com/caddyserver/caddy/blob/v2.11.4/modules/caddyhttp/reverseproxy/hosts.go).

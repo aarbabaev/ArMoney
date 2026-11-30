@@ -175,6 +175,14 @@ The probe uses the migration hostname, the existing CA and the same phase
 deadline; redirects, unexpected health responses and unavailable pools fail
 closed. Actual Caddy validation and routing tests remain required.
 
+The Full-generated variant also preserves literal site handler order so its
+existing SNI rejection precedes every proxy, and supplies a 404 fallback for
+unmatched Host values on both private listeners. It uses the same TLS leaf and
+does not change the source template or ordinary ingress. Acceptance requires all
+six cross-origin SNI/Host/listener combinations to return 404 while both valid
+authenticated routes retain their owner checks. Technical matrix collection
+alone is not a passing origin check or banking acceptance.
+
 ## Evidence required before deployment is Done
 
 Run the cheap offline guard/configuration checks:

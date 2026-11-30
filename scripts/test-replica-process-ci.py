@@ -40,7 +40,7 @@ class ReplicaBuilder(unittest.TestCase):
         actual=m.full_migration_readmission_config(source)
         self.assertNotIn('_proof_ready',source)
         self.assertEqual(actual.count('rewrite /migration/_proof_ready /health/ready'),1)
-        self.assertIn('handle @migrationGet {\n        rewrite /migration/_proof_ready /health/ready\n        import migrationUpstream\n    }',actual)
+        self.assertIn('handle @migrationGet {\n            rewrite /migration/_proof_ready /health/ready\n            import migrationUpstream\n        }',actual)
         self.assertEqual(actual.count('reverse_proxy '),source.count('reverse_proxy '))
         self.assertEqual(actual.count('import migrationUpstream'),source.count('import migrationUpstream'))
         self.assertIn('^/migration/(_proof_ready|legacy|',actual)
@@ -52,6 +52,23 @@ class ReplicaBuilder(unittest.TestCase):
         self.assertLess(function.index('full_migration_readmission_config'),function.index('config_path.write_text'))
         main=__import__('inspect').getsource(m.main)
         self.assertIn("if mode=='full' else None",main)
+
+    def test_full_origin_guards_are_ordered_before_routes_and_unmatched_hosts_deny(self):
+        source=(ROOT/'infra/replicated-runtime/Caddyfile.acceptance-managed').read_text()
+        actual=m.full_migration_readmission_config(source)
+        self.assertEqual(actual.count('    route {'),2)
+        self.assertTrue(actual.endswith('https://:443, https://:8443 {\n    tls /run/replica-managed/edge.crt /run/replica-managed/edge.key\n    respond 404\n}\n'))
+        for marker in ('https://replica.fixture.local:443 {','https://fixture.local:8443 {'):
+            body=actual.split(marker,1)[1].split('\n}\n',1)[0]
+            self.assertLess(body.index('    route {'),body.index('respond @wrongSni 404'))
+            self.assertLess(body.index('respond @wrongSni 404'),body.index('handle '))
+            self.assertIn('{http.request.tls.server_name} != "" &&',body)
+        # Apart from wrapper indentation, SNI expression, proxy policies and headers remain exact.
+        for line in source.splitlines():
+            if any(word in line for word in ('header_up ','health_','timeout ','lb_','keepalive ','@wrongSni expression')):
+                self.assertIn(line.strip(),actual)
+        for changed in (source+'https://unexpected:443 {\n respond 200\n}\n',source.replace('https://fixture.local:8443 {','https://other:8443 {'),source.replace('    respond @wrongSni 404','    respond @wrongSni 200',1),source.replace('    respond @wrongSni 404','    respond @wrongSni 404\n    respond @wrongSni 404',1),source.replace('    @wrongSni expression','    @unknown expression',1),source.replace('    handle @oidc {','    route {\n    handle @oidc {',1)):
+            with self.assertRaises(RuntimeError):m.full_migration_readmission_config(changed)
 
     def edge_script(self,deadline=102):
         captured={}

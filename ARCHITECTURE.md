@@ -262,6 +262,10 @@ Disposable Full acceptance also readmits the public migration handler through a
 fixed health rewrite within that same Caddy reverse-proxy instance. This technical
 probe consumes the existing phase budget and creates no migration form. It is
 generated only for Full proof; normal/default/scoped ingress remains unchanged.
+The same generated variant orders SNI rejection before proxy handlers and adds
+unmatched-Host 404 fallbacks on both private listeners. Independent QA must verify
+all six cross-origin rejections and both valid owner-scoped routes; collecting a
+technical matrix does not establish runtime or banking acceptance.
 
 ### Kafka and Saga implementation candidate
 
