@@ -274,6 +274,74 @@ class HttpRetryDiagnostics(unittest.TestCase):
 
 
 class StaleDiagnostics(unittest.TestCase):
+    def snapshot_failure(self, token=None, event='00000000-0000-0000-0000-000000000002', marked=None, payload_hash='PRIVATE_HASH_CANARY', original=None):
+        smoke=SAGA.SagaSmoke.__new__(SAGA.SagaSmoke);smoke.report={};queries=[];cleanup=[]
+        smoke.scenario_pair=lambda *args:('PRIVATE_OWNER_CANARY',{})
+        smoke.drain=lambda:None;smoke.change=lambda *args:None
+        smoke.submit=lambda *args:({'id':'00000000-0000-0000-0000-000000000001','status':'PENDING'},0)
+        smoke.begin_fixture=lambda *args:None
+        smoke.end_fixture=lambda:cleanup.append(SAGA.stale_checkpoint('RESTORE','payment'))
+        smoke.read_boundary=lambda:{'hash':'PRIVATE_HASH_CANARY'}
+        smoke.eventually=lambda action,**kw:action()
+        snapshot={'event':event,'token':token,'marked':marked,'hash':payload_hash,'attempts':1}
+        def sql(db,query):queries.append((db,query));return json.dumps(snapshot)
+        smoke.sql=sql
+        real_need=SAGA.need
+        def guard(ok):
+            if not ok and original is not None:raise original
+            return real_need(ok)
+        with patch.object(SAGA,'need',side_effect=guard):
+            try:smoke.boundary_case('payment','published',stale=True)
+            except Exception as error:failure=error
+            else:self.fail('Original strict snapshot guard must fail')
+        self.assertEqual(len(queries),1);self.assertEqual(queries[0][0],'payment-db')
+        self.assertTrue(queries[0][1].startswith('SELECT json_build_object('))
+        self.assertNotIn('; ',queries[0][1]);self.assertEqual(len(cleanup),1)
+        return failure,SAGA.closed_failure(failure)
+
+    def test_null_token_witness_uses_existing_read_and_preserves_original_guard(self):
+        error,report=self.snapshot_failure()
+        self.assertIsInstance(error,SAGA.Failed)
+        self.assertEqual(report['stale_diagnostic'],{'substep':'SNAPSHOT','assertion_category':'SNAPSHOT','service_role':'payment','last_retry_category':'NONE','snapshot_witness':{'token_is_null':True,'marked_is_null':True,'hash_matches_marker':True,'event_is_canonical':True}})
+        self.assertNotIn('PRIVATE_',json.dumps(report))
+
+    def test_snapshot_witness_preserves_failure_identity_before_cleanup(self):
+        original=SAGA.Failed('PRIVATE_ERROR_CANARY')
+        error,report=self.snapshot_failure(original=original)
+        self.assertIs(error,original);self.assertEqual(report['stale_diagnostic']['substep'],'SNAPSHOT')
+        self.assertNotIn('PRIVATE_',json.dumps(report))
+
+    def test_nonnull_invalid_token_and_invalid_event_remain_failures(self):
+        for changes,expected in (({'token':'PRIVATE_TOKEN_CANARY'},True),({'event':'PRIVATE_EVENT_CANARY'},False)):
+            error,report=self.snapshot_failure(**changes)
+            self.assertIsInstance(error,SAGA.Failed)
+            witness=report['stale_diagnostic']['snapshot_witness']
+            self.assertEqual(witness['event_is_canonical'],expected)
+            self.assertEqual(witness['token_is_null'],'token' not in changes)
+            self.assertNotIn('PRIVATE_',json.dumps(report))
+
+    def test_hash_and_marked_guard_still_fails_with_closed_facts(self):
+        for changes in ({'payload_hash':'PRIVATE_DIFFERENT_HASH_CANARY'},{'marked':'PRIVATE_MARKED_CANARY'}):
+            error,report=self.snapshot_failure(token='00000000-0000-0000-0000-000000000003',**changes)
+            self.assertIsInstance(error,SAGA.Failed)
+            witness=report['stale_diagnostic']['snapshot_witness']
+            self.assertFalse(witness['token_is_null'])
+            self.assertEqual(witness['hash_matches_marker'],'payload_hash' not in changes)
+            self.assertEqual(witness['marked_is_null'],'marked' not in changes)
+            self.assertNotIn('PRIVATE_',json.dumps(report))
+
+    def test_snapshot_witness_schema_rejects_extra_private_or_nonboolean_fields(self):
+        base={'substep':'SNAPSHOT','assertion_category':'SNAPSHOT','service_role':'payment','last_retry_category':'NONE'}
+        valid={'token_is_null':True,'marked_is_null':True,'hash_matches_marker':True,'event_is_canonical':True}
+        for change in ({'raw':'PRIVATE_CANARY'},{'token_is_null':1},{'event_is_canonical':'PRIVATE_CANARY'}):
+            error=SAGA.Failed('PRIVATE_CANARY');error.stale_context={**base,'snapshot_witness':{**valid,**change}}
+            self.assertNotIn('stale_diagnostic',SAGA.closed_failure(error))
+            self.assertNotIn('PRIVATE_',json.dumps(SAGA.closed_failure(error)))
+        for malformed in (None,[],{}, {'token_is_null':True}):
+            error=SAGA.Failed('PRIVATE_CANARY');error.stale_context={**base,'snapshot_witness':malformed}
+            self.assertIsNone(SAGA.stale_diagnostic(error))
+        error=SAGA.Failed('PRIVATE_CANARY');error.stale_context=base
+        self.assertEqual(SAGA.stale_diagnostic(error),base)
     def test_actual_boundary_marker_failure_keeps_original_substep_after_restore(self):
         smoke=SAGA.SagaSmoke.__new__(SAGA.SagaSmoke);smoke.report={};events=[]
         smoke.scenario_pair=lambda *args:('synthetic-owner',{})

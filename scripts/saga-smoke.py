@@ -62,10 +62,23 @@ def stale_checkpoint(step,role,enabled=True):
     _DIAGNOSTIC.last_retry_category='NONE'
 def stale_diagnostic(error):
     value=getattr(error,'stale_context',None)
-    if type(value) is not dict or set(value)!={'substep','assertion_category','service_role','last_retry_category'}:return None
-    if not all(type(v) is str for v in value.values()):return None
+    fields={'substep','assertion_category','service_role','last_retry_category'}
+    if type(value) is not dict or set(value) not in (fields,fields|{'snapshot_witness'}):return None
+    if not all(type(value[k]) is str for k in fields):return None
+    if 'snapshot_witness' in value:
+        witness=value['snapshot_witness']
+        if type(witness) is not dict or set(witness)!={'token_is_null','marked_is_null','hash_matches_marker','event_is_canonical'} or not all(type(v) is bool for v in witness.values()):return None
     if value['substep'] not in STALE_STEPS or value['assertion_category'] not in STALE_STEPS or value['service_role'] not in ('payment','ledger') or value['last_retry_category'] not in RETRY_CATEGORIES:return None
-    return dict(value)
+    return {**value,**({'snapshot_witness':dict(value['snapshot_witness'])} if 'snapshot_witness' in value else {})}
+
+def snapshot_witness(snapshot,marker):
+    # Facts only from the existing read; never retain identifiers or payloads.
+    if type(snapshot) is not dict or not {'event','token','marked','hash'}<=set(snapshot) or type(marker) is not dict or 'hash' not in marker:return None
+    event=snapshot['event']
+    try:event_valid=type(event) is str and str(uuid.UUID(event))==event
+    except (ValueError,AttributeError):event_valid=False
+    return {'token_is_null':snapshot['token'] is None,'marked_is_null':snapshot['marked'] is None,
+            'hash_matches_marker':snapshot['hash']==marker['hash'],'event_is_canonical':event_valid}
 
 HTTP_STAGES=frozenset(('CREATE','ADMIT','ATTACH','EXIT_ADMIT','REMOVE'))
 HTTP_COMMANDS=frozenset(('UNKNOWN','LOCK_WAIT','DOCKER_CREATE','DOCKER_INSPECT','DOCKER_START','DOCKER_REMOVE','DOCKER_LIST','DOCKER_IMAGE','DOCKER_NETWORK','DOCKER_VOLUME','DOCKER_COMPOSE','DOCKER_OTHER'))
@@ -1171,9 +1184,18 @@ class SagaSmoke:
                 condition = "payment_id='" + pid + "'" + (" AND message_type='PostTransfer'" if role == 'payment' else '')
                 stale_checkpoint('SNAPSHOT',role,stale)
                 snapshot = strict_json(self.sql(db, 'SELECT json_build_object(\'event\',event_id,\'hash\',payload_hash,\'token\',lease_token,\'marked\',' + marked + ',\'attempts\',attempts) FROM ' + table + ' WHERE ' + condition + ';'))
-                event = canonical(snapshot['event'])
-                original_token = canonical(snapshot['token'])
-                need(snapshot['hash'] == marker['hash'] and snapshot['marked'] is None)
+                try:
+                    event = canonical(snapshot['event'])
+                    original_token = canonical(snapshot['token'])
+                    need(snapshot['hash'] == marker['hash'] and snapshot['marked'] is None)
+                except Exception as error:
+                    if stale:
+                        witness = snapshot_witness(snapshot,marker)
+                        context = getattr(error,'stale_context',None)
+                        if type(context) is not dict:
+                            context = {**_DIAGNOSTIC.stale_context,'last_retry_category':_DIAGNOSTIC.last_retry_category}
+                        if witness is not None:error.stale_context = {**context,'snapshot_witness':witness}
+                    raise
                 group = 'payment-ledger-result-v1' if role == 'ledger' else 'ledger-transfer-v1'
                 key = marker['topic'] + ':' + str(marker['partition'])
                 stale_checkpoint('OFFSET',role,stale)
