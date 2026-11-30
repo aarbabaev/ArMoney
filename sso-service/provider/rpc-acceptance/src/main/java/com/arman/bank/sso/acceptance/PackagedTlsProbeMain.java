@@ -12,7 +12,7 @@ import java.util.*;
 public final class PackagedTlsProbeMain {
     enum Mode { TRUSTED, MISSING_CLIENT_CERT, UNTRUSTED_CLIENT_CERT, WRONG_HOSTNAME }
     enum Stage { LOAD, CONTEXT, CONNECT, HANDSHAKE, ASSERTION }
-    enum FailureClass { ILLEGAL_ARGUMENT, FILE_MISSING, FILE_ACCESS, SECURITY, SSL_HANDSHAKE, SSL, CONNECT, TIMEOUT, DNS, IO, OTHER }
+    enum FailureClass { ILLEGAL_ARGUMENT, FILE_MISSING, FILE_ACCESS, SECURITY, SSL_HANDSHAKE, SSL, CONNECT, TIMEOUT, DNS, EOF_EXCEPTION, SOCKET_EXCEPTION, IO, OTHER }
     static FailureClass failureClass(Exception failure) {
         if(failure instanceof java.nio.file.NoSuchFileException)return FailureClass.FILE_MISSING;
         if(failure instanceof java.nio.file.AccessDeniedException)return FailureClass.FILE_ACCESS;
@@ -23,6 +23,8 @@ public final class PackagedTlsProbeMain {
         if(failure instanceof java.net.UnknownHostException)return FailureClass.DNS;
         if(failure instanceof java.security.GeneralSecurityException)return FailureClass.SECURITY;
         if(failure instanceof IllegalArgumentException)return FailureClass.ILLEGAL_ARGUMENT;
+        if(failure instanceof java.io.EOFException)return FailureClass.EOF_EXCEPTION;
+        if(failure instanceof java.net.SocketException)return FailureClass.SOCKET_EXCEPTION;
         if(failure instanceof java.io.IOException)return FailureClass.IO;
         return FailureClass.OTHER;
     }

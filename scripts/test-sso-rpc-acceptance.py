@@ -266,6 +266,15 @@ class PackagedTlsFailureDiagnosticsTests(unittest.TestCase):
         with self.assertRaises(R.Refused):adapter.tls('TRUSTED',10)
         self.assertEqual('TLS_WAIT',adapter.substep);self.assertEqual(1,adapter.tls_exit_code);self.assertEqual('FILE_MISSING',adapter.tls_failure['failure_class'])
         self.assertEqual(2,adapter.runner.call.call_count);self.assertEqual(['docker','logs','a'*64],adapter.runner.call.call_args_list[-1].args[0])
+    def test_eof_socket_classes_are_closed_non_success_diagnostics(self):
+        for category in ('EOF_EXCEPTION','SOCKET_EXCEPTION'):
+            row=dict(self.failure(),failure_class=category)
+            self.assertEqual(category,R.parse_tls_failure(json.dumps(row).encode(),'TRUSTED')['failure_class'])
+            adapter=R.PackagedAdapter.__new__(R.PackagedAdapter);adapter.deadline=R.time.monotonic()+30;adapter.runner=Mock();adapter.runner.compose=['docker','compose'];adapter.runner.data={'packaged_tls_modes':{'TRUSTED':{}}};adapter.runner.cid.return_value='a'*64;adapter.mutate=Mock()
+            adapter.runner.call.side_effect=[b'1',json.dumps(row).encode()]
+            with self.assertRaises(R.Refused):adapter.tls('TRUSTED',10)
+            self.assertEqual(1,adapter.tls_exit_code);self.assertEqual(category,adapter.tls_failure['failure_class'])
+            self.assertIsNone(R.parse_tls_failure(json.dumps(dict(row,failure_class=category+'_PRIVATE_CANARY')).encode(),'TRUSTED'))
     def test_failure_schema_unknown_duplicate_private_mode_mismatch_never_retained(self):
         good=self.failure();self.assertIsNotNone(R.parse_tls_failure(json.dumps(good).encode(),'TRUSTED'))
         for bad in (dict(good,mode='WRONG_HOSTNAME'),dict(good,stage='PRIVATE_CANARY'),dict(good,failure_class='PRIVATE_CANARY'),dict(good,extra='PRIVATE_CANARY'),dict(good,status='accepted')):

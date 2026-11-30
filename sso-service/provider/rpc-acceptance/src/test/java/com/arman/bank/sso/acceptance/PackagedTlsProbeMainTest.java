@@ -22,6 +22,25 @@ class PackagedTlsProbeMainTest {
         String load=PackagedTlsProbeMain.failureReceipt(null,PackagedTlsProbeMain.Stage.LOAD,PackagedTlsProbeMain.FailureClass.ILLEGAL_ARGUMENT);
         assertTrue(load.contains("\"mode\":\"UNKNOWN\""));assertTrue(load.contains("not_verified"));
     }
+    @Test void eofAndSocketRemainFailuresWithoutReadingMessagesOrCauses(){
+        var eof=new java.io.EOFException(){
+            @Override public String getMessage(){throw new AssertionError();}
+            @Override public synchronized Throwable getCause(){throw new AssertionError();}
+        };
+        var socket=new java.net.SocketException(){
+            @Override public String getMessage(){throw new AssertionError();}
+            @Override public synchronized Throwable getCause(){throw new AssertionError();}
+        };
+        for(var error:List.of(eof,socket)){
+            var expected=error==eof?PackagedTlsProbeMain.FailureClass.EOF_EXCEPTION:PackagedTlsProbeMain.FailureClass.SOCKET_EXCEPTION;
+            assertEquals(expected,PackagedTlsProbeMain.failureClass(error));
+            var failure=assertThrows(PackagedTlsProbeMain.ProbeFailure.class,()->PackagedTlsProbeMain.probe(settings(PackagedTlsProbeMain.Mode.MISSING_CLIENT_CERT),new ScriptedIo(error,null,null)));
+            assertEquals(expected,failure.kind);assertEquals(PackagedTlsProbeMain.Stage.HANDSHAKE,failure.stage);
+            assertTrue(PackagedTlsProbeMain.failureReceipt(PackagedTlsProbeMain.Mode.MISSING_CLIENT_CERT,failure.stage,failure.kind).contains("not_verified"));
+        }
+        assertEquals(PackagedTlsProbeMain.FailureClass.CONNECT,PackagedTlsProbeMain.failureClass(new java.net.ConnectException()));
+        assertEquals(PackagedTlsProbeMain.FailureClass.TIMEOUT,PackagedTlsProbeMain.failureClass(new java.net.SocketTimeoutException()));
+    }
     @Test void actualHandshakeRejectionRemainsPrimaryWhenBothResourceClosesThrowIo()throws Exception{
         for(var mode:List.of(PackagedTlsProbeMain.Mode.MISSING_CLIENT_CERT,PackagedTlsProbeMain.Mode.UNTRUSTED_CLIENT_CERT,PackagedTlsProbeMain.Mode.WRONG_HOSTNAME)){
             var handshake=new javax.net.ssl.SSLHandshakeException("PRIVATE_HANDSHAKE");

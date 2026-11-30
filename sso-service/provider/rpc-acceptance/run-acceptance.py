@@ -602,7 +602,7 @@ def peer_http_status(buffers):
 
 PACKAGED_TLS_MODES=('TRUSTED','MISSING_CLIENT_CERT','UNTRUSTED_CLIENT_CERT','WRONG_HOSTNAME')
 PACKAGED_TLS_STAGES=('LOAD','CONTEXT','CONNECT','HANDSHAKE','ASSERTION')
-PACKAGED_TLS_CLASSES=('ILLEGAL_ARGUMENT','FILE_MISSING','FILE_ACCESS','SECURITY','SSL_HANDSHAKE','SSL','CONNECT','TIMEOUT','DNS','IO','OTHER')
+PACKAGED_TLS_CLASSES=('ILLEGAL_ARGUMENT','FILE_MISSING','FILE_ACCESS','SECURITY','SSL_HANDSHAKE','SSL','CONNECT','TIMEOUT','DNS','EOF_EXCEPTION','SOCKET_EXCEPTION','IO','OTHER')
 def closed_tls_failure(value,requested):
     if type(requested) is not str or requested not in PACKAGED_TLS_MODES:return None
     if type(value) is not dict or set(value)!={'mode','stage','failure_class'}:return None
