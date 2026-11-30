@@ -268,8 +268,13 @@ all six cross-origin rejections and both valid owner-scoped routes; collecting a
 technical matrix does not establish runtime or banking acceptance.
 Full's sequential replica-eligibility reads limit foreground Auth load within
 QA's original deadline after the authority seal, retaining all 240
-requests and correctness assertions. This is paced routing evidence, not a
-throughput claim; quota and concurrent financial cases remain separate checks.
+requests and correctness assertions. Explicit genuine same-owner sessions are
+frozen for ten 24-read batches within their original proof lifetime. A shared
+one-second pacer also covers positive lease exchanges and validation checks;
+failed business requests never trigger renewal. Held purpose/security proofs
+remain unchanged. This checks session renewal and routing, not same-session
+continuity or throughput; quota and concurrent financial cases remain separate
+checks, with payment credentials frozen before concurrent attempts.
 Shared cleanup still consumes Auth admission credits. Code-only, bounded Auth
 validation failure diagnostics preserve replies and authority checks; temporal
 fixture observations cannot establish request-level causality or runtime success.

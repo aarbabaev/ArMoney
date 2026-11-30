@@ -389,7 +389,7 @@ class Witness(unittest.TestCase):
             if path == '/v1/auth/me':
                 owner = next(value['identity_id'] for value in identities.values() if token in value['tokens'])
                 return 200, {'id': owner}
-            if path == '/v1/users/me': return 200, {}
+            if path == '/v1/users/me': return 200, {'id':str(uuid.UUID(int=100+list(owners).index(token))), 'identity_id':owners[token]}
             if path.endswith('/balance'): return 200, {'balance_minor': balance, 'currency': 'AED'}
             if method == 'POST': state.add(token); return 202, {}
             wallets = [] if token not in state and not preexisting else [{
@@ -412,6 +412,9 @@ class Witness(unittest.TestCase):
         self.assertEqual({service for service, token in auth_calls}, {'auth-service', 'auth-b'})
         self.assertEqual(set(result), {'sender', 'recipient'})
         self.assertNotEqual(result['sender']['wallet_id'], result['recipient']['wallet_id'])
+        self.assertEqual(set(run.initial_profile_ids),{'sender','recipient'})
+        self.assertNotEqual(run.initial_profile_ids['sender'],run.initial_profile_ids['recipient'])
+        self.assertEqual(len([event for event in self.events if isinstance(event,tuple)and event[2]=='/v1/users/me']),2)
 
     def test_existing_wallet_or_nonzero_balance_is_not_a_fresh_fixture(self):
         for existing, balance in ((True, 0), (False, 1), (False, False)):
@@ -508,6 +511,145 @@ class Witness(unittest.TestCase):
             W.prepare_phase(profile,'migration',original)
         self.assertEqual(started,[])
 
+
+class OwnerLeaseGuards(unittest.TestCase):
+    def fixture(self, scope='BOTH_UP', lifetime=47):
+        clock=[0.0];owners={'sender':'11111111-1111-1111-1111-111111111111','recipient':'22222222-2222-2222-2222-222222222222'}
+        original={role:dict(identity_id=owner,phone_number='+97158000000'+str(i),wallet_id=('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'if role=='sender'else'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'),tokens=['held-old'])for i,(role,owner)in enumerate(owners.items())}
+        state={'minted':0,'provider':0,'a':0,'b':0,'scope':scope,'wrong_owner':False,'phone_changed':False,'subject_changed':False};calls=[];tokens={};provider_roles={}
+        def wire(role,end):return SimpleNamespace(data={'role':role,'origin':'https://fixture.local:8443','email':role+'@example.test'})
+        def fresh(wire):return {'role':wire.data['role']},'nonce'
+        def provider(wire,form,nonce):
+            state['provider']+=1;provider='provider-'+str(state['provider']);provider_roles[provider]=wire.data['role'];return {'access_token':provider}
+        def introspect(wire,token):
+            role=wire.data['role'];return dict(active=True,iss=wire.data['origin']+'/sso/realms/armoney',sub=owners['recipient']if state['subject_changed']else owners[role],email=wire.data['email'],phone_number='changed'if state['phone_changed']else original[role]['phone_number'])
+        core=SimpleNamespace(fresh_code=fresh,token_response=provider,introspect=introspect,proof=lambda *a:None)
+        def http(gateway,method,path,token,body=None,**kwargs):
+            calls.append((gateway,method,path,token,body,kwargs));clock[0]+=1
+            if path=='/v1/auth/sso':
+                role=provider_roles[body['access_token']]
+                token=chr(97+state['minted'])*43;state['minted']+=1;tokens[token]=owners[role]
+                issuer='a'if state['scope']=='PRIMARY_ONLY_OUTAGE'else('a'if state['minted']%2 else'b');state[issuer]+=1
+                return 200,dict(token_type='Bearer',expires_in=lifetime,access_token=token)
+            if path=='/v1/auth/logout':return 204,None
+            return 200,{'id':owners['recipient']if state['wrong_owner']else tokens[token]}
+        def snapshots(*args):return {'gateway-g1':{'auth/auth-a:9090':{'started_attempts':state['a']},'auth/auth-b:9090':{'started_attempts':state['b']}}}
+        run=SimpleNamespace(http=http,snapshots=snapshots,credentials=copy.deepcopy(original),initial_profile_ids={'sender':'cccccccc-cccc-cccc-cccc-cccccccccccc','recipient':'dddddddd-dddd-dddd-dddd-dddddddddddd'})
+        live=SimpleNamespace(run=run,deadline=1000,wire=wire,core=core,initial_provider_bindings={r:('https://fixture.local:8443/sso/realms/armoney',owners[r],r+'@example.test',original[r]['phone_number'])for r in owners},configs={r:wire(r,1000).data for r in owners},purpose={'original':{'immutable':'held'},'captured':{'queries':'held'}})
+        return W.OwnerLeases(live,original,1000),clock,state,calls,owners
+    def test_genuine_mocked_existing_flow_pair_preserves_identity_and_uses_actual_expires_in(self):
+        manager,clock,state,calls,owners=self.fixture();validated=[];before=copy.deepcopy(manager.original);purpose=copy.deepcopy(manager.live.purpose)
+        with patch.object(W.time,'monotonic',side_effect=lambda:clock[0]),patch.object(W.time,'sleep',side_effect=lambda delay:clock.__setitem__(0,clock[0]+delay)),patch.object(W,'auth_identity',side_effect=lambda run,service,token,end:(validated.append(service)or owners['sender'])):
+            lease=manager.acquire('sender',minimum=22)
+        self.assertEqual(len([c for c in calls if c[2]=='/v1/auth/sso']),2);self.assertEqual(lease['expires_at'],49);self.assertEqual(lease['scope'],'BOTH_UP')
+        self.assertEqual(manager.events[0]['issuers'],['PRIMARY','SECONDARY']);self.assertEqual(validated,['auth-service','auth-b']*2)
+        self.assertEqual(manager.original,before);self.assertEqual(manager.live.purpose,purpose);self.assertNotIn('provider',repr(manager));self.assertTrue(all(c[5]['deadline']==1000 for c in calls))
+    def test_primary_outage_never_claims_secondary_issuance_or_validation(self):
+        manager,clock,state,calls,owners=self.fixture('PRIMARY_ONLY_OUTAGE');validated=[]
+        with patch.object(W.time,'monotonic',side_effect=lambda:clock[0]),patch.object(W.time,'sleep',side_effect=lambda delay:clock.__setitem__(0,clock[0]+delay)),patch.object(W,'auth_identity',side_effect=lambda run,service,token,end:(validated.append(service)or owners['sender'])):
+            manager.acquire('sender',scope='PRIMARY_ONLY_OUTAGE')
+        self.assertEqual(validated,['auth-service']*2);self.assertEqual(manager.events[0]['issuers'],['PRIMARY']);self.assertEqual(manager.events[0]['validators'],['PRIMARY'])
+    def test_wrong_owner_contact_issuer_retarget_and_expired_budget_fail_closed(self):
+        for mode in ('owner','phone','issuers','budget'):
+            manager,clock,state,calls,owners=self.fixture()
+            if mode=='owner':state['wrong_owner']=True
+            if mode=='phone':state['phone_changed']=True
+            if mode=='issuers':state['scope']='PRIMARY_ONLY_OUTAGE'
+            if mode=='budget':clock[0]=1000
+            with patch.object(W.time,'monotonic',side_effect=lambda:clock[0]),patch.object(W.time,'sleep',side_effect=lambda delay:clock.__setitem__(0,clock[0]+delay)),patch.object(W,'auth_identity',return_value=owners['sender']):
+                with self.assertRaises(Exception):manager.acquire('sender')
+            if mode in ('phone','budget'):self.assertEqual(calls,[])
+        manager,clock,state,calls,owners=self.fixture()
+        with patch.object(W.time,'monotonic',side_effect=lambda:clock[0]),patch.object(W.time,'sleep',side_effect=lambda delay:clock.__setitem__(0,clock[0]+delay)),patch.object(W,'auth_identity',return_value=owners['sender']):
+            manager.acquire('sender');state['subject_changed']=True
+            with self.assertRaises(Exception):manager.acquire('sender')
+    def test_time_only_renewal_and_frozen_expiry_do_not_reauthenticate(self):
+        manager,clock,state,calls,owners=self.fixture()
+        with patch.object(W.time,'monotonic',side_effect=lambda:clock[0]),patch.object(W.time,'sleep',side_effect=lambda delay:clock.__setitem__(0,clock[0]+delay)),patch.object(W,'auth_identity',return_value=owners['sender']):
+            lease=manager.acquire('sender');count=state['provider'];self.assertIs(manager.lease('sender'),lease);self.assertEqual(state['provider'],count)
+            clock[0]=lease['expires_at']
+            with self.assertRaises(Exception):manager.token(lease,0)
+            self.assertEqual(state['provider'],count)
+            renewed=manager.lease('sender');self.assertIsNot(renewed,lease);self.assertEqual(state['provider'],count+2)
+    def test_original_wallet_contact_configuration_and_profile_cannot_be_retargeted(self):
+        for mutation in ('wallet','config','purpose'):
+            manager,clock,state,calls,owners=self.fixture()
+            if mutation=='wallet':manager.run.credentials['sender']['wallet_id']='cccccccc-cccc-cccc-cccc-cccccccccccc'
+            if mutation=='config':manager.live.configs['sender']['email']='changed@example.test'
+            if mutation=='purpose':manager.live.purpose['original']['immutable']='changed'
+            with patch.object(W.time,'monotonic',side_effect=lambda:clock[0]),patch.object(W.time,'sleep',side_effect=lambda delay:clock.__setitem__(0,clock[0]+delay)):
+                with self.assertRaises(Exception):manager.acquire('sender')
+            self.assertEqual(calls,[])
+        manager,clock,state,calls,owners=self.fixture();profile=dict(id='cccccccc-cccc-cccc-cccc-cccccccccccc',identity_id=owners['sender'])
+        manager.observe('sender','/v1/users/me',profile)
+        with self.assertRaises(Exception):manager.observe('sender','/v1/users/me',dict(profile,id='dddddddd-dddd-dddd-dddd-dddddddddddd'))
+        with self.assertRaises(Exception):manager.observe('sender','/v1/users/me',dict(profile,identity_id=owners['recipient']))
+        wallet=dict(id=manager.original['sender']['wallet_id'],owner_id=owners['sender'],currency='AED');manager.observe('sender','/v1/wallets',{'wallets':[wallet]})
+        with self.assertRaises(Exception):manager.observe('sender','/v1/wallets',{'wallets':[dict(wallet,owner_id=owners['recipient'])]})
+        with self.assertRaises(Exception):manager.observe('sender','/v1/wallets/'+wallet['id']+'/balance',{'wallet_id':manager.original['recipient']['wallet_id'],'currency':'AED'})
+
+    def test_shared_pacer_accounts_renewal_and_reads_with_zero_initial_credits_and_zero_latency(self):
+        manager,clock,state,calls,owners=self.fixture(lifetime=60);events=[];original_before=manager.before_request;original_http=manager.run.http
+        def paced(end,cost=1):original_before(end,cost);events.append((clock[0],cost))
+        def zero_latency(*args,**kwargs):
+            before=clock[0];result=original_http(*args,**kwargs);clock[0]=before;return result
+        manager.before_request=paced;manager.run.http=zero_latency
+        with patch.object(W.time,'monotonic',side_effect=lambda:clock[0]),patch.object(W.time,'sleep',side_effect=lambda delay:clock.__setitem__(0,clock[0]+delay)),patch.object(W,'auth_identity',return_value=owners['sender']):
+            for batch in range(10):
+                lease=manager.acquire('sender',minimum=32)
+                for read in range(24):manager.before_request(min(1000,lease['expires_at']));manager.token(lease,read%2)
+        self.assertEqual(len([event for event in events if event[1]==3]),20)
+        self.assertEqual(len([event for event in events if event[1]==1]),340)  # 100 renewal/check admissions +240 business reads.
+        credits=0.;last=0.
+        for at,cost in events:
+            credits=min(20.,credits+(at-last)*1.9)  # Source2/s less nominal0.1/s background; no assumed initial burst.
+            self.assertGreaterEqual(credits,cost);credits-=cost;last=at
+        self.assertEqual(clock[0],400.)
+    def test_shared_pacer_expiry_prevents_next_admission_without_sleeping_past_deadline(self):
+        manager,clock,state,calls,owners=self.fixture()
+        with patch.object(W.time,'monotonic',side_effect=lambda:clock[0]),patch.object(W.time,'sleep',side_effect=lambda delay:clock.__setitem__(0,clock[0]+delay)):
+            with self.assertRaises(Exception):manager.before_request(.5)
+        self.assertEqual(clock[0],0);self.assertEqual(calls,[])
+
+    def test_actual_original_provider_token_path_captures_binding_before_any_renewal_without_extra_requests(self):
+        from unittest.mock import Mock
+        live=object.__new__(W.ReplicaLive);live.initial_provider_bindings={}
+        facts=dict(active=True,iss='https://fixture.local:8443/sso/realms/armoney',sub='11111111-1111-1111-1111-111111111111',email='sender@example.test',phone_number='+971580000000')
+        wire=SimpleNamespace(data=dict(origin='https://fixture.local:8443',email='sender@example.test',username='+971580000000'))
+        live.wire=Mock(return_value=wire);live.custody=Mock();live.core=SimpleNamespace(fresh_code=Mock(return_value=({},'nonce')),token_response=Mock(return_value={'access_token':'PROVIDER'}),introspect=Mock(return_value=facts),proof=Mock())
+        self.assertEqual(live.provider_token('sender',100),'PROVIDER');self.assertEqual(live.initial_provider_bindings['sender'],(facts['iss'],facts['sub'],facts['email'],facts['phone_number']))
+        self.assertEqual(live.core.fresh_code.call_count,1);self.assertEqual(live.core.token_response.call_count,1);self.assertEqual(live.core.introspect.call_count,1)
+        live.core.introspect.return_value=dict(facts,sub='22222222-2222-2222-2222-222222222222')
+        with self.assertRaises(Exception):live.provider_token('sender',100)
+    def test_missing_original_provider_or_profile_capture_never_learns_first_renewal(self):
+        for field in ('initial_provider_bindings','initial_profile_ids'):
+            manager,clock,state,calls,owners=self.fixture()
+            if field=='initial_provider_bindings':manager.live.initial_provider_bindings={}
+            else:manager.run.initial_profile_ids={}
+            with self.assertRaises(Exception):W.OwnerLeases(manager.live,manager.original,1000)
+            self.assertEqual(calls,[])
+
+    def test_acquisition_in_worker_fails_before_any_authority_or_money_call(self):
+        import concurrent.futures
+        manager,clock,state,calls,owners=self.fixture()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1)as pool:
+            with self.assertRaises(Exception):pool.submit(manager.acquire,'sender').result(timeout=2)
+        self.assertEqual(calls,[]);self.assertEqual(state['provider'],0)
+    def test_case_deadline_caps_acquisition_and_insufficient_lifetime_is_not_retried(self):
+        manager,clock,state,calls,owners=self.fixture(lifetime=10)
+        with patch.object(W.time,'monotonic',side_effect=lambda:clock[0]),patch.object(W.time,'sleep',side_effect=lambda delay:clock.__setitem__(0,clock[0]+delay)),patch.object(W,'auth_identity',return_value=owners['sender']):
+            with self.assertRaises(Exception):manager.acquire('sender',deadline=100,minimum=22)
+        self.assertEqual(state['provider'],2);self.assertTrue(all(c[5]['deadline']==100 for c in calls))
+        self.assertEqual(len(manager.issued),2)
+
+    def test_bounded_teardown_uses_raw_tokens_and_records_partial_scope_without_renewal(self):
+        manager,clock,state,calls,owners=self.fixture();manager.issued=[('a'*43,200),('b'*43,1),('c'*43,200)];manager.before_request=lambda *a,**k:None
+        with patch.object(W.time,'monotonic',return_value=50):
+            manager.run.http=lambda *a,**k:(204,None)if a[3]=='a'*43 else(503,None)
+            summary=manager.close()
+        self.assertEqual(summary['counts'],dict(logout_acknowledged=1,advertised_expiry_elapsed_no_logout=1,logout_unavailable_or_unconfirmed=1,budget_exhausted_no_logout=0));self.assertEqual(state['provider'],0);self.assertNotIn('a'*43,json.dumps(summary))
+        with patch.object(W.time,'monotonic',return_value=1000):summary=manager.close()
+        self.assertEqual(summary['counts']['advertised_expiry_elapsed_no_logout'],3)
 
 if __name__ == '__main__':
     unittest.main()

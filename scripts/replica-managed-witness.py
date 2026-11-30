@@ -376,6 +376,7 @@ class ReplicaLive:
         require('original_session' not in self.purpose['original'])
         self.queries = self.migration.canonical_queries(self.purpose['captured'], self.purpose['original'])
         self.prepared = False
+        self.initial_provider_bindings = {}
 
     def __repr__(self):
         return 'ReplicaManagedLive[redacted]'
@@ -396,7 +397,11 @@ class ReplicaLive:
         wire = self.wire(role, deadline)
         form, nonce = self.core.fresh_code(wire)
         tokens = self.core.token_response(wire, form, nonce)
-        self.core.proof(self.core.introspect(wire, tokens['access_token']), True)
+        facts=self.core.introspect(wire,tokens['access_token']);self.core.proof(facts,True)
+        binding=(facts.get('iss'),canonical(facts.get('sub')),facts.get('email'),facts.get('phone_number'))
+        require(binding[0]==wire.data['origin']+'/sso/realms/armoney' and binding[2]==wire.data['email'] and binding[3]==wire.data['username'])
+        require(role not in self.initial_provider_bindings or self.initial_provider_bindings[role]==binding)
+        self.initial_provider_bindings[role]=binding
         self.custody(deadline)
         return tokens['access_token']
 
@@ -486,6 +491,103 @@ def canonical(value):
     return value
 
 
+class OwnerLeases:
+    """Explicit Full-only positive-auth leases. Never intercepts raw held-token HTTP."""
+    def __init__(self, live, credentials, deadline):
+        require(deadline<=live.deadline)
+        self.live,self.run,self.deadline=live,live.run,deadline
+        self.original=json.loads(json.dumps(credentials));self.configs=json.loads(json.dumps(live.configs));self.held_purpose=json.loads(json.dumps(live.purpose));self.profiles=dict(self.run.initial_profile_ids);self.current={};self.provider_bindings=dict(live.initial_provider_bindings);self.issued=[]
+        require(set(self.profiles)==set(self.provider_bindings)=={'sender','recipient'})
+        self.thread=threading.get_ident();self.events=[];self.last_admission=None
+    def __repr__(self):return 'ReplicaOwnerLeases[redacted]'
+    def end(self, deadline=None):
+        end=self.deadline if deadline is None else min(self.deadline,deadline)
+        bounded(end);return end
+    def before_request(self, deadline, cost=1):
+        # Fixture dispatch pacing only: never reads, resets or increases Auth credits.
+        require(threading.get_ident()==self.thread and cost in (1,3))
+        end=self.end(deadline);now=time.monotonic()
+        due=(now if self.last_admission is None else self.last_admission)+cost
+        require(due<end)
+        while now<due:
+            time.sleep(min(due-now,end-now));now=time.monotonic();bounded(end)
+        self.last_admission=now
+
+    def acquire(self, role, deadline=None, scope='BOTH_UP', minimum=22):
+        require(threading.get_ident()==self.thread and role in ('sender','recipient') and scope in ('BOTH_UP','PRIMARY_ONLY_OUTAGE'))
+        end=self.end(deadline);require(end-time.monotonic()>minimum);original=self.original[role]
+        require(self.live.configs==self.configs and self.live.purpose==self.held_purpose)
+        require(all(self.run.credentials[r][key]==self.original[r][key]for r in ('sender','recipient')for key in ('identity_id','phone_number','wallet_id')));tokens=[];expiries=[];issuers=[]
+        for _ in range(2 if role=='sender' else 1):
+            self.before_request(end,cost=3)  # One STAGE/KEY/CONFIRM provider-flow reservation, separate purpose budgets.
+            wire=self.live.wire(role,end)
+            form,nonce=self.live.core.fresh_code(wire)
+            provider=self.live.core.token_response(wire,form,nonce)['access_token']
+            facts=self.live.core.introspect(wire,provider);self.live.core.proof(facts,True)
+            binding=(facts.get('iss'),canonical(facts.get('sub')),facts.get('email'),facts.get('phone_number'))
+            require(binding[0]==wire.data['origin']+'/sso/realms/armoney' and binding[2]==wire.data['email'] and binding[3]==original['phone_number'])
+            require(self.provider_bindings[role]==binding)
+            self.provider_bindings[role]=binding
+            before=self.run.snapshots(('gateway-g1',))['gateway-g1']
+            self.before_request(end)
+            began=time.monotonic()
+            status,bank=self.run.http('gateway-g1','POST','/v1/auth/sso',None,{'access_token':provider},deadline=end)
+            del provider
+            after=self.run.snapshots(('gateway-g1',))['gateway-g1']
+            require(status==200 and bank['token_type']=='Bearer' and type(bank['expires_in'])is int and 0<bank['expires_in']<=1800)
+            token=bank['access_token'];require(type(token)is str and re.fullmatch('[A-Za-z0-9_-]{43}',token) and all(token!=entry[0]for entry in self.issued))
+            expires=began+bank['expires_in'];self.issued.append((token,expires));require(len(self.issued)<=512)
+            deltas={key:after[key]['started_attempts']-row['started_attempts']for key,row in before.items()if key.startswith('auth/')}
+            require(set(deltas)=={'auth/auth-a:9090','auth/auth-b:9090'} and sorted(deltas.values())==[0,1])
+            issuer=next(key for key,value in deltas.items()if value==1)
+            if scope=='PRIMARY_ONLY_OUTAGE':require(issuer=='auth/auth-a:9090')
+            issuers.append(issuer);tokens.append(token);expiries.append(expires)
+        if scope=='BOTH_UP' and role=='sender':require(set(issuers)=={'auth/auth-a:9090','auth/auth-b:9090'})
+        validators=('auth-service','auth-b')if scope=='BOTH_UP'else('auth-service',)
+        for token in tokens:
+            for service in validators:
+                self.before_request(end);require(auth_identity(self.run,service,token,end)==original['identity_id'])
+            for gateway in ('gateway-g1','gateway-g2'):
+                self.before_request(end)
+                status,me=self.run.http(gateway,'GET','/v1/auth/me',token,deadline=end)
+                require(status==200 and canonical(me['id'])==original['identity_id'])
+        lease={'role':role,'tokens':tuple(tokens),'expires_at':min(expiries)-2,'scope':scope}
+        require(lease['expires_at']-time.monotonic()>minimum)
+        self.current[role]=lease;self.events.append({'role':role,'scope':scope,'issuers':sorted(set('PRIMARY'if value.endswith('auth-a:9090')else'SECONDARY'for value in issuers)),'validators':['PRIMARY','SECONDARY']if scope=='BOTH_UP'else['PRIMARY']})
+        self.end(end);return lease
+    def lease(self, role, deadline=None, scope='BOTH_UP', minimum=22):
+        end=self.end(deadline);current=self.current.get(role)
+        if current is None or current['scope']!=scope or current['expires_at']-time.monotonic()<=minimum:return self.acquire(role,end,scope,minimum)
+        return current
+    def token(self, lease, slot, deadline=None):
+        end=min(self.end(deadline),lease['expires_at']);bounded(end)
+        require(type(slot)is int and 0<=slot<len(lease['tokens']))
+        return lease['tokens'][slot],end
+    def observe(self, role, path, body):
+        original=self.original[role]
+        if path=='/v1/users/me':
+            require(type(body)is dict and canonical(body['identity_id'])==original['identity_id'])
+            profile=canonical(body['id']);require(self.profiles[role]==profile)
+        if path=='/v1/wallets':
+            require(type(body)is dict and type(body['wallets'])is list and len(body['wallets'])==1)
+            wallet=body['wallets'][0];require(canonical(wallet['id'])==original['wallet_id'] and canonical(wallet['owner_id'])==original['identity_id'] and wallet['currency']=='AED')
+        if path=='/v1/wallets/'+original['wallet_id']+'/balance':
+            require(type(body)is dict and canonical(body['wallet_id'])==original['wallet_id'] and body['currency']=='AED')
+
+    def close(self):
+        counts={'logout_acknowledged':0,'advertised_expiry_elapsed_no_logout':0,'logout_unavailable_or_unconfirmed':0,'budget_exhausted_no_logout':0}
+        for token,expires in self.issued:
+            now=time.monotonic()
+            if now>=expires:counts['advertised_expiry_elapsed_no_logout']+=1;continue
+            if now>=self.deadline:counts['budget_exhausted_no_logout']+=1;continue
+            try:
+                self.before_request(min(self.deadline,expires))
+                status,_=self.run.http('gateway-g1','POST','/v1/auth/logout',token,deadline=min(self.deadline,expires))
+                counts['logout_acknowledged'if status==204 else'logout_unavailable_or_unconfirmed']+=1
+            except (Exception,KeyboardInterrupt):counts['logout_unavailable_or_unconfirmed']+=1
+        return {'scope':'FIXTURE_LOGOUT_OBSERVATIONS_ONLY_OUTER_AUTHORITY_DESTRUCTION_SEPARATE','issued_count':len(self.issued),'counts':counts,'leases':list(self.events)}
+
+
 def auth_identity(run, service, token, deadline):
     """Validate the real bank bearer against each actual AuthMain, never the peer."""
     bounded(deadline)
@@ -528,9 +630,12 @@ def prepare_wallets(run, identities, deadline):
         token = tokens[0]
         status, wallets = run.http('gateway-g1', 'GET', '/v1/wallets', token)
         require(status == 200 and wallets['wallets'] == [])
-        status, _ = run.http('gateway-g1', 'PUT', '/v1/users/me', token,
+        status, initial_profile = run.http('gateway-g1', 'PUT', '/v1/users/me', token,
                              {'display_name': 'Synthetic Replica ' + str(index)})
         require(status == 200)
+        require(type(initial_profile)is dict and canonical(initial_profile['identity_id'])==owner)
+        if not hasattr(run,'initial_profile_ids'):run.initial_profile_ids={}
+        require(role not in run.initial_profile_ids);run.initial_profile_ids[role]=canonical(initial_profile['id'])
         status, _ = run.http('gateway-g1', 'POST', '/v1/wallets', token, {'currency': 'AED'})
         require(status in (200, 202))
         wallet_deadline = min(deadline, time.monotonic() + 90)

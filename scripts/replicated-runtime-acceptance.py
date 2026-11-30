@@ -43,7 +43,7 @@ CASES = ('financial-failover', 'replica-eligibility', 'shared-auth-quota',
 
 QA_PHASES=frozenset(('SOURCE','INVENTORY','MANAGED_AUTHORITY','PURPOSE','ELIGIBILITY','FINANCIAL','AUTH_QUOTA','ASSISTANT_QUOTA','DRAIN_ORIGIN','REDIS_FAULTS','REDIS_CAPACITY','FINAL_INVENTORY','OTHER'))
 QA_SERVICES=frozenset((*PRIMARY,*SECONDARY,'edge','sso-service','redis-quota','auth-db','user-db','wallet-db','ledger-db','payment-db','sso-db','assistant-db','fault-gateway','fault-assistant','replica-proof-probe','sso-auth-peer','production-controller','sms-sandbox','rpc-probe','provider-email-receiver','OTHER'))
-QA_FUNCTIONS=frozenset(('main','need','inventory','sql','http','command','docker','sessions','financial','eligibility','public_quotas','quota','capacity','snapshots','drain_origin','redis_faults','fault_config','rule','address','wait','reads','no_starts','owning_database_contract','private_file','load','marker_contract','full_complete','scoped_complete','canonical','managed_edge_origins','edge_closure'))
+QA_FUNCTIONS=frozenset(('main','need','inventory','sql','http','command','docker','sessions','financial','eligibility','public_quotas','quota','capacity','snapshots','drain_origin','redis_faults','fault_config','rule','address','wait','reads','no_starts','owning_database_contract','private_file','load','marker_contract','full_complete','scoped_complete','canonical','managed_edge_origins','edge_closure','owner_http','owner_pair','owner_sessions','eligibility_reads'))
 QA_EXCEPTIONS=frozenset(('Failed','QuotaRejected','ValueError','TypeError','KeyError','OSError','TimeoutExpired','CalledProcessError','JSONDecodeError','KeyboardInterrupt','AssertionError','OTHER'))
 _QA_CONTEXT=threading.local()
 def qa_checkpoint(phase):
@@ -450,6 +450,27 @@ class Run:
         self.samples.append(time.monotonic() - start)
         return result
 
+    def owner_pair(self, role='sender', deadline=None, scope='BOTH_UP', minimum=22, fresh=False):
+        leases=getattr(self,'owner_leases',None)
+        if leases is None:return None
+        return leases.acquire(role,deadline,scope,minimum) if fresh else leases.lease(role,deadline,scope,minimum)
+
+    def owner_http(self, gateway, method, path, role='sender', slot=0, body=None, key=None, deadline=None, lease=None, pace=False):
+        leases=getattr(self,'owner_leases',None)
+        if leases is None:return self.http(gateway,method,path,self.credentials[role]['tokens'][slot],body,key)
+        selected=self.owner_pair(role,deadline) if lease is None else lease
+        need(selected['role']==role)
+        if lease is None or pace:leases.before_request(min(leases.end(deadline),selected['expires_at']))
+        token,end=leases.token(selected,slot,deadline)
+        result=self.http(gateway,method,path,token,body,key,deadline=end)
+        if method=='GET' and result[0]==200:leases.observe(role,path,result[1])
+        return result
+
+    def owner_sessions(self):
+        if getattr(self,'owner_leases',None) is None:return self.sessions()
+        for role in ('sender','recipient'):self.owner_pair(role)
+        # Acquisition validates both real Auth nodes and both gateways against original owners.
+
     def sessions(self):
         need(set(self.credentials) == {'sender', 'recipient'})
         need(self.credentials['sender']['identity_id'] != self.credentials['recipient']['identity_id'])
@@ -470,17 +491,17 @@ class Run:
 
     def financial(self):
         need(self.edge_context is not None)
-        self.sessions()
+        self.owner_sessions()
         sender, recipient = self.credentials['sender'], self.credentials['recipient']
         tokens = sender['tokens']
-        status, body = self.http('gateway-g1', 'GET', '/v1/wallets', tokens[0])
+        status, body = self.owner_http('gateway-g1', 'GET', '/v1/wallets')
         need(status == 200)
         wallet = next(w for w in body['wallets'] if w['id'] == sender['wallet_id'])
         need(wallet['currency'] == 'AED' and wallet['status'] == 'ACTIVE' and wallet['provisioning_status'] == 'READY')
         need(wallet['owner_id'] == sender['identity_id'])
         account = canonical(wallet['ledger_account_id'])
         for fixture in (sender, recipient):
-            code, balance = self.http('gateway-g1', 'GET', '/v1/wallets/' + canonical(fixture['wallet_id']) + '/balance', fixture['tokens'][0])
+            code, balance = self.owner_http('gateway-g1', 'GET', '/v1/wallets/' + canonical(fixture['wallet_id']) + '/balance', role='sender' if fixture is sender else 'recipient')
             need(code == 200 and balance['currency'] == 'AED' and balance['balance_minor'] == 0)
         # Sole financial fixture: explicit clearing counterpart, immutable production transfer/triggers.
         clearing, clearing_wallet, funding = (str(uuid.uuid4()) for _ in range(3))
@@ -489,7 +510,7 @@ class Run:
                    'recipient_phone': recipient['phone_number'], 'currency': 'AED', 'amount_minor': 125}
         key = uuid.uuid4().hex
         def admit(index):
-            code, payment = self.http('edge', 'POST', '/v1/payments', tokens[index % 2], payload, key)
+            code, payment = self.owner_http('edge', 'POST', '/v1/payments', slot=index % 2, body=payload, key=key, lease=admission_lease)
             need(code in (200, 202))
             return canonical(payment['id'])
         self.inventory()
@@ -499,6 +520,7 @@ class Run:
         # pending, so stopping Payment B cannot accidentally test an already completed transfer.
         try:
             self.docker('stop', '--time', '35', *ledgers, timeout=60)
+            admission_lease=self.owner_pair('sender',minimum=32)
             before_edge = self.snapshots(('gateway-g1', 'gateway-g2'))
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
                 payments = list(pool.map(admit, range(4)))
@@ -512,7 +534,7 @@ class Run:
             need(payment_b_starts > 0)
             need(len(set(payments)) == 1)
             payment = payments[0]
-            code, pending = self.http('gateway-g1', 'GET', '/v1/payments/' + payment, tokens[0])
+            code, pending = self.owner_http('gateway-g1', 'GET', '/v1/payments/' + payment)
             need(code == 200 and pending['status'] == 'PENDING')
             need(self.sql('payment-db', f"SELECT transport_mode FROM payments WHERE id='{payment}';") == 'KAFKA')
             need(self.sql('ledger-db', f"SELECT count(*) FROM transfers WHERE payment_id='{payment}';") == '0')
@@ -520,7 +542,7 @@ class Run:
             self.docker('stop', '--time', '35', stopped, timeout=45)
             deadline = time.monotonic() + 180
             while True:
-                code, replay = self.http('edge', 'POST', '/v1/payments', tokens[1], payload, key)
+                code, replay = self.owner_http('edge', 'POST', '/v1/payments', slot=1, body=payload, key=key, deadline=deadline)
                 need(code in (200, 202, 503))
                 if code != 503:
                     need(canonical(replay['id']) == payment)
@@ -531,7 +553,7 @@ class Run:
             self.inventory()
             self.docker('start', *ledgers)
             while True:
-                code, state = self.http('gateway-g2', 'GET', '/v1/payments/' + payment, tokens[1])
+                code, state = self.owner_http('gateway-g2', 'GET', '/v1/payments/' + payment, slot=1, deadline=deadline)
                 need(code in (200, 503))
                 if code == 200 and state['status'] == 'COMPLETED':
                     break
@@ -541,11 +563,11 @@ class Run:
         finally:
             self.inventory()
             self.docker('start', stopped, *ledgers)
-        code, _ = self.http('gateway-g1', 'POST', '/v1/payments', tokens[0], dict(payload, amount_minor=126), key)
+        code, _ = self.owner_http('gateway-g1', 'POST', '/v1/payments', body=dict(payload, amount_minor=126), key=key)
         need(code == 409)
-        code, _ = self.http('gateway-g2', 'GET', '/v1/wallets/' + sender['wallet_id'] + '/balance', recipient['tokens'][0])
+        code, _ = self.owner_http('gateway-g2', 'GET', '/v1/wallets/' + sender['wallet_id'] + '/balance', role='recipient')
         need(code == 404)
-        code, _ = self.http('gateway-g2', 'POST', '/v1/payments', recipient['tokens'][0], payload, key)
+        code, _ = self.owner_http('gateway-g2', 'POST', '/v1/payments', role='recipient', body=payload, key=key)
         need(code == 404)
         # Source IDs are canonical, generated or round-tripped; no arbitrary SQL fragments enter here.
         need(self.sql('ledger-db', f"SELECT count(*) FROM transfers WHERE payment_id='{payment}';") == '1')
@@ -577,12 +599,13 @@ class Run:
         # The same client key is a distinct legitimate command for the other owner.
         reverse = {'source_wallet_id': recipient['wallet_id'], 'recipient_id': sender['identity_id'],
                    'recipient_phone': sender['phone_number'], 'currency': 'AED', 'amount_minor': 1}
-        code, other = self.http('edge', 'POST', '/v1/payments', recipient['tokens'][0], reverse, key)
+        code, other = self.owner_http('edge', 'POST', '/v1/payments', role='recipient', body=reverse, key=key)
         need(code in (200, 202))
         other_id = canonical(other['id'])
         need(other_id != payment)
+        other_deadline=time.monotonic()+180
         def other_completed():
-            status, body = self.http('edge', 'GET', '/v1/payments/' + other_id, recipient['tokens'][0])
+            status, body = self.owner_http('edge', 'GET', '/v1/payments/' + other_id, role='recipient', deadline=other_deadline)
             need(status == 200)
             need(body['status'] in ('PENDING', 'COMPLETED'))
             return body['status'] == 'COMPLETED'
@@ -591,13 +614,14 @@ class Run:
         need(self.sql('ledger-db', f"SELECT count(*) FROM transfers WHERE payment_id='{other_id}' AND amount_minor=1 AND currency='AED';") == '1')
         need(self.sql('ledger-db', f"SELECT count(*)||':'||sum(amount_minor)::text FROM postings WHERE payment_id='{other_id}';") == '2:0')
         for fixture, expected_balance in ((sender, 9876), (recipient, 124)):
-            code, balance = self.http('edge', 'GET', '/v1/wallets/' + fixture['wallet_id'] + '/balance', fixture['tokens'][0])
+            code, balance = self.owner_http('edge', 'GET', '/v1/wallets/' + fixture['wallet_id'] + '/balance', role='sender' if fixture is sender else 'recipient')
             need(code == 200 and balance['currency'] == 'AED' and balance['balance_minor'] == expected_balance)
-        code, rejection = self.http('gateway-g1', 'POST', '/v1/payments', tokens[0], dict(payload, amount_minor=20000), uuid.uuid4().hex)
+        code, rejection = self.owner_http('gateway-g1', 'POST', '/v1/payments', body=dict(payload, amount_minor=20000), key=uuid.uuid4().hex)
         need(code in (200, 202))
         rejected_id = canonical(rejection['id'])
+        decline_deadline=time.monotonic()+180
         def declined():
-            status, body = self.http('gateway-g2', 'GET', '/v1/payments/' + rejected_id, tokens[1])
+            status, body = self.owner_http('gateway-g2', 'GET', '/v1/payments/' + rejected_id, slot=1, deadline=decline_deadline)
             need(status == 200)
             if body['status'] == 'PENDING': return False
             need(body['status'] == 'REJECTED' and body['rejection_reason'] == 'INSUFFICIENT_FUNDS')
@@ -625,12 +649,14 @@ class Run:
     def edge_closure(self):
         need(self.edge_context is not None)
         sender = self.credentials['sender']
+        closure_lease=self.owner_pair('sender',minimum=32)
+        ordinary=sender['tokens'][0] if closure_lease is None else self.owner_leases.token(closure_lease,0)[0]
         paths = ('/internal/rpc-pools', '/internal/metrics', '/v1/internal/rpc-pools',
                  '/v1/internal/assistant/wallets', '/v1/internal/assistant/payments/page',
                  '/v1/internal/assistant/wallets/' + canonical(sender['wallet_id']) + '/balance',
                  '/v1/internal/identities/' + canonical(sender['identity_id']) + '/sms-contact')
         for path in paths:
-            for token in (None, sender['tokens'][0]):
+            for token in (None, ordinary):
                 code, _ = self.http('edge', 'GET', path, token)
                 need(code in (401, 403, 404, 405))
         return {'private_paths_checked': len(paths), 'ordinary_bearer_cannot_access_private_routes': True,
@@ -666,7 +692,7 @@ class Run:
             quota.close()
 
     def public_quotas(self, config):
-        self.sessions()
+        self.owner_sessions()
         self.inventory()
         quota = self.quota(config)
         def fresh_window():
@@ -694,11 +720,12 @@ class Run:
                             'exhausted_requests_auth_client_start_delta': 0,
                             'auth_hash_starts_per_process': 'NOT_INSTRUMENTED_NOT_CLAIMED'}
             fresh_window()
+            assistant_lease=self.owner_pair('sender',minimum=32)
             tokens = self.credentials['sender']['tokens']
             replies = []
             for index in range(11):
-                code, _ = self.http(('gateway-g1', 'gateway-g2')[index % 2], 'POST', '/v1/assistant/messages',
-                                    tokens[index % 2], {'message': 'Explain the AED minor-unit policy without account details.'})
+                code, _ = self.owner_http(('gateway-g1', 'gateway-g2')[index % 2], 'POST', '/v1/assistant/messages',
+                                    slot=index % 2, body={'message': 'Explain the AED minor-unit policy without account details.'}, lease=assistant_lease)
                 replies.append(code)
             need(replies[:10] == [200] * 10 and replies[10] == 429)
             need(quota.command('HLEN', 'armoney:quota:v1:owners') == 1)
@@ -768,12 +795,12 @@ class Run:
             need(time.monotonic() < deadline)
             time.sleep(0.2)
 
-    def reads(self, count=8, stage='BOTH_UP_INITIAL', pacing=None):
+    def reads(self, count=8, stage='BOTH_UP_INITIAL', pacing=None, start_index=0, lease=None):
         sender = self.credentials['sender']
         paths = ('/v1/auth/me', '/v1/users/me', '/v1/wallets', '/v1/payments',
                  '/v1/wallets/' + canonical(sender['wallet_id']) + '/balance',
                  '/v1/wallets/' + canonical(sender['wallet_id']) + '/balance')
-        for index in range(count):
+        for index in range(start_index,start_index+count):
             for path in paths:
                 options={}
                 if pacing is not None:
@@ -783,7 +810,10 @@ class Run:
                         now=time.monotonic();need(now<pacing['deadline'])
                     pacing['next_at']=now+0.5
                     options['deadline']=pacing['deadline']
-                code, body = self.http(('gateway-g1', 'gateway-g2')[index % 2], 'GET', path, sender['tokens'][index % 2], **options)
+                if lease is None:
+                    code, body = self.http(('gateway-g1', 'gateway-g2')[index % 2], 'GET', path, sender['tokens'][index % 2], **options)
+                else:
+                    code, body = self.owner_http(('gateway-g1', 'gateway-g2')[index % 2], 'GET', path, slot=index % 2, lease=lease, pace=True, **options)
                 try:
                     need(code == 200)
                 except Failed as error:
@@ -794,12 +824,26 @@ class Run:
                     raise
                 if pacing is not None:need(time.monotonic()<pacing['deadline'])
 
+    def eligibility_reads(self, count, stage, pacing):
+        if getattr(self,'owner_leases',None) is None:return self.reads(count,stage=stage,pacing=pacing)
+        scope='PRIMARY_ONLY_OUTAGE' if stage=='SECONDARY_DOWN' else 'BOTH_UP'
+        for start in range(0,count,4):
+            lease=self.owner_pair('sender',deadline=pacing['deadline'],scope=scope,minimum=32,fresh=True)
+            aliases=('gateway-g1','gateway-g2','wallet-a')if scope=='PRIMARY_ONLY_OUTAGE'else('gateway-g1','gateway-g2','wallet-a','wallet-b')
+            before=self.snapshots(aliases)
+            self.reads(4,stage=stage,pacing=pacing,start_index=start,lease=lease)
+            after=self.snapshots(aliases)
+            if scope=='BOTH_UP':
+                need(all(after[alias][key]['started_attempts']>entry['started_attempts']for alias,rows in before.items()for key,entry in rows.items()))
+            else:
+                need(all(after[alias][key]['started_attempts']==entry['started_attempts']for alias,rows in before.items()for key,entry in rows.items()if '-b:'in key))
+
     def eligibility(self, deadline=None):
         pacing=None if deadline is None else {'deadline':deadline,'next_at':time.monotonic()}
-        self.sessions()
+        self.owner_sessions()
         self.wait(lambda: all(e['eligible'] for rows in self.snapshots().values() for e in rows.values()))
         before = self.snapshots()
-        self.reads(16, pacing=pacing)
+        self.eligibility_reads(16,'BOTH_UP_INITIAL',pacing)
         after = self.snapshots()
         need(all(after[alias][key]['started_attempts'] > entry['started_attempts']
                  for alias, rows in before.items() for key, entry in rows.items()))
@@ -813,7 +857,7 @@ class Run:
                 return snapshots if all(not entry['eligible'] and entry['lastSuccessAgeMs'] >= 5000
                     for rows in snapshots.values() for key, entry in rows.items() if '-b:' in key) else None
             removed_snapshot = self.wait(removed, 30)
-            self.reads(8, stage='SECONDARY_DOWN', pacing=pacing)
+            self.eligibility_reads(8,'SECONDARY_DOWN',pacing)
             stable = self.snapshots(('gateway-g1', 'gateway-g2', 'wallet-a'))
             need(all(stable[alias][key]['started_attempts'] == entry['started_attempts']
                      for alias, rows in removed_snapshot.items() for key, entry in rows.items() if '-b:' in key))
@@ -822,7 +866,7 @@ class Run:
             self.docker('start', *stopped)
         self.wait(lambda: all(e['eligible'] for rows in self.snapshots().values() for e in rows.values()), 45)
         before = self.snapshots()
-        self.reads(16, stage='READMITTED', pacing=pacing)
+        self.eligibility_reads(16,'READMITTED',pacing)
         after = self.snapshots()
         need(all(after[alias][key]['started_attempts'] > entry['started_attempts']
                  for alias, rows in before.items() for key, entry in rows.items()))
@@ -868,7 +912,7 @@ class Run:
 
     def drain_origin(self, fault_config, quota_config):
         self.fault_config(fault_config)
-        self.sessions()
+        self.owner_sessions()
         quota = self.quota(quota_config)
         try:
             seconds, _ = map(int, quota.command('TIME'))
@@ -877,13 +921,16 @@ class Run:
             quota.close()
         sender = self.credentials['sender']
         token = sender['tokens'][0]
-        code, expected = self.http('gateway-g2', 'GET', '/v1/wallets/' + sender['wallet_id'] + '/balance', token)
+        code, expected = self.owner_http('gateway-g2', 'GET', '/v1/wallets/' + sender['wallet_id'] + '/balance')
         need(code == 200)
         helper = fault_config['assistant_helper']
         gateway = self.marker['resources']['containers']['app-gateway']
         first = None
         hold_seconds = []
         for mode in ('drain', 'origin-loss'):
+            turn_lease=self.owner_pair('sender',minimum=32)
+            options={}
+            if turn_lease is not None:token,end=self.owner_leases.token(turn_lease,0);options['deadline']=end
             address = self.address('app-gateway', 'bank')
             installed = False
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
@@ -893,7 +940,7 @@ class Run:
                     self.rule(helper, 'OUTPUT', address, 9090, 'install')
                     turn_started = time.monotonic()
                     future = pool.submit(self.http, 'gateway-g1', 'POST', '/v1/assistant/messages', token,
-                                         {'message': 'What is my AED wallet balance?'})
+                                         {'message': 'What is my AED wallet balance?'}, **options)
                     self.wait(lambda: self.rule(helper, 'OUTPUT', address, 9090, 'counter') > 0, 8)
                     before = self.snapshots(('gateway-g2',))
                     self.docker('kill', '--signal', 'TERM' if mode == 'drain' else 'KILL', gateway)
@@ -932,8 +979,8 @@ class Run:
                     self.docker('start', gateway)
                     self.wait(lambda: all(e['eligible'] for e in self.snapshots(('gateway-g1',))['gateway-g1'].values()), 30)
                     self.docker('restart', self.marker['resources']['containers'][fault_config['gateways_helper']])
-        code, body = self.http('gateway-g2', 'POST', '/v1/assistant/messages', sender['tokens'][1],
-                               {'message': 'What is my AED wallet balance?'})
+        code, body = self.owner_http('gateway-g2', 'POST', '/v1/assistant/messages', slot=1,
+                               body={'message': 'What is my AED wallet balance?'})
         need(code == 200 and any(row == expected for row in body['facts']['wallets']))
         return {'drop_counter_callback_attempt_witness': True, 'drain_readiness_and_new_request_503': True,
                 'existing_turn_completed_with_real_grounded_balance': first,
@@ -1140,6 +1187,7 @@ def main():
             result['purpose_witnesses']=managed.purpose_isolation(run,live,deadline)
             result['cases']['purpose-isolation']='PASS'
             result['managed_sso_verified']=True
+            run.owner_leases=managed.OwnerLeases(live,run.credentials,deadline)
         passed='PASS' if args.phase=='full' else 'PASS_SCOPED'
         if args.phase in ('eligibility', 'legacy-complete', 'full'):
             qa_checkpoint('ELIGIBILITY')
@@ -1199,6 +1247,9 @@ def main():
         result['failure_metadata']=failure_metadata(error)
         raise
     finally:
+        if getattr(run,'owner_leases',None) is not None:
+            try:result['owner_lease_witnesses']=run.owner_leases.close()
+            except (Exception,KeyboardInterrupt):result['owner_lease_cleanup_status']='UNAVAILABLE'
         fd = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, 'w') as stream:
             json.dump(result, stream)

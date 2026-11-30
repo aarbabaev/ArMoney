@@ -331,5 +331,81 @@ class FullEligibilityPacing(unittest.TestCase):
         witness=dict(stage='READMITTED',endpoint='PAYMENTS',gateway='G2',iteration=0,status=503,response_code='PRIVATE_CANARY')
         self.assertIsNone(runner.validated_read_witness(witness))
 
+class OwnerLeaseIntegration(unittest.TestCase):
+    def run_fixture(self):
+        run=object.__new__(runner.Run);run.credentials={'sender':{'identity_id':'11111111-1111-1111-1111-111111111111','wallet_id':'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa','tokens':['HELD_A','HELD_B']},'recipient':{'tokens':['HELD_C']}}
+        return run
+    def test_full_all240_batches_exclude_renewals_and_outage_negative_includes_them(self):
+        run=self.run_fixture();clock=[0.0];calls=[];events=[];stopped=[False];counters={'auth/auth-a:9090':0,'auth/auth-b:9090':0,'user/user-b:9090':0,'ledger/ledger-b:9090':0}
+        class Leases:
+            last=None
+            def end(self,deadline):return 1000 if deadline is None else deadline
+            def before_request(self,deadline):
+                due=clock[0]+1 if self.last is None else self.last+1
+                clock[0]=max(clock[0],due);self.last=clock[0]
+            def lease(self,role,*args):return dict(role=role,tokens=('LEASE_A','LEASE_B'),expires_at=1000)
+            def acquire(self,role,deadline,scope,minimum):
+                events.append(('renew',scope));counters['auth/auth-a:9090']+=1;clock[0]+=1
+                return dict(role=role,tokens=('LEASE_A','LEASE_B'),expires_at=clock[0]+40,scope=scope)
+            def token(self,lease,slot,deadline):return lease['tokens'][slot],min(deadline,lease['expires_at'])
+            def observe(self,*args):pass
+        run.owner_leases=Leases();run.marker={'resources':{'containers':{s:s for s in ('auth-b','user-b','wallet-b','payment-b','ledger-b')}}};run.inventory=lambda:None
+        def http(*args,**kw):
+            events.append(('read',));calls.append((clock[0],args,kw))
+            for key in counters:
+                if not stopped[0]or '-b:'not in key:counters[key]+=1
+            return 200,{}
+        def snapshots(*args):
+            events.append(('snapshot',));return {'pool':{key:dict(eligible=not stopped[0]if '-b:'in key else True,lastSuccessAgeMs=5000,started_attempts=count)for key,count in counters.items()}}
+        def docker(verb,*args,**kw):
+            if verb=='stop':stopped[0]=True
+            if verb=='start':stopped[0]=False
+        run.http=http;run.snapshots=snapshots;run.docker=docker
+        with patch.object(runner.time,'monotonic',side_effect=lambda:clock[0]),patch.object(runner.time,'sleep',side_effect=lambda delay:clock.__setitem__(0,clock[0]+delay)):
+            result=run.eligibility(deadline=1000)
+        self.assertEqual(len(calls),240);self.assertEqual(sum(event[0]=='renew'for event in events),10);self.assertEqual(sum(event==('renew','PRIMARY_ONLY_OUTAGE')for event in events),2)
+        paths=('/v1/auth/me','/v1/users/me','/v1/wallets','/v1/payments','/v1/wallets/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa/balance','/v1/wallets/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa/balance')
+        self.assertEqual([args[:4]for _,args,_ in calls],[(('gateway-g1','gateway-g2')[i%2],'GET',path,('LEASE_A','LEASE_B')[i%2])for count in(16,8,16)for i in range(count)for path in paths])
+        self.assertTrue(all(calls[i][0]-calls[i-1][0]>=1 for i in range(1,240)));self.assertTrue(result['no_dispatch_to_ineligible_endpoints'])
+        for index,event in enumerate(events):
+            if event[0]=='renew':self.assertEqual(events[index+1],('snapshot',));self.assertEqual(events[index+2:index+26],[('read',)]*24);self.assertEqual(events[index+26],('snapshot',))
+    def test_expired_frozen_lease_cannot_dispatch_or_renew_mid_batch(self):
+        run=self.run_fixture();manager=SimpleNamespace(token=lambda *a:runner.need(False));run.owner_leases=manager;run.http=lambda *a,**kw:self.fail('No expired dispatch')
+        run.owner_pair=lambda *a,**kw:self.fail('No implicit frozen renewal')
+        with self.assertRaises(runner.Failed):run.owner_http('gateway-g1','GET','/v1/auth/me',lease={'role':'sender'})
+    def test_failed_business_response_never_triggers_reauthentication_or_retry(self):
+        run=self.run_fixture();calls=[];acquires=[];lease=dict(role='sender',expires_at=100)
+        run.owner_leases=SimpleNamespace(token=lambda *a:('FRESH',100),end=lambda *a:100,before_request=lambda *a:None)
+        run.owner_pair=lambda *a,**kw:(acquires.append(1)or lease);run.http=lambda *a,**kw:(calls.append((a,kw))or(503,{'error':'service_unavailable'}))
+        self.assertEqual(run.owner_http('edge','POST','/v1/payments',body={'amount_minor':125},key='same'),(503,{'error':'service_unavailable'}));self.assertEqual(len(calls),1);self.assertEqual(len(acquires),1)
+        self.assertEqual(calls[0][0][4:],({'amount_minor':125},'same'))
+    def test_four_money_attempts_remain_concurrent_with_preacquired_frozen_pair(self):
+        import concurrent.futures,threading
+        run=self.run_fixture();barrier=threading.Barrier(4);calls=[]
+        run.owner_leases=SimpleNamespace(token=lambda lease,slot,deadline:(('FRESH_A','FRESH_B')[slot],100))
+        run.owner_pair=lambda *a,**kw:self.fail('No auth acquisition in workers')
+        def http(*a,**kw):calls.append(a);barrier.wait(timeout=2);return 202,{'id':'payment'}
+        run.http=http;lease={'role':'sender'}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4)as pool:results=list(pool.map(lambda i:run.owner_http('edge','POST','/v1/payments',slot=i%2,body={'same':'payload'},key='same-key',lease=lease),range(4)))
+        self.assertEqual(len(calls),4);self.assertTrue(all(r[0]==202 for r in results));self.assertEqual({a[3]for a in calls},{'FRESH_A','FRESH_B'});self.assertTrue(all(a[4:]==({'same':'payload'},'same-key')for a in calls))
+    def test_financial_lease_placement_and_original_case_deadlines_and_cleanup_failure_scope(self):
+        import inspect
+        source=inspect.getsource(runner.Run.financial)
+        self.assertLess(source.index("self.docker('stop', '--time', '35', *ledgers"),source.index('admission_lease=self.owner_pair'))
+        self.assertLess(source.index('admission_lease=self.owner_pair'),source.index('before_edge = self.snapshots'))
+        self.assertIn('max_workers=4',source);self.assertIn('pool.map(admit, range(4))',source)
+        self.assertEqual(source.count('deadline = time.monotonic() + 180'),1)
+        self.assertIn('deadline=other_deadline',source);self.assertIn('deadline=decline_deadline',source)
+        main=inspect.getsource(runner.main)
+        self.assertLess(main.index("result['cases']['purpose-isolation']='PASS'"),main.index('run.owner_leases=managed.OwnerLeases'))
+        self.assertIn("except (Exception,KeyboardInterrupt):result['owner_lease_cleanup_status']='UNAVAILABLE'",main)
+        for name in ('public_quotas','drain_origin'):
+            method=inspect.getsource(getattr(runner.Run,name));self.assertLess(method.rindex('fresh_window()')if name=='public_quotas'else method.index('time.sleep(60 - seconds % 60 + 0.1)'),method.index('assistant_lease=self.owner_pair')if name=='public_quotas'else method.index("self.owner_http('gateway-g2', 'GET'"))
+
+    def test_raw_held_http_and_security_methods_do_not_opt_in_to_owner_leases(self):
+        import inspect
+        self.assertNotIn('owner_leases',inspect.getsource(runner.Run.http));self.assertNotIn('owner_http',inspect.getsource(runner.Run.sessions));self.assertNotIn('owner_http',inspect.getsource(runner.Run.redis_faults))
+        self.assertNotIn('owner_http',inspect.getsource(runner.Run.managed_edge_origins))
+
 if __name__ == '__main__':
     unittest.main()

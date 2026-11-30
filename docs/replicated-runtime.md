@@ -241,23 +241,44 @@ Managed Full replica-eligibility reads verify sequential routing, retirement and
 readmission correctness, not throughput. They preserve all 240 requests (96 with
 both replicas up, 48 with secondaries stopped, 96 after readmission), gateway and
 token alternation, strict HTTP-200 checks, and endpoint-attempt/age assertions.
-Their first attempts are spaced at least 0.5 seconds apart, limiting foreground
-reads to at most two per second. Both Auth instances still share a 20-credit
-burst and two-credit-per-second refill; primary cleanup and other shared work
-also consume that budget. Pacing reserves no credits and does not guarantee
-admission. No rejected request is retried, and no admission credit is reset or
-increased.
+Full uses one monotonic pacer across positive owner-session exchanges, direct
+Auth and gateway validation checks, and eligibility reads. These first attempts
+are spaced at least one second apart, including across batch boundaries. Both
+Auth instances still share a 20-credit burst and two-credit-per-second refill;
+primary cleanup and other shared work also consume that budget. This limits the
+fixture's foreground admission load but reserves no credits and does not
+guarantee admission. No rejected request is retried, and no admission credit is
+reset or increased. Concurrent financial attempts and explicit quota bursts
+retain their original concurrency and request counts.
 
 Pacing and each read consume the original 1200-second QA managed-proof deadline,
 anchored before QA ReplicaLive/session/wallet preparation, after the parent's
 genuine-authority seal. Read timeouts are capped by its remaining
-time; expiry fails before another request. The minimum spacing costs 119.5
-seconds plus actual work, which must fit the remaining budget without an
-extension. Other modes, quota-flood tests and concurrent financial cases retain
-their behavior. Failed reads retain only closed stage, endpoint, gateway,
+time; expiry fails before another request. All pacing, genuine authentication
+and business work must fit the remaining budget without an extension. Other
+modes retain their behavior. Failed reads retain only closed stage, endpoint, gateway,
 iteration, status and same-response error-code categories. These observations
 do not prove that an earlier 503 was caused by admission exhaustion. Actual
 Full acceptance remains required.
+
+The original managed proof expiry also caps its banking session. Full therefore
+acquires genuine fresh sessions for the same canonical owners at explicit
+positive-business boundaries. Eligibility uses ten fixed batches of 24 reads;
+each batch freezes its credentials and checks their actual remaining lifetime.
+No renewal occurs inside a batch or in response to a failed business request.
+Both-replica phases retain issuer and validator coverage; authentication while
+secondaries are stopped is explicitly surviving-primary reauthentication, with
+the stopped-replica no-dispatch observation spanning renewal traffic too.
+
+This checks same-owner session renewal, not uninterrupted validity of one
+session. Original held purpose, replay, invalid-session and logout checks keep
+their raw credentials and authority records. Fresh authentication must preserve
+the provider identity, Auth owner, User profile and Wallet; it must not reenroll
+an owner, recreate a wallet, extend a proof lifetime or change payment payloads,
+requester-scoped keys, payment IDs, recovery attempts or deadlines. Concurrent
+payment attempts use a preacquired frozen lease. Cleanup reports bounded logout
+observations separately from destruction of the disposable project; expiry or
+unavailability is not proof that an individual token was revoked.
 
 Native delivery failures may include closed diagnostic enums. V2 adds cached
 worker state and global fixture SMTP health; a missing worker observation does
