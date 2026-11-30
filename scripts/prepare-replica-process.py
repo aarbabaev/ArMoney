@@ -802,6 +802,7 @@ def admit_tool_capabilities(actual,expected):
 
 
 MANAGED_NESTED_TRACE_FUNCTIONS={'MIGRATION_WITNESS': ('require', 'load_drivers', 'bounded', 'canonical_id', '__init__', 'digest', 'text', 'provision_historical', 'request', 'canonical_queries', 'witness_until_decision', 'retain', 'wrapped', 'post'), 'PREFINAL': ('configuration', '__init__', 'handle_starttag', 'handle_endtag', 'cookie', 'forms_response', 'post', 'authorization', 'provider_callback', 'execute'), 'COMPLETE': ('response_forms', '__init__', 'handle_starttag', 'handle_endtag')}
+MANAGED_NESTED_TRACE_FUNCTIONS['CORE']=('require', 'unique', 'parse_json', 'expected_status', 'submit', 'follow', 'authorize', 'client_redirect', 'callback', 'read_private', 'before_post', 'request', 'control', '__init__', 'handle_starttag', 'handle_endtag', 'handle_data', 'require_phone_transition', 'await_registration_info', 'outcomes', 'confirmation_ids', 'session_count', 'proof', 'token_response', 'inspect_jwt', 'check_nonce')
 
 
 def managed_failure_metadata(stderr):

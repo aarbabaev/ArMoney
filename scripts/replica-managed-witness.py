@@ -551,6 +551,7 @@ def prepare_phase(profile, phase, original=None, barrier=None):
 
 
 NESTED_TRACE_MODULES={'MIGRATION_WITNESS': ('sso-service/provider/rpc-acceptance/migration-witness.py', ('require', 'load_drivers', 'bounded', 'canonical_id', '__init__', 'digest', 'text', 'provision_historical', 'request', 'canonical_queries', 'witness_until_decision', 'retain', 'wrapped', 'post')), 'PREFINAL': ('sso-service/provider/acceptance-fixture/test_production_provider_prefinal_migration.py', ('configuration', '__init__', 'handle_starttag', 'handle_endtag', 'cookie', 'forms_response', 'post', 'authorization', 'provider_callback', 'execute')), 'COMPLETE': ('sso-service/provider/acceptance-fixture/test_production_provider_complete_migration.py', ('response_forms', '__init__', 'handle_starttag', 'handle_endtag'))}
+NESTED_TRACE_MODULES['CORE']=('sso-service/provider/acceptance-fixture/test_production_provider_acceptance.py', ('require', 'unique', 'parse_json', 'expected_status', 'submit', 'follow', 'authorize', 'client_redirect', 'callback', 'read_private', 'before_post', 'request', 'control', '__init__', 'handle_starttag', 'handle_endtag', 'handle_data', 'require_phone_transition', 'await_registration_info', 'outcomes', 'confirmation_ids', 'session_count', 'proof', 'token_response', 'inspect_jwt', 'check_nonce'))
 
 
 def failure_diagnostic(error, phase):

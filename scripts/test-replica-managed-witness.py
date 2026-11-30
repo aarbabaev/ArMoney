@@ -16,6 +16,26 @@ spec.loader.exec_module(W)
 
 
 class Witness(unittest.TestCase):
+    def test_real_core_rejection_from_enrollment_like_path_has_closed_core_frames(self):
+        core,_=W.drivers()
+        wire=SimpleNamespace(data={'username':'synthetic','email':'synthetic@fixture.test','first_name':'Synthetic','last_name':'Owner','password':'private-synthetic'},
+            control=lambda *args:{'version':2,'production_provider_only':True,'operations':sorted(core.OPERATIONS)})
+        with patch.object(core,'authorize',return_value=((503,{},b'PRIVATE_CANARY','private'),None,None,None)):
+            try:W.enroll(core,wire,time.monotonic()+2)
+            except Exception as error:value=W.failure_diagnostic(error,'enroll_recipient')
+        self.assertTrue(any(frame.get('module')=='CORE' and frame['function']=='expected_status' for frame in value['trace']))
+        self.assertTrue(any(frame.get('module')=='CORE' and frame['function']=='require' for frame in value['trace']))
+        self.assertLessEqual(len(value['trace']),6);self.assertEqual(value['exception_type'],'OTHER')
+        self.assertNotIn('PRIVATE',json.dumps(value))
+    def test_foreign_core_same_basename_is_not_adopted(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'test_production_provider_acceptance.py';scope={}
+            exec(compile('def require():\n raise RuntimeError("PRIVATE_CANARY")',str(path),'exec'),scope)
+            try:scope['require']()
+            except RuntimeError as error:value=W.failure_diagnostic(error,'enroll_recipient')
+        self.assertEqual(value['trace'],[]);self.assertNotIn('PRIVATE',json.dumps(value))
+
     def test_real_nested_failure_records_known_module_checks_without_private_context(self):
         _,migration=W.drivers()
         try:migration.canonical_queries({'PRIVATE_CANARY':'private'}, {})

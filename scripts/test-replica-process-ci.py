@@ -18,6 +18,20 @@ spec=importlib.util.spec_from_file_location('replica_builder',ROOT/'scripts/prep
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 
 class ReplicaBuilder(unittest.TestCase):
+    def test_core_registration_rejection_round_trips_existing_closed_trace_contract(self):
+        spec=importlib.util.spec_from_file_location('core_trace_witness',ROOT/'scripts/replica-managed-witness.py');w=importlib.util.module_from_spec(spec);spec.loader.exec_module(w)
+        core,_=w.drivers()
+        wire=SimpleNamespace(data={'username':'synthetic','email':'synthetic@fixture.test','first_name':'Synthetic','last_name':'Owner','password':'private-synthetic'},control=lambda *args:{'version':2,'production_provider_only':True,'operations':sorted(core.OPERATIONS)})
+        with patch.object(core,'authorize',return_value=((503,{},b'PRIVATE_CANARY','private'),None,None,None)):
+            try:w.enroll(core,wire,m.time.monotonic()+2)
+            except Exception as error:value=w.failure_diagnostic(error,'enroll_recipient')
+        def envelope(v):return json.dumps({'managed_failure':v})+'\nManaged replica preparation non-PASS; private diagnostics withheld'
+        self.assertEqual(m.managed_failure_metadata(envelope(value)),value)
+        self.assertTrue(any(frame.get('module')=='CORE' for frame in value['trace']))
+        for frame in ({'module':'CORE','function':'canonical_queries','line':1},{'module':'CORE','function':'PRIVATE_CANARY','line':1},{'module':'FOREIGN','function':'require','line':1}):
+            self.assertIsNone(m.managed_failure_metadata(envelope(dict(value,trace=[frame]))))
+        self.assertNotIn('PRIVATE',json.dumps(value))
+
     def test_nested_managed_trace_module_function_pairs_are_closed_and_legacy_compatible(self):
         value={'phase':'migration','exception_type':'OTHER','http_status':None,'trace':[{'module':'MIGRATION_WITNESS','function':'canonical_queries','line':126}]}
         def envelope(value):return json.dumps({'managed_failure':value})+'\nManaged replica preparation non-PASS; private diagnostics withheld'
