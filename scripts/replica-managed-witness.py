@@ -550,6 +550,9 @@ def prepare_phase(profile, phase, original=None, barrier=None):
     return {'original': original, 'captured': captured}
 
 
+NESTED_TRACE_MODULES={'MIGRATION_WITNESS': ('sso-service/provider/rpc-acceptance/migration-witness.py', ('require', 'load_drivers', 'bounded', 'canonical_id', '__init__', 'digest', 'text', 'provision_historical', 'request', 'canonical_queries', 'witness_until_decision', 'retain', 'wrapped', 'post')), 'PREFINAL': ('sso-service/provider/acceptance-fixture/test_production_provider_prefinal_migration.py', ('configuration', '__init__', 'handle_starttag', 'handle_endtag', 'cookie', 'forms_response', 'post', 'authorization', 'provider_callback', 'execute')), 'COMPLETE': ('sso-service/provider/acceptance-fixture/test_production_provider_complete_migration.py', ('response_forms', '__init__', 'handle_starttag', 'handle_endtag'))}
+
+
 def failure_diagnostic(error, phase):
     """Closed metadata only; never exception messages, bodies or private values."""
     phases=('provision','historical','enroll_sender','enroll_recipient','migration')
@@ -557,8 +560,15 @@ def failure_diagnostic(error, phase):
     frames=[];tb=error.__traceback__
     while tb is not None:
         code=tb.tb_frame.f_code
-        if code.co_filename==__file__ and code.co_name in ('main','prepare_phase','enroll','initialize_migration_provider','require','bounded') and 0<tb.tb_lineno<=100000:
-            frames.append({'function':code.co_name,'line':tb.tb_lineno})
+        if 0<tb.tb_lineno<=100000:
+            try:location=Path(code.co_filename).resolve()
+            except (OSError,ValueError,RuntimeError):location=None
+            if location==Path(__file__).resolve() and code.co_name in ('main','prepare_phase','enroll','initialize_migration_provider','require','bounded'):
+                frames.append({'function':code.co_name,'line':tb.tb_lineno})
+            else:
+                for label,(relative,functions) in NESTED_TRACE_MODULES.items():
+                    if location==(ROOT/relative).resolve() and code.co_name in functions:
+                        frames.append({'module':label,'function':code.co_name,'line':tb.tb_lineno});break
         tb=tb.tb_next
     status=error.code if isinstance(error,urllib.error.HTTPError) else None
     result={'phase':phase if phase in phases else 'OTHER','exception_type':type(error).__name__ if type(error).__name__ in names else 'OTHER',

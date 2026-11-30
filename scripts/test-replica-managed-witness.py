@@ -16,6 +16,30 @@ spec.loader.exec_module(W)
 
 
 class Witness(unittest.TestCase):
+    def test_real_nested_failure_records_known_module_checks_without_private_context(self):
+        _,migration=W.drivers()
+        try:migration.canonical_queries({'PRIVATE_CANARY':'private'}, {})
+        except Exception as error:value=W.failure_diagnostic(error,'migration')
+        nested=[frame for frame in value['trace'] if frame.get('module')=='MIGRATION_WITNESS']
+        self.assertTrue(any(frame['function']=='canonical_queries' for frame in nested))
+        self.assertTrue(any(frame['function']=='require' for frame in nested))
+        self.assertEqual(value['exception_type'],'OTHER');self.assertNotIn('PRIVATE',json.dumps(value))
+        self.assertLessEqual(len(value['trace']),6)
+    def test_foreign_same_basename_is_not_adopted_and_nested_trace_remains_six_frames(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'migration-witness.py';scope={}
+            exec(compile('def require():\n raise RuntimeError("PRIVATE_CANARY")',str(path),'exec'),scope)
+            try:scope['require']()
+            except Exception as error:value=W.failure_diagnostic(error,'migration')
+            self.assertEqual(value['trace'],[]);self.assertNotIn('PRIVATE',json.dumps(value))
+        relative,_=W.NESTED_TRACE_MODULES['MIGRATION_WITNESS'];scope={}
+        exec(compile('def require(n):\n if n:return require(n-1)\n raise RuntimeError("PRIVATE_CANARY")',str(W.ROOT/relative),'exec'),scope)
+        try:scope['require'](12)
+        except Exception as error:value=W.failure_diagnostic(error,'migration')
+        self.assertEqual(len(value['trace']),6)
+        self.assertTrue(all(frame['module']=='MIGRATION_WITNESS' and frame['function']=='require' for frame in value['trace']))
+
     def test_provision_failure_retains_closed_stage_http_and_omits_body(self):
         for response,stage in ((503,'create'),(200,'readback')):
             class Refused(Exception):pass

@@ -801,6 +801,9 @@ def admit_tool_capabilities(actual,expected):
     need(actual==expected or (expected==['NET_BIND_SERVICE'] and actual==['CAP_NET_BIND_SERVICE']))
 
 
+MANAGED_NESTED_TRACE_FUNCTIONS={'MIGRATION_WITNESS': ('require', 'load_drivers', 'bounded', 'canonical_id', '__init__', 'digest', 'text', 'provision_historical', 'request', 'canonical_queries', 'witness_until_decision', 'retain', 'wrapped', 'post'), 'PREFINAL': ('configuration', '__init__', 'handle_starttag', 'handle_endtag', 'cookie', 'forms_response', 'post', 'authorization', 'provider_callback', 'execute'), 'COMPLETE': ('response_forms', '__init__', 'handle_starttag', 'handle_endtag')}
+
+
 def managed_failure_metadata(stderr):
     if type(stderr) is not str or len(stderr)>8192:return None
     lines=stderr.splitlines()
@@ -820,8 +823,12 @@ def managed_failure_metadata(stderr):
     if status is not None and (type(status) is not int or not 100<=status<=599):return None
     if type(value['trace']) is not list or len(value['trace'])>6:return None
     for frame in value['trace']:
-        if type(frame) is not dict or set(frame)!={'function','line'}:return None
-        if frame['function'] not in ('main','prepare_phase','enroll','initialize_migration_provider','require','bounded'):return None
+        if type(frame) is not dict or set(frame) not in ({'function','line'},{'module','function','line'}):return None
+        if 'module' in frame:
+            if type(frame['module']) is not str or frame['module'] not in MANAGED_NESTED_TRACE_FUNCTIONS:return None
+            functions=MANAGED_NESTED_TRACE_FUNCTIONS[frame['module']]
+        else:functions=('main','prepare_phase','enroll','initialize_migration_provider','require','bounded')
+        if type(frame['function']) is not str or frame['function'] not in functions:return None
         if type(frame['line']) is not int or not 0<frame['line']<=100000:return None
     return value
 

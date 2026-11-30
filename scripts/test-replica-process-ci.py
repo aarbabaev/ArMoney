@@ -18,6 +18,26 @@ spec=importlib.util.spec_from_file_location('replica_builder',ROOT/'scripts/prep
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 
 class ReplicaBuilder(unittest.TestCase):
+    def test_nested_managed_trace_module_function_pairs_are_closed_and_legacy_compatible(self):
+        value={'phase':'migration','exception_type':'OTHER','http_status':None,'trace':[{'module':'MIGRATION_WITNESS','function':'canonical_queries','line':126}]}
+        def envelope(value):return json.dumps({'managed_failure':value})+'\nManaged replica preparation non-PASS; private diagnostics withheld'
+        self.assertEqual(m.managed_failure_metadata(envelope(value)),value)
+        for frame in ({'module':'PRIVATE_CANARY','function':'require','line':1},
+                {'module':'COMPLETE','function':'canonical_queries','line':1},
+                {'module':'MIGRATION_WITNESS','function':'require','line':True},
+                {'module':'MIGRATION_WITNESS','function':'require','line':100001},
+                {'module':'MIGRATION_WITNESS','function':'require','line':1,'path':'PRIVATE_CANARY'}):
+            self.assertIsNone(m.managed_failure_metadata(envelope(dict(value,trace=[frame]))))
+        self.assertIsNone(m.managed_failure_metadata(envelope(dict(value,trace=value['trace']*7))))
+        self.assertIsNotNone(m.managed_failure_metadata(envelope(dict(value,trace=[{'function':'prepare_phase','line':1}]))))
+        spec=importlib.util.spec_from_file_location('managed_nested_contract',ROOT/'scripts/replica-managed-witness.py');w=importlib.util.module_from_spec(spec);spec.loader.exec_module(w)
+        self.assertEqual(m.MANAGED_NESTED_TRACE_FUNCTIONS,{key:value[1] for key,value in w.NESTED_TRACE_MODULES.items()})
+        _,nested=w.drivers()
+        try:nested.canonical_queries({'PRIVATE_CANARY':'private'}, {})
+        except Exception as error:actual=w.failure_diagnostic(error,'migration')
+        retained=m.managed_failure_metadata(envelope(actual))
+        self.assertEqual(retained,actual);self.assertNotIn('PRIVATE',json.dumps(retained))
+
     def test_actual_tool_barrier_exception_branch_rethrows_original_after_child_drain(self):
         import sys,time
         source=(ROOT/'scripts/prepare-replica-process.py').read_text();tree=ast.parse(source)
