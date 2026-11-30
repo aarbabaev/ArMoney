@@ -237,6 +237,13 @@ receipts retain their unverified managed-authority status. Quota bootstrap keeps
 its decimal-string wire format; the marker builder validates a canonical positive
 ASCII value and converts it to the integer required by the strict QA contract.
 
+Native delivery failures may include a strict five-field V2 diagnostic containing
+closed worker-state and SMTP-health enums alongside the original read stage and
+failure kind. Worker observations are target/purpose/delivery-fence scoped;
+SMTP health describes the global fixture listener. These cached observations
+are neither a coherent database snapshot nor proof of a recipient-specific
+cause. Collecting them adds no reads, retries or time to the delivery deadline.
+
 All six transitions across the seven states must pass custody before sealing:
 
 ```mermaid
