@@ -16,6 +16,20 @@ spec.loader.exec_module(W)
 
 
 class Witness(unittest.TestCase):
+    def test_v2_actual_control_preserves_five_closed_fields_and_original_failure(self):
+        core,_=W.drivers();value={'diagnostic':'NATIVE_DELIVERY_READ_V2','read_stage':'FENCE','failure_kind':'DEADLINE','worker_state':'TRANSPORT_ACK','smtp_health':'FAILED_AFTER_ACK'}
+        wire,opener=self.native_wire(core,json.dumps(value).encode())
+        with self.assertRaises(core.Rejected) as caught:wire.control('read_delivery',{})
+        result=W.failure_diagnostic(caught.exception,'enroll_sender')
+        self.assertEqual(value,result['native_delivery_read']);self.assertEqual(503,result['http_status'])
+        self.assertEqual(('controller_status',),caught.exception.args)
+        opener.open.assert_called_once();wire.control_pacer.before_post.assert_called_once()
+        for bad in (dict(value,worker_state='PRIVATE_CANARY'),dict(value,smtp_health='UNKNOWN'),dict(value,extra='PRIVATE_CANARY'),{k:v for k,v in value.items() if k!='worker_state'},dict(value,diagnostic='NATIVE_DELIVERY_READ_V1')):
+            self.assertIsNone(W.native_delivery_diagnostic(core,json.dumps(bad).encode()))
+        raw=b'{"diagnostic":"NATIVE_DELIVERY_READ_V2","diagnostic":"NATIVE_DELIVERY_READ_V2","read_stage":"FENCE","failure_kind":"DEADLINE","worker_state":"ACCEPTED","smtp_health":"HEALTHY"}'
+        self.assertIsNone(W.native_delivery_diagnostic(core,raw))
+        self.assertIsNone(W.native_delivery_diagnostic(core,b' '*513))
+
     def test_native_success_body_is_not_parsed_for_diagnostics_or_rewritten(self):
         core,_=W.drivers();wire,opener=self.native_wire(core,b'{"code":"123456","challenge_id":"synthetic"}',200)
         with patch.object(W,'native_delivery_diagnostic',side_effect=AssertionError('Diagnostic parser called on200')) as parser:

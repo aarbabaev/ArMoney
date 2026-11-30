@@ -805,6 +805,21 @@ MANAGED_NESTED_TRACE_FUNCTIONS={'MIGRATION_WITNESS': ('require', 'load_drivers',
 MANAGED_NESTED_TRACE_FUNCTIONS['CORE']=('require', 'unique', 'parse_json', 'expected_status', 'submit', 'follow', 'authorize', 'client_redirect', 'callback', 'read_private', 'before_post', 'request', 'control', '__init__', 'handle_starttag', 'handle_endtag', 'handle_data', 'require_phone_transition', 'await_registration_info', 'outcomes', 'confirmation_ids', 'session_count', 'proof', 'token_response', 'inspect_jwt', 'check_nonce')
 
 
+def valid_native_delivery_diagnostic(value):
+    base={'diagnostic','read_stage','failure_kind'}
+    if type(value) is not dict:return False
+    version=value.get('diagnostic')
+    if version=='NATIVE_DELIVERY_READ_V1':
+        if set(value)!=base:return False
+    elif version=='NATIVE_DELIVERY_READ_V2':
+        if set(value)!=base|{'worker_state','smtp_health'}:return False
+        if type(value['worker_state']) is not str or value['worker_state'] not in ('NOT_CLAIMED','CLAIMED','VALIDATED','TRANSPORT_REJECTED','TRANSPORT_ACK','RECEIVE_REJECTED','CAPTURED','FINISH_REJECTED','ACCEPTED','BLOCKED'):return False
+        if type(value['smtp_health']) is not str or value['smtp_health'] not in ('HEALTHY','FAILED_BEFORE_ACK','FAILED_AFTER_ACK','CLOSED'):return False
+    else:return False
+    return (type(value['read_stage']) is str and value['read_stage'] in ('ADMISSION','DB_ACCEPTANCE','CAPTURE','METADATA','FENCE','READY','CLOSED')
+        and type(value['failure_kind']) is str and value['failure_kind'] in ('DEADLINE','INTERRUPTED','SQL_OR_UNAVAILABLE','OTHER'))
+
+
 def managed_failure_metadata(stderr):
     if type(stderr) is not str or len(stderr)>8192:return None
     lines=stderr.splitlines()
@@ -823,8 +838,8 @@ def managed_failure_metadata(stderr):
     if value['exception_type'] not in ('RuntimeError','ValueError','KeyError','TypeError','AssertionError','HTTPError','URLError','TimeoutError','KeyboardInterrupt','OTHER'):return None
     if 'native_delivery_read' in value:
         native=value['native_delivery_read']
-        if value.get('phase') not in ('enroll_sender','enroll_recipient') or value.get('http_status')!=503 or type(native) is not dict or set(native)!={'diagnostic','read_stage','failure_kind'}:return None
-        if native.get('diagnostic')!='NATIVE_DELIVERY_READ_V1' or native.get('read_stage') not in ('ADMISSION','DB_ACCEPTANCE','CAPTURE','METADATA','FENCE','READY','CLOSED') or native.get('failure_kind') not in ('DEADLINE','INTERRUPTED','SQL_OR_UNAVAILABLE','OTHER'):return None
+        if value.get('phase') not in ('enroll_sender','enroll_recipient') or value.get('http_status')!=503:return None
+        if not valid_native_delivery_diagnostic(native):return None
     status=value['http_status']
     if status is not None and (type(status) is not int or not 100<=status<=599):return None
     if type(value['trace']) is not list or len(value['trace'])>6:return None
@@ -851,8 +866,8 @@ def readiness_failure_metadata(stderr):
     if value['exception_type'] not in ('NONE','OTHER','HTTPError','URLError','TimeoutError','ConnectionError','ConnectionRefusedError','OSError'):return None
     if 'native_delivery_read' in value:
         native=value['native_delivery_read']
-        if value.get('phase') not in ('enroll_sender','enroll_recipient') or value.get('http_status')!=503 or type(native) is not dict or set(native)!={'diagnostic','read_stage','failure_kind'}:return None
-        if native.get('diagnostic')!='NATIVE_DELIVERY_READ_V1' or native.get('read_stage') not in ('ADMISSION','DB_ACCEPTANCE','CAPTURE','METADATA','FENCE','READY','CLOSED') or native.get('failure_kind') not in ('DEADLINE','INTERRUPTED','SQL_OR_UNAVAILABLE','OTHER'):return None
+        if value.get('phase') not in ('enroll_sender','enroll_recipient') or value.get('http_status')!=503:return None
+        if not valid_native_delivery_diagnostic(native):return None
     status=value['http_status']
     if status is not None and (type(status) is not int or not 100<=status<=599):return None
     return value

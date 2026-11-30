@@ -41,14 +41,26 @@ NATIVE_READ_STAGES=('ADMISSION','DB_ACCEPTANCE','CAPTURE','METADATA','FENCE','RE
 NATIVE_READ_FAILURE_KINDS=('DEADLINE','INTERRUPTED','SQL_OR_UNAVAILABLE','OTHER')
 
 
+def valid_native_delivery_diagnostic(value):
+    base={'diagnostic','read_stage','failure_kind'}
+    if type(value) is not dict:return False
+    version=value.get('diagnostic')
+    if version=='NATIVE_DELIVERY_READ_V1':
+        if set(value)!=base:return False
+    elif version=='NATIVE_DELIVERY_READ_V2':
+        if set(value)!=base|{'worker_state','smtp_health'}:return False
+        if type(value['worker_state']) is not str or value['worker_state'] not in ('NOT_CLAIMED','CLAIMED','VALIDATED','TRANSPORT_REJECTED','TRANSPORT_ACK','RECEIVE_REJECTED','CAPTURED','FINISH_REJECTED','ACCEPTED','BLOCKED'):return False
+        if type(value['smtp_health']) is not str or value['smtp_health'] not in ('HEALTHY','FAILED_BEFORE_ACK','FAILED_AFTER_ACK','CLOSED'):return False
+    else:return False
+    return (type(value['read_stage']) is str and value['read_stage'] in ('ADMISSION','DB_ACCEPTANCE','CAPTURE','METADATA','FENCE','READY','CLOSED')
+        and type(value['failure_kind']) is str and value['failure_kind'] in ('DEADLINE','INTERRUPTED','SQL_OR_UNAVAILABLE','OTHER'))
+
+
 def native_delivery_diagnostic(core,raw):
     if type(raw) is not bytes or len(raw)>512:return None
     try:value=core.parse_json(raw)
     except core.Rejected:return None
-    if type(value) is not dict or set(value)!={'diagnostic','read_stage','failure_kind'} or value['diagnostic']!='NATIVE_DELIVERY_READ_V1':return None
-    if type(value['read_stage']) is not str or value['read_stage'] not in NATIVE_READ_STAGES:return None
-    if type(value['failure_kind']) is not str or value['failure_kind'] not in NATIVE_READ_FAILURE_KINDS:return None
-    return {'diagnostic':'NATIVE_DELIVERY_READ_V1','read_stage':value['read_stage'],'failure_kind':value['failure_kind']}
+    return dict(value) if valid_native_delivery_diagnostic(value) else None
 
 
 def native_delivery_wire(core,data):
@@ -622,7 +634,7 @@ def failure_diagnostic(error, phase):
     result={'phase':phase if phase in phases else 'OTHER','exception_type':type(error).__name__ if type(error).__name__ in names else 'OTHER',
             'http_status':status if type(status) is int and 100<=status<=599 else None,'trace':frames[-6:]}
     native=getattr(error,'native_delivery_read',None)
-    if type(native) is dict and set(native)=={'diagnostic','read_stage','failure_kind'} and native.get('diagnostic')=='NATIVE_DELIVERY_READ_V1' and native.get('read_stage') in NATIVE_READ_STAGES and native.get('failure_kind') in NATIVE_READ_FAILURE_KINDS and status==503 and phase in ('enroll_sender','enroll_recipient'):
+    if valid_native_delivery_diagnostic(native) and status==503 and phase in ('enroll_sender','enroll_recipient'):
         result['native_delivery_read']=dict(native)
     if phase=='provision':
         result['provision_stage']=getattr(error,'provision_stage','config')

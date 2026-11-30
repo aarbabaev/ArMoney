@@ -31,6 +31,19 @@ class ReplicaBuilder(unittest.TestCase):
         for value in (True,1,'0','01','+1',' 1','1\n','١','4102444800000000','9999999999999999'):
             with self.assertRaises(RuntimeError):m.quota_marker_bootstrap(dict(boot,not_before_us=value))
 
+    def test_v2_native_closed_worker_and_global_smtp_markers_roundtrip_without_causality(self):
+        base={'diagnostic':'NATIVE_DELIVERY_READ_V2','read_stage':'CAPTURE','failure_kind':'OTHER','worker_state':'NOT_CLAIMED','smtp_health':'HEALTHY'}
+        def envelope(native,status=503):
+            value={'phase':'enroll_sender','exception_type':'OTHER','http_status':status,'trace':[],'native_delivery_read':native}
+            return json.dumps({'managed_failure':value})+'\nManaged replica preparation non-PASS; private diagnostics withheld'
+        for worker in ('NOT_CLAIMED','CLAIMED','VALIDATED','TRANSPORT_REJECTED','TRANSPORT_ACK','RECEIVE_REJECTED','CAPTURED','FINISH_REJECTED','ACCEPTED','BLOCKED'):
+            for health in ('HEALTHY','FAILED_BEFORE_ACK','FAILED_AFTER_ACK','CLOSED'):
+                native=dict(base,worker_state=worker,smtp_health=health)
+                self.assertEqual(native,m.managed_failure_metadata(envelope(native))['native_delivery_read'])
+        for bad in (dict(base,worker_state='PRIVATE_CANARY'),dict(base,smtp_health='UNKNOWN'),dict(base,extra='PRIVATE_CANARY'),dict(base,diagnostic='NATIVE_DELIVERY_READ_V1'),{k:v for k,v in base.items() if k!='smtp_health'}):
+            self.assertIsNone(m.managed_failure_metadata(envelope(bad)))
+        self.assertIsNone(m.managed_failure_metadata(envelope(base,200)))
+
     def test_native_delivery_read_metadata_parser_accepts_only503_exact_closed_schema(self):
         native={'diagnostic':'NATIVE_DELIVERY_READ_V1','read_stage':'CAPTURE','failure_kind':'DEADLINE'}
         value={'phase':'enroll_recipient','exception_type':'OTHER','http_status':503,'trace':[],'native_delivery_read':native}
