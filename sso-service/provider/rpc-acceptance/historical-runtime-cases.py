@@ -227,8 +227,19 @@ class HistoricalPorts:
             require(sys.stdin.buffer.readline(65)==b'HISTORICAL_AUTH_READY\n');self.require_custody(deadline)
         elif operation in ('change_contact','unverify_contact'):
             historical_count_context['mutation']='CHANGE' if operation=='change_contact' else 'UNVERIFY'
+            if operation=='unverify_contact':
+                self.control('await_smtp_refusal',deadline)
+                checkpoint(64)
             if operation=='change_contact':self.current=self.changed_recipient
             self.admin.call('PUT',self.admin.P.REALM+'/users/'+self.subject,204,{'email':self.current,'emailVerified':False},False)
+            if operation=='unverify_contact':
+                current=self.admin.call('GET',self.admin.P.REALM+'/users/'+self.subject)
+                require(type(current) is dict and current.get('id')==self.subject and current.get('email')==self.current and current.get('emailVerified') is False)
+                while True:
+                    self.require_custody(deadline)
+                    counts=self.controller('outcomes',{},deadline)
+                    cache_historical_counts(counts);require(historical_count_context['last'] is not None)
+                    if counts['pending_count']==0:break
         elif operation in ('notice_policy_disable','notice_policy_restore'):
             path=self.admin.P.REALM+'/client-policies/policies';value=self.admin.call('GET',path)
             require(type(value.get('policies')) is list and len(value['policies'])==1 and value['policies'][0]['name']=='armoney-historical-notice')

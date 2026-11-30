@@ -9,6 +9,70 @@ spec=importlib.util.spec_from_file_location('historical_live_ports',HERE/'histor
 H=importlib.util.module_from_spec(spec);spec.loader.exec_module(H)
 
 class PortTests(unittest.TestCase):
+    def test_drain_accepts_no_terminal_outcome_as_proof_and_frozen_check_still_rejects_sent_or_exhaustion(self):
+        import json
+        before=dict(candidate_count=4,intent_count=4,pending_count=0,sent_count=2,excluded_count=2,session_count=4)
+        for sent in (2,3):
+            ports=self.ports();ports.refusal_origin=0;ports.sink.refusal_count.return_value=1
+            H.cache_historical_counts(before);H.historical_count_context.update(baseline=H.historical_count_context['last'],mutation=None)
+            ports.admin.call.return_value={'id':ports.subject,'email':ports.current,'emailVerified':False}
+            terminal=dict(before,intent_count=5,sent_count=sent)
+            ports.wire.request.return_value=(200,{},json.dumps(terminal).encode())
+            ports.control('unverify_contact',ports.deadline)
+            frame=self.contact_call(before,terminal,lambda:5)
+            self.assertTrue(frame.startswith(b'FAIL 87 2 '));self.assertFalse(frame.startswith(b'COMPLETE'))
+    def test_phase_expiry_while_pending_drains_leaves_smtp_blocked(self):
+        import json
+        ports=self.ports();clock=[100.0];ports.deadline=100.1;ports.refusal_origin=0;ports.sink.refusal_count.return_value=1
+        ports.require_custody=lambda end:H.require(clock[0]<end)
+        ports.admin.call.return_value={'id':ports.subject,'email':ports.current,'emailVerified':False}
+        def pending(*args,**kwargs):clock[0]+=.06;return 200,{},json.dumps(self.counts(1)).encode()
+        ports.wire.request.side_effect=pending
+        with patch.object(H.time,'monotonic',side_effect=lambda:clock[0]),self.assertRaises(H.HistoricalRejected):ports.control('unverify_contact',ports.deadline)
+        ports.sink.set_blocked.assert_not_called()
+
+    def counts(self,pending):return dict(candidate_count=5,intent_count=5,pending_count=pending,sent_count=2,excluded_count=1,session_count=5)
+    def test_unverify_awaits_new_refusal_then_readback_and_pending_plus_leased_drain_without_unblocking(self):
+        ports=self.ports();events=[];clock=[100.0];ports.deadline=110;ports.wire.deadline=110
+        ports.sink.set_blocked.return_value=3;ports.sink.refusal_count.side_effect=[3,4]
+        ports.control('smtp_block',ports.deadline)
+        def admin(method,*args):
+            events.append(method)
+            self.assertEqual(ports.sink.refusal_count.call_count,2)
+            return {'id':ports.subject,'email':ports.current,'emailVerified':False} if method=='GET' else None
+        ports.admin.call.side_effect=admin
+        import json
+        replies=iter([self.counts(2),self.counts(1),self.counts(0)])
+        def request(*args,**kwargs):
+            value=next(replies);events.append('pending-'+str(value['pending_count']))
+            self.assertEqual(ports.sink.set_blocked.call_args_list,[__import__('unittest.mock',fromlist=['call']).call(True)])
+            return 200,{},json.dumps(value).encode()
+        ports.wire.request.side_effect=request
+        with patch.object(H.time,'monotonic',side_effect=lambda:clock[0]),patch.object(H.time,'sleep',side_effect=lambda seconds:clock.__setitem__(0,clock[0]+seconds)):
+            ports.control('unverify_contact',ports.deadline)
+        self.assertEqual(events,['PUT','GET','pending-2','pending-1','pending-0'])
+        self.assertEqual(ports.control_pacer.before_post.call_count,3)
+        ports.control('smtp_restore',ports.deadline);ports.sink.set_blocked.assert_called_with(False)
+    def test_missing_new_refusal_or_phase_expiry_performs_no_mutation_and_keeps_block(self):
+        ports=self.ports();clock=[100.0];ports.deadline=100.1;ports.sink.set_blocked.return_value=3;ports.sink.refusal_count.return_value=3
+        ports.require_custody=lambda end:H.require(clock[0]<end)
+        ports.control('smtp_block',ports.deadline)
+        with patch.object(H.time,'monotonic',side_effect=lambda:clock[0]),patch.object(H.time,'sleep',side_effect=lambda seconds:clock.__setitem__(0,clock[0]+seconds)),self.assertRaises(H.HistoricalRejected):
+            ports.control('unverify_contact',ports.deadline)
+        ports.admin.call.assert_not_called();ports.wire.request.assert_not_called();ports.sink.set_blocked.assert_called_once_with(True)
+    def test_unverify_rejects_boolean_pending_or_wrong_readback_without_unblocking(self):
+        import json
+        for bad in ('pending_bool','readback'):
+            ports=self.ports();ports.refusal_origin=0;ports.sink.refusal_count.return_value=1
+            ports.admin.call.return_value={'id':ports.subject,'email':ports.current,'emailVerified':bad=='readback'}
+            ports.wire.request.return_value=(200,{},json.dumps(self.counts(False)).encode())
+            with self.assertRaises(H.HistoricalRejected):ports.control('unverify_contact',ports.deadline)
+            self.assertFalse(any(call.args==(False,) for call in ports.sink.set_blocked.call_args_list))
+    def test_change_contact_keeps_exact_existing_call_sequence_without_new_wait_or_reads(self):
+        ports=self.ports();ports.control('change_contact',ports.deadline)
+        ports.admin.call.assert_called_once_with('PUT',ports.admin.P.REALM+'/users/'+ports.subject,204,{'email':ports.changed_recipient,'emailVerified':False},False)
+        ports.sink.refusal_count.assert_not_called();ports.wire.request.assert_not_called()
+
     def contact_call(self,before,closed,smtp):
         import ast,copy
         path=HERE/'historical-login-notice-witness.py';tree=ast.parse(path.read_text())
@@ -52,6 +116,9 @@ class PortTests(unittest.TestCase):
         self.assertEqual(H.historical_count_context['baseline'],tuple(latest[key] for key in H.HISTORICAL_CONTACT_COUNTS))
         self.assertEqual(H.historical_count_context['baseline_accepted'],5)
         ports.control('change_contact',ports.deadline);self.assertEqual(H.historical_count_context['mutation'],'CHANGE')
+        ports.refusal_origin=0;ports.sink.refusal_count.return_value=1
+        ports.admin.call.return_value={'id':ports.subject,'email':ports.current,'emailVerified':False}
+        ports.wire.request.return_value=(200,{},__import__('json').dumps(first).encode())
         ports.control('unverify_contact',ports.deadline);self.assertEqual(H.historical_count_context['mutation'],'UNVERIFY')
         ports.control('smtp_restore',ports.deadline);self.assertEqual(H.historical_count_context['mutation'],'UNVERIFY')
         ports.control('smtp_block',ports.deadline);self.assertIsNone(H.historical_count_context['mutation'])
@@ -198,9 +265,13 @@ class PortTests(unittest.TestCase):
         with patch.object(H.time,'sleep') as pause:ports.control('await_smtp_refusal',ports.deadline)
         pause.assert_called_once();self.assertEqual(ports.sink.refusal_count.call_count,2)
     def test_contact_writes_never_install_verified_true(self):
-        ports=self.ports()
+        ports=self.ports();ports.refusal_origin=0;ports.sink.refusal_count.return_value=1
+        ports.admin.call.side_effect=lambda method,*args: {'id':ports.subject,'email':ports.current,'emailVerified':False} if method=='GET' else None
+        ports.wire.request.return_value=(200,{},__import__('json').dumps(self.counts(0)).encode())
         ports.control('change_contact',ports.deadline);ports.control('unverify_contact',ports.deadline)
-        for call in ports.admin.call.call_args_list:
+        writes=[call for call in ports.admin.call.call_args_list if call.args[0]=='PUT']
+        self.assertEqual(len(writes),2)
+        for call in writes:
             self.assertEqual(call.args[3],{'email':'b@fixture.test','emailVerified':False})
         with self.assertRaises(RuntimeError):ports.control('set_verified_true',ports.deadline)
     def test_frozen_witness_includes_refusal_barrier_and_full_ten_vector(self):
