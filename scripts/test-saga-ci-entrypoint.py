@@ -372,6 +372,168 @@ class StaleDiagnostics(unittest.TestCase):
             self.assertNotIn('stale_diagnostic',SAGA.closed_failure(error));self.assertNotIn('private-canary',json.dumps(SAGA.closed_failure(error)))
 
 
+class StalePaymentLedgerIsolation(unittest.TestCase):
+    LEDGERS=('ledger-a','ledger-b')
+    BROKERS=('kafka-broker-1','kafka-broker-2','kafka-broker-3')
+
+    def fixture(self, failures=None, role='payment', phase='published', stale=True):
+        smoke=SAGA.SagaSmoke.__new__(SAGA.SagaSmoke)
+        smoke.report={'full_boundary_matrix':{}};smoke.fixture={'id':'synthetic-fixture'}
+        events=[];running={name:True for name in self.LEDGERS};counts={};failures=failures or {}
+        isolated=stale and role=='payment' and phase=='published'
+        marker={'hash':'synthetic-hash','topic':'synthetic-topic','partition':0,'offset':0}
+        def record(name, detail=None):
+            events.append((name,detail));counts[name]=counts.get(name,0)+1
+            error=failures.get(name+':'+str(counts[name]),failures.get(name))
+            if error is not None:raise error
+        def assay(name):
+            if isolated:self.assertEqual(running,dict.fromkeys(self.LEDGERS,False),name)
+            record(name)
+        def change(action, roles):
+            record('change',(action,roles))
+            if action=='stop' and roles==self.LEDGERS:
+                running['ledger-a']=False
+                record('ledger_stop')
+                running['ledger-b']=False
+            elif action=='start':
+                if roles==self.BROKERS:record('broker_start')
+                if roles==('payment-a','payment-b'):record('payment_start')
+                for ledger in roles:
+                    if ledger in running:
+                        record('ledger_start_'+ledger)
+                        running[ledger]=True
+        def submit(*args):
+            record('submit');return {'id':'00000000-0000-0000-0000-000000000001','status':'PENDING'},0
+        def read_boundary(suffix=''):
+            assay('ack' if suffix else 'marker');return marker
+        def sql(db, query):
+            if query.startswith('SELECT json_build_object('):
+                assay('snapshot')
+                return json.dumps({'event':'00000000-0000-0000-0000-000000000002','token':'00000000-0000-0000-0000-000000000003','hash':marker['hash'],'marked':None,'attempts':1})
+            if query.startswith('CREATE TABLE'):assay('audit_create');return ''
+            if query.startswith('DROP TRIGGER'):record('audit_drop');return ''
+            if 'lease_until<clock_timestamp()' in query:assay('natural_expiry');return 't'
+            if 'IS NOT NULL AND EXISTS' in query:assay('peer_marked');return 't'
+            if query.startswith('SELECT json_build_array('):
+                assay('snapshot_stable' if counts.get('snapshot_before_ack') else 'snapshot_before_ack');return 'stable'
+            if query.startswith('SELECT coalesce(json_agg('):
+                assay('audit_stable' if counts.get('audit_before_ack') else 'audit_before_ack');return 'history'
+            if query.startswith('SELECT payload_hash'):return marker['hash']
+            if query.startswith('SELECT status'):return 'COMPLETED'
+            if query.startswith('SELECT count(*) FROM transfers'):return '1'
+            self.fail('Unexpected synthetic fixture query')
+        def terminal(*args):
+            if isolated:self.assertEqual(running,dict.fromkeys(self.LEDGERS,True))
+            record('terminal');return {'status':'COMPLETED'}
+        def offsets(*args):
+            record('offsets');return {'synthetic-topic:0':{'end':1,'committed':0 if counts['offsets']==1 else 1}}
+        def eventually(action, predicate=lambda value:True, **kwargs):
+            record('wait',kwargs.get('seconds'));value=action();self.assertTrue(predicate(value));return value
+        smoke.scenario_pair=lambda *args:('synthetic-owner',{})
+        smoke.drain=lambda:record('drain');smoke.change=change;smoke.submit=submit
+        smoke.begin_fixture=lambda *args:record('begin_fixture')
+        smoke.end_fixture=lambda:record('end_fixture')
+        smoke.read_boundary=read_boundary;smoke.sql=sql;smoke.eventually=eventually
+        smoke.group_offsets=offsets;smoke.release_fixture=lambda:assay('release')
+        smoke.terminal=terminal;smoke.caught_up=lambda group:record('caught_up',group)
+        smoke.assert_payment=lambda *args:record('assert_payment')
+        smoke.inventory=lambda:record('inventory')
+        smoke.docker=lambda *args:subprocess.CompletedProcess([],0,json.dumps([{'State':{'Running':True,'ExitCode':137}}]),'')
+        return smoke,events,running
+
+    def test_order_isolate_after_admission_before_broker_restart_and_restore_before_financial_checks(self):
+        smoke,events,running=self.fixture();smoke.boundary_case('payment','published',stale=True)
+        names=[name for name,_ in events]
+        for before,after in (('submit','ledger_stop'),('ledger_stop','broker_start'),('broker_start','begin_fixture'),('audit_stable','ledger_start_ledger-a'),('ledger_start_ledger-a','ledger_start_ledger-b'),('ledger_start_ledger-b','terminal'),('terminal','assert_payment')):
+            self.assertLess(names.index(before),names.index(after))
+        self.assertEqual([value for name,value in events if name=='wait'],[100,SAGA.STALE_LEASE_WAIT_SECONDS,SAGA.STALE_PEER_WAIT_SECONDS,SAGA.STALE_RELEASE_WAIT_SECONDS])
+        self.assertEqual(running,dict.fromkeys(self.LEDGERS,True))
+        self.assertEqual(smoke.report['full_boundary_matrix']['stale-lease-services'],['payment'])
+
+    def test_both_ledgers_restore_after_partial_stop_setup_ack_audit_or_fixture_failure(self):
+        for point in ('ledger_stop','broker_start','begin_fixture','ack','audit_stable','end_fixture:1','end_fixture:2','audit_drop','payment_start'):
+            with self.subTest(point=point):
+                original=SAGA.Failed('synthetic failure')
+                smoke,events,running=self.fixture({point:original})
+                with self.assertRaises(SAGA.Failed) as caught:smoke.boundary_case('payment','published',stale=True)
+                self.assertIs(caught.exception,original)
+                self.assertEqual(running,dict.fromkeys(self.LEDGERS,True))
+                names=[name for name,_ in events]
+                self.assertIn('ledger_start_ledger-a',names);self.assertIn('ledger_start_ledger-b',names)
+                self.assertNotIn('terminal',names);self.assertNotIn('stale-lease-services',smoke.report['full_boundary_matrix'])
+
+    def test_each_restore_failure_still_attempts_both_and_cannot_pass(self):
+        for ledger in self.LEDGERS:
+            with self.subTest(ledger=ledger):
+                original=SAGA.Failed('synthetic restore failure')
+                smoke,events,_=self.fixture({'ledger_start_'+ledger:original})
+                with self.assertRaises(SAGA.Failed) as caught:smoke.boundary_case('payment','published',stale=True)
+                self.assertIs(caught.exception,original)
+                names=[name for name,_ in events]
+                self.assertIn('ledger_start_ledger-a',names);self.assertIn('ledger_start_ledger-b',names)
+                self.assertNotIn('terminal',names);self.assertNotIn('stale-lease-services',smoke.report['full_boundary_matrix'])
+
+    def test_original_failure_survives_all_owned_cleanup_and_restore_failures(self):
+        original=SAGA.Failed('synthetic primary failure')
+        failures={point:SAGA.Failed('synthetic cleanup failure') for point in ('audit_drop','end_fixture','payment_start','ledger_start_ledger-a')}
+        failures['ack']=original
+        smoke,events,_=self.fixture(failures)
+        with self.assertRaises(SAGA.Failed) as caught:smoke.boundary_case('payment','published',stale=True)
+        self.assertIs(caught.exception,original)
+        names=[name for name,_ in events]
+        for point in ('audit_drop','end_fixture','payment_start','ledger_start_ledger-a','ledger_start_ledger-b'):self.assertIn(point,names)
+        self.assertNotIn('terminal',names)
+
+    def test_snapshot_primary_and_four_boolean_witness_survive_cleanup_failures(self):
+        original=SAGA.Failed('synthetic snapshot failure')
+        failures={point:SAGA.Failed('synthetic cleanup failure') for point in ('end_fixture','payment_start','ledger_start_ledger-a')}
+        smoke,events,_=self.fixture(failures)
+        real_sql=smoke.sql
+        def null_snapshot(db,query):
+            value=real_sql(db,query)
+            if query.startswith('SELECT json_build_object('):
+                snapshot=json.loads(value);snapshot['token']=None;return json.dumps(snapshot)
+            return value
+        smoke.sql=null_snapshot
+        real_need=SAGA.need
+        def guard(ok):
+            if not ok:raise original
+            return real_need(ok)
+        with patch.object(SAGA,'need',side_effect=guard):
+            with self.assertRaises(SAGA.Failed) as caught:smoke.boundary_case('payment','published',stale=True)
+        self.assertIs(caught.exception,original)
+        witness=SAGA.closed_failure(original)['stale_diagnostic']['snapshot_witness']
+        self.assertEqual(witness,{'token_is_null':True,'marked_is_null':True,'hash_matches_marker':True,'event_is_canonical':True})
+        names=[name for name,_ in events]
+        for point in ('end_fixture','payment_start','ledger_start_ledger-a','ledger_start_ledger-b'):self.assertIn(point,names)
+        self.assertNotIn('terminal',names)
+
+    def test_partial_stop_primary_survives_broker_and_both_restore_failures(self):
+        original=SAGA.Failed('synthetic partial stop failure')
+        failures={point:SAGA.Failed('synthetic restore failure') for point in ('broker_start','ledger_start_ledger-a','ledger_start_ledger-b')}
+        failures['ledger_stop']=original
+        smoke,events,_=self.fixture(failures)
+        with self.assertRaises(SAGA.Failed) as caught:smoke.boundary_case('payment','published',stale=True)
+        self.assertIs(caught.exception,original)
+        names=[name for name,_ in events]
+        for point in ('broker_start','ledger_start_ledger-a','ledger_start_ledger-b'):self.assertIn(point,names)
+        self.assertNotIn('begin_fixture',names)
+
+    def test_other_boundary_roles_and_phases_keep_original_change_sequence(self):
+        cases=(('payment','consumed',False),('payment','published',False),('ledger','consumed',False),('ledger','published',False),('ledger','published',True))
+        for role,phase,stale in cases:
+            with self.subTest(role=role,phase=phase,stale=stale):
+                smoke,events,_=self.fixture(role=role,phase=phase,stale=stale)
+                smoke.boundary_case(role,phase,stale=stale)
+                changes=[detail for name,detail in events if name=='change']
+                pair=('payment-a','payment-b') if role=='payment' else self.LEDGERS
+                expected=[('stop',self.BROKERS),('stop',pair),('start',self.BROKERS)] if role=='payment' else [('stop',pair)]
+                if stale:expected.append(('start',(pair[0],)))
+                expected.append(('start',pair))
+                self.assertEqual(changes,expected)
+                self.assertIn('assert_payment',[name for name,_ in events])
+
+
 class ConcurrentDiagnostics(unittest.TestCase):
     def test_actual_exception_retains_thread_local_clause_after_other_worker_changes(self):
         import concurrent.futures,threading

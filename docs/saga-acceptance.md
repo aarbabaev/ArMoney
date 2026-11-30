@@ -220,6 +220,17 @@ effective numeric Linux UID from `/proc/self/status` and the parent's nofollow
 `unix:uid`; it does not require a passwd entry or `user.name`. Missing or malformed
 process UID data and unavailable Unix attributes fail closed.
 
+Only the stale Payment published-boundary case keeps both admitted Ledger
+processes stopped after durable admission, before brokers and the fixture resume.
+They remain unavailable through natural lease expiry, peer publication, stale
+ACK release and audit stability. This prevents a concurrent confirmed-missing
+lookup from legitimately requeuing the same command while the publisher is held.
+Both Ledger processes are restored in failure-safe cleanup before terminal and
+financial reconciliation checks. Other boundaries and the separate delayed-result
+reconciliation case retain their original topology and assertions. No production
+SQL, lease timestamp, event identity or wait budget changes. Fresh complete Saga
+acceptance remains required for this fixture isolation.
+
 The isolated artifacts also contain a dependency-free ownership regression main,
 `com.arman.bank.paymentservice.infrastructure.SagaAcceptanceOwnershipRegression`
 (and the equivalent `ledgerservice` class). Run each with `--linux` in the owned

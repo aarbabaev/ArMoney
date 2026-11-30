@@ -1134,6 +1134,19 @@ class SagaSmoke:
         self.assert_payment(pid, 'COMPLETED')
         self.report['full_boundary_matrix']['delayed-result-reconciliation'] = 'PASS'
 
+    def _boundary_restore(self, actions, primary):
+        # Attempt every restoration; keep the first failure unless the assay
+        # already failed. Cleanup-only failures must still prevent a PASS.
+        failure = None
+        for action in actions:
+            try:
+                action()
+            except BaseException as error:
+                if failure is None:
+                    failure = error
+        if primary is None and failure is not None:
+            raise failure
+
     def boundary_case(self, role, phase, stale=False):
         stale_checkpoint('SETUP',role,stale)
         need(role in MAINS and phase in ('consumed', 'published') and (not stale or phase == 'published'))
@@ -1144,101 +1157,126 @@ class SagaSmoke:
         self.drain()
         pair = ('ledger-a', 'ledger-b') if role == 'ledger' else ('payment-a', 'payment-b')
         stale_checkpoint('ADMISSION',role,stale)
+        isolate_ledger = stale and role == 'payment' and phase == 'published'
+        restore_ledger = False
+        primary = None
         payment = None
-        if role == 'payment':
-            # Admit via the real HTTP server while no producer can obtain an ACK;
-            # then the excluded fixture owns that same durable command/result.
-            self.change('stop', ('kafka-broker-1', 'kafka-broker-2', 'kafka-broker-3'))
-            try:
-                payment, _ = self.submit(owner, command)
-                need(payment['status'] == 'PENDING')
-                self.change('stop', pair)
-            finally:
-                self.change('start', ('kafka-broker-1', 'kafka-broker-2', 'kafka-broker-3'))
-        else:
-            self.change('stop', pair)
-        audit_attempted = False
         try:
-            self.begin_fixture(role, phase)
-            if payment is None:
-                payment, _ = self.submit(owner, command)
-            pid = canonical(payment['id'])
-            stale_checkpoint('MARKER',role,stale)
-            marker = self.eventually(self.read_boundary, seconds=100)
-            db = 'ledger-db' if role == 'ledger' else 'payment-db'
-            table = 'ledger_result_outbox' if role == 'ledger' else 'payment_message_outbox'
-            marked = 'delivered_at' if role == 'ledger' else 'published_at'
-            if phase == 'consumed':
-                if role == 'ledger':
-                    need(self.sql('ledger-db', "SELECT count(*) FROM transfers WHERE payment_id='" + pid + "';") == '1')
-                    expected_hash = self.sql('payment-db', "SELECT payload_hash FROM payment_message_outbox WHERE payment_id='" + pid + "' AND message_type='PostTransfer';")
-                else:
-                    need(self.sql('payment-db', "SELECT status FROM payments WHERE id='" + pid + "';") == 'COMPLETED')
-                    expected_hash = self.sql('ledger-db', "SELECT payload_hash FROM ledger_result_outbox WHERE payment_id='" + pid + "';")
-                need(marker['hash'] == expected_hash)
-                group = 'ledger-transfer-v1' if role == 'ledger' else 'payment-ledger-result-v1'
-                key = marker['topic'] + ':' + str(marker['partition'])
-                before = self.group_offsets(group)[key]
-                need(before['committed'] is None or before['committed'] <= marker['offset'])
-            else:
-                condition = "payment_id='" + pid + "'" + (" AND message_type='PostTransfer'" if role == 'payment' else '')
-                stale_checkpoint('SNAPSHOT',role,stale)
-                snapshot = strict_json(self.sql(db, 'SELECT json_build_object(\'event\',event_id,\'hash\',payload_hash,\'token\',lease_token,\'marked\',' + marked + ',\'attempts\',attempts) FROM ' + table + ' WHERE ' + condition + ';'))
+            if role == 'payment':
+                # Admit via the real HTTP server while no producer can obtain an ACK;
+                # then the excluded fixture owns that same durable command/result.
+                self.change('stop', ('kafka-broker-1', 'kafka-broker-2', 'kafka-broker-3'))
                 try:
-                    event = canonical(snapshot['event'])
-                    original_token = canonical(snapshot['token'])
-                    need(snapshot['hash'] == marker['hash'] and snapshot['marked'] is None)
-                except Exception as error:
+                    payment, _ = self.submit(owner, command)
+                    need(payment['status'] == 'PENDING')
+                    if isolate_ledger:
+                        # Keep recovery's ledger lookup unavailable during the lease assay;
+                        # a confirmed missing result would reconcile this same outbox row.
+                        restore_ledger = True
+                        self.change('stop', ('ledger-a', 'ledger-b'))
+                    self.change('stop', pair)
+                finally:
+                    if isolate_ledger:
+                        self._boundary_restore((lambda: self.change('start', ('kafka-broker-1', 'kafka-broker-2', 'kafka-broker-3')),), sys.exc_info()[1])
+                    else:
+                        self.change('start', ('kafka-broker-1', 'kafka-broker-2', 'kafka-broker-3'))
+            else:
+                self.change('stop', pair)
+            audit_attempted = False
+            try:
+                self.begin_fixture(role, phase)
+                if payment is None:
+                    payment, _ = self.submit(owner, command)
+                pid = canonical(payment['id'])
+                stale_checkpoint('MARKER',role,stale)
+                marker = self.eventually(self.read_boundary, seconds=100)
+                db = 'ledger-db' if role == 'ledger' else 'payment-db'
+                table = 'ledger_result_outbox' if role == 'ledger' else 'payment_message_outbox'
+                marked = 'delivered_at' if role == 'ledger' else 'published_at'
+                if phase == 'consumed':
+                    if role == 'ledger':
+                        need(self.sql('ledger-db', "SELECT count(*) FROM transfers WHERE payment_id='" + pid + "';") == '1')
+                        expected_hash = self.sql('payment-db', "SELECT payload_hash FROM payment_message_outbox WHERE payment_id='" + pid + "' AND message_type='PostTransfer';")
+                    else:
+                        need(self.sql('payment-db', "SELECT status FROM payments WHERE id='" + pid + "';") == 'COMPLETED')
+                        expected_hash = self.sql('ledger-db', "SELECT payload_hash FROM ledger_result_outbox WHERE payment_id='" + pid + "';")
+                    need(marker['hash'] == expected_hash)
+                    group = 'ledger-transfer-v1' if role == 'ledger' else 'payment-ledger-result-v1'
+                    key = marker['topic'] + ':' + str(marker['partition'])
+                    before = self.group_offsets(group)[key]
+                    need(before['committed'] is None or before['committed'] <= marker['offset'])
+                else:
+                    condition = "payment_id='" + pid + "'" + (" AND message_type='PostTransfer'" if role == 'payment' else '')
+                    stale_checkpoint('SNAPSHOT',role,stale)
+                    snapshot = strict_json(self.sql(db, 'SELECT json_build_object(\'event\',event_id,\'hash\',payload_hash,\'token\',lease_token,\'marked\',' + marked + ',\'attempts\',attempts) FROM ' + table + ' WHERE ' + condition + ';'))
+                    try:
+                        event = canonical(snapshot['event'])
+                        original_token = canonical(snapshot['token'])
+                        need(snapshot['hash'] == marker['hash'] and snapshot['marked'] is None)
+                    except Exception as error:
+                        if stale:
+                            witness = snapshot_witness(snapshot,marker)
+                            context = getattr(error,'stale_context',None)
+                            if type(context) is not dict:
+                                context = {**_DIAGNOSTIC.stale_context,'last_retry_category':_DIAGNOSTIC.last_retry_category}
+                            if witness is not None:error.stale_context = {**context,'snapshot_witness':witness}
+                        raise
+                    group = 'payment-ledger-result-v1' if role == 'ledger' else 'ledger-transfer-v1'
+                    key = marker['topic'] + ':' + str(marker['partition'])
+                    stale_checkpoint('OFFSET',role,stale)
+                    need(self.group_offsets(group)[key]['end'] > marker['offset'])
                     if stale:
-                        witness = snapshot_witness(snapshot,marker)
-                        context = getattr(error,'stale_context',None)
-                        if type(context) is not dict:
-                            context = {**_DIAGNOSTIC.stale_context,'last_retry_category':_DIAGNOSTIC.last_retry_category}
-                        if witness is not None:error.stale_context = {**context,'snapshot_witness':witness}
-                    raise
-                group = 'payment-ledger-result-v1' if role == 'ledger' else 'ledger-transfer-v1'
-                key = marker['topic'] + ':' + str(marker['partition'])
-                stale_checkpoint('OFFSET',role,stale)
-                need(self.group_offsets(group)[key]['end'] > marker['offset'])
-                if stale:
-                    # AFTER UPDATE copies observation metadata only. It neither
-                    # changes NEW nor expires a lease or writes financial state.
-                    audit_attempted = True
-                    self.sql(db, f"""CREATE TABLE ci_saga_lease_audit(ordinal bigint generated always as identity,token uuid,attempts bigint,marked timestamptz);
+                        # AFTER UPDATE copies observation metadata only. It neither
+                        # changes NEW nor expires a lease or writes financial state.
+                        audit_attempted = True
+                        self.sql(db, f"""CREATE TABLE ci_saga_lease_audit(ordinal bigint generated always as identity,token uuid,attempts bigint,marked timestamptz);
 CREATE FUNCTION ci_saga_lease_observe() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
 IF NEW.event_id='{event}'::uuid THEN INSERT INTO ci_saga_lease_audit(token,attempts,marked) VALUES(NEW.lease_token,NEW.attempts,NEW.{marked}); END IF;
 RETURN NEW; END; $$;
 CREATE TRIGGER ci_saga_lease_observe AFTER UPDATE ON {table} FOR EACH ROW EXECUTE FUNCTION ci_saga_lease_observe();""")
-                    stale_checkpoint('EXPIRY',role,stale)
-                    self.eventually(lambda: self.sql(db, "SELECT lease_until<clock_timestamp() FROM " + table + " WHERE event_id='" + event + "';"), lambda value: value == 't', seconds=STALE_LEASE_WAIT_SECONDS)
-                    stale_checkpoint('PEER_CLAIM',role,stale)
-                    self.change('start', (pair[0],))
-                    def peer_marked():
-                        return self.sql(db, f"SELECT {marked} IS NOT NULL AND EXISTS(SELECT 1 FROM ci_saga_lease_audit WHERE token IS NOT NULL AND token<>'{original_token}'::uuid) FROM {table} WHERE event_id='{event}';")
-                    self.eventually(peer_marked, lambda value: value == 't', seconds=STALE_PEER_WAIT_SECONDS)
-                    stable = self.sql(db, f"SELECT json_build_array(event_id,payload_hash,{marked},attempts) FROM {table} WHERE event_id='{event}';")
-                    history = self.sql(db, 'SELECT coalesce(json_agg(json_build_array(token,attempts,marked) ORDER BY ordinal),\'[]\'::json) FROM ci_saga_lease_audit;')
-                    stale_checkpoint('RELEASE_CUSTODY',role,stale)
-                    self.release_fixture()
-                    stale_checkpoint('ACK_WITNESS',role,stale)
-                    witness = self.eventually(lambda: self.read_boundary('.ack-attempted'), seconds=STALE_RELEASE_WAIT_SECONDS)
-                    need(witness == marker)
-                    stale_checkpoint('SNAPSHOT_STABLE',role,stale)
-                    need(self.sql(db, f"SELECT json_build_array(event_id,payload_hash,{marked},attempts) FROM {table} WHERE event_id='{event}';") == stable)
-                    stale_checkpoint('AUDIT_STABLE',role,stale)
-                    need(self.sql(db, 'SELECT coalesce(json_agg(json_build_array(token,attempts,marked) ORDER BY ordinal),\'[]\'::json) FROM ci_saga_lease_audit;') == history)
-            if not stale:
-                self.inventory()
-                need(json.loads(self.docker('inspect', self.fixture['id']).stdout)[0]['State']['Running'])
-                self.docker('kill', self.fixture['id'])
-                need(json.loads(self.docker('inspect', self.fixture['id']).stdout)[0]['State']['ExitCode'] == 137)
-            self.end_fixture()
+                        stale_checkpoint('EXPIRY',role,stale)
+                        self.eventually(lambda: self.sql(db, "SELECT lease_until<clock_timestamp() FROM " + table + " WHERE event_id='" + event + "';"), lambda value: value == 't', seconds=STALE_LEASE_WAIT_SECONDS)
+                        stale_checkpoint('PEER_CLAIM',role,stale)
+                        self.change('start', (pair[0],))
+                        def peer_marked():
+                            return self.sql(db, f"SELECT {marked} IS NOT NULL AND EXISTS(SELECT 1 FROM ci_saga_lease_audit WHERE token IS NOT NULL AND token<>'{original_token}'::uuid) FROM {table} WHERE event_id='{event}';")
+                        self.eventually(peer_marked, lambda value: value == 't', seconds=STALE_PEER_WAIT_SECONDS)
+                        stable = self.sql(db, f"SELECT json_build_array(event_id,payload_hash,{marked},attempts) FROM {table} WHERE event_id='{event}';")
+                        history = self.sql(db, 'SELECT coalesce(json_agg(json_build_array(token,attempts,marked) ORDER BY ordinal),\'[]\'::json) FROM ci_saga_lease_audit;')
+                        stale_checkpoint('RELEASE_CUSTODY',role,stale)
+                        self.release_fixture()
+                        stale_checkpoint('ACK_WITNESS',role,stale)
+                        witness = self.eventually(lambda: self.read_boundary('.ack-attempted'), seconds=STALE_RELEASE_WAIT_SECONDS)
+                        need(witness == marker)
+                        stale_checkpoint('SNAPSHOT_STABLE',role,stale)
+                        need(self.sql(db, f"SELECT json_build_array(event_id,payload_hash,{marked},attempts) FROM {table} WHERE event_id='{event}';") == stable)
+                        stale_checkpoint('AUDIT_STABLE',role,stale)
+                        need(self.sql(db, 'SELECT coalesce(json_agg(json_build_array(token,attempts,marked) ORDER BY ordinal),\'[]\'::json) FROM ci_saga_lease_audit;') == history)
+                if not stale:
+                    self.inventory()
+                    need(json.loads(self.docker('inspect', self.fixture['id']).stdout)[0]['State']['Running'])
+                    self.docker('kill', self.fixture['id'])
+                    need(json.loads(self.docker('inspect', self.fixture['id']).stdout)[0]['State']['ExitCode'] == 137)
+                self.end_fixture()
+            finally:
+                stale_checkpoint('RESTORE',role,stale)
+                if isolate_ledger:
+                    actions = []
+                    if audit_attempted:
+                        actions.append(lambda: self.sql(db, 'DROP TRIGGER IF EXISTS ci_saga_lease_observe ON ' + table + '; DROP FUNCTION IF EXISTS ci_saga_lease_observe(); DROP TABLE IF EXISTS ci_saga_lease_audit;'))
+                    actions.extend((self.end_fixture, lambda: self.change('start', pair)))
+                    self._boundary_restore(actions, sys.exc_info()[1])
+                else:
+                    if audit_attempted:
+                        self.sql(db, 'DROP TRIGGER IF EXISTS ci_saga_lease_observe ON ' + table + '; DROP FUNCTION IF EXISTS ci_saga_lease_observe(); DROP TABLE IF EXISTS ci_saga_lease_audit;')
+                    self.end_fixture()
+                    self.change('start', pair)
+        except BaseException as error:
+            primary = error
+            raise
         finally:
-            stale_checkpoint('RESTORE',role,stale)
-            if audit_attempted:
-                self.sql(db, 'DROP TRIGGER IF EXISTS ci_saga_lease_observe ON ' + table + '; DROP FUNCTION IF EXISTS ci_saga_lease_observe(); DROP TABLE IF EXISTS ci_saga_lease_audit;')
-            self.end_fixture()
-            self.change('start', pair)
+            if restore_ledger:
+                self._boundary_restore((lambda: self.change('start', ('ledger-a',)), lambda: self.change('start', ('ledger-b',))), primary)
         stale_checkpoint('TERMINAL',role,stale)
         need(self.terminal(pid, owner)['status'] == 'COMPLETED')
         stale_checkpoint('FINANCIAL_RECONCILE',role,stale)
