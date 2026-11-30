@@ -32,11 +32,17 @@ public final class ManagedBankingService {
                 principal.email(),principal.phoneNumber(),bearer,principal.emailVerified());
         byte[] bytes=new byte[32];random.nextBytes(bytes);
         String opaque=Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
-        var result=store.inRequest(request->{
-            var admission=request.admitExchange(token);
-            var facts=observations.observe(admission.binding(),admission.startedAt());
-            return request.exchange(admission,facts,AuthService.digest(opaque));
-        });
+        com.arman.bank.authservice.domain.ManagedBankingAccess.Decision result;
+        try {
+            result=store.inRequest(request->{
+                var admission=request.admitExchange(token);
+                var facts=observations.observe(admission.binding(),admission.startedAt());
+                return request.exchange(admission,facts,AuthService.digest(opaque));
+            });
+        } catch(LoginProof.Failure rejected) {
+            if(rejected.error()==LoginProof.Error.CONFLICT)deny();
+            throw rejected;
+        }
         if(result.deniedCommitted())deny();
         return new Session(opaque,result.expiresAt());
     }

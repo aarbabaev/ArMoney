@@ -1,0 +1,14 @@
+# Disposable login-email proof only. Root supplies fresh isolated resources,
+# pinned images and private Sandbox-only Auth settings after custody validation.
+# Never combine this overlay with the user's persistent banking stack.
+services:
+  auth-service:
+    env_file:
+      - ${LOGIN_EMAIL_ACCEPTANCE_AUTH_ENV:?Supply private disposable login-email Auth configuration}
+    networks: [production-acceptance, login-email-egress]
+networks:
+  # Only actual Auth Main may reach Mailtrap; all other proof peers stay internal.
+  # This enables outbound networking, not a destination-level firewall policy.
+  login-email-egress:
+    driver: bridge
+    internal: false

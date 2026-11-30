@@ -1,0 +1,12 @@
+# Add to an already configured managed-banking stack; disabled by default.
+services:
+  auth-service:
+    environment:
+      AUTH_LOGIN_NOTIFICATIONS_ENABLED: ${AUTH_LOGIN_NOTIFICATIONS_ENABLED:-false}
+      MAILTRAP_MODE: ${MAILTRAP_MODE:-sandbox}
+      MAILTRAP_SMTP_HOST: ${MAILTRAP_SMTP_HOST:-sandbox.smtp.mailtrap.io}
+      MAILTRAP_SMTP_PORT: ${MAILTRAP_SMTP_PORT:-2525}
+      MAILTRAP_SMTP_USERNAME: ${MAILTRAP_SMTP_USERNAME:-}
+      MAILTRAP_SMTP_PASSWORD: ${MAILTRAP_SMTP_PASSWORD:-}
+      MAILTRAP_FROM_EMAIL: ${MAILTRAP_FROM_EMAIL:-}
+      MAILTRAP_FROM_NAME: ${MAILTRAP_FROM_NAME:-ArMoney}
