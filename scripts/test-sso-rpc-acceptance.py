@@ -29,7 +29,7 @@ class PackagedOwnedClosureTests(unittest.TestCase):
         adapter=R.PackagedAdapter.__new__(R.PackagedAdapter);adapter.runner=Mock();adapter.runner.data={'images':{'SSO':image}};adapter.runner.project='owned';adapter.runner.closure_bindings={};adapter.runner.cid.return_value=cid
         adapter.closure_inspect=lambda kind,identifier,end:actor if kind=='container' else net
         def stop(*args):actor['State'].update(Running=False,Pid=0,ExitCode=143);net['Containers']={}
-        adapter.mutate=Mock(side_effect=stop);adapter.remote=Mock(return_value={'refused':True})
+        adapter.mutate=Mock(side_effect=stop);adapter.remote=Mock(return_value={'result':'REFUSED'})
         return adapter,actor,net
     def test_live_admission_repeat_stop_and_only_owned_saved_numeric_probe(self):
         adapter,actor,net=self.fixture();adapter.stop(5);adapter.stop(5)
@@ -50,6 +50,25 @@ class PackagedOwnedClosureTests(unittest.TestCase):
         adapter,actor,net=self.fixture();actor['State'].update(Running=False,Pid=0)
         with self.assertRaises(Exception):adapter.stop(5)
         adapter.mutate.assert_not_called()
+    def test_same_probe_result_categories_never_weaken_refused_only_and_have_no_private_fields(self):
+        for result in ('CONNECTED','TIMEOUT','HOST_UNREACHABLE','NETWORK_UNREACHABLE','OTHER','PRIVATE_CANARY',None):
+            adapter,actor,net=self.fixture();adapter.stop(5);adapter.remote.return_value={'result':result}
+            with self.assertRaises(R.Refused):adapter.stopped(5)
+            self.assertEqual('SOCKET_RESULT',adapter.substep);adapter.remote.assert_called_once()
+            safe=R.closed_packaged_failure({'packaged_substep':adapter.substep,'packaged_socket_result':adapter.socket_result,'raw':'PRIVATE_CANARY'})
+            self.assertNotIn('PRIVATE',repr(safe))
+            if result in ('CONNECTED','TIMEOUT','HOST_UNREACHABLE','NETWORK_UNREACHABLE','OTHER'):self.assertEqual(result,safe['packaged_socket_result'])
+    def test_remote_commandfailure_identity_and_closed_metadata_survive(self):
+        adapter,actor,net=self.fixture();adapter.stop(5);original=R.CommandFailure(7);original.metadata['stderr_category']='packaged_socket_timeout';adapter.remote.side_effect=original
+        with self.assertRaises(R.CommandFailure) as caught:adapter.stopped(5)
+        self.assertIs(original,caught.exception);self.assertEqual('REMOTE_ADMISSION',adapter.substep);self.assertEqual('TIMEOUT',adapter.socket_result)
+        self.assertEqual(7,R.closed_runtime_failure(original)['exit_code']);self.assertEqual('packaged_socket_timeout',R.closed_runtime_failure(original)['stderr_category'])
+    def test_failed_new_admission_cannot_reuse_previous_socket_result(self):
+        adapter,actor,net=self.fixture();adapter.stop(5);adapter.stopped(5);self.assertEqual('REFUSED',adapter.socket_result)
+        net['Internal']=False
+        with self.assertRaises(Exception):adapter.stopped(5)
+        self.assertIsNone(adapter.socket_result)
+
     def test_cached_binding_is_immutable_and_new_stopped_actor_cannot_adopt_old_ip(self):
         adapter,actor,net=self.fixture();adapter.stop(5)
         binding=adapter.runner.closure_bindings['a'*64]
@@ -67,11 +86,17 @@ class PackagedOwnedClosureTests(unittest.TestCase):
         node=next(n for n in ast.parse(R.PACKAGED_REMOTE).body if isinstance(n,ast.FunctionDef) and n.name=='stopped_socket')
         def need(value):
             if not value:raise ValueError('rejected')
-        scope={'socket':socket,'ipaddress':ipaddress,'errno':errno,'time':time,'need':need};exec(compile(ast.Module(body=[node],type_ignores=[]),'<stopped_socket>','exec'),scope)
+        scope={'socket':socket,'ipaddress':ipaddress,'errno':errno,'time':time,'need':need,'sys':__import__('sys')};mapping=next(n for n in ast.parse(R.PACKAGED_REMOTE).body if isinstance(n,ast.FunctionDef) and n.name=='stopped_socket_result');exec(compile(ast.Module(body=[mapping,node],type_ignores=[]),'<stopped_socket>','exec'),scope)
+        for bad in (True,'PRIVATE_CANARY',999999):self.assertEqual('OTHER',scope['stopped_socket_result'](bad))
         for result in (0,errno.ECONNREFUSED,errno.ETIMEDOUT,errno.EHOSTUNREACH,errno.ENETUNREACH):
             connection=Mock();connection.connect_ex.return_value=result
-            with patch.object(socket,'socket',return_value=connection):self.assertEqual({'refused':result==errno.ECONNREFUSED},scope['stopped_socket']('172.22.0.5',time.monotonic()+2))
+            with patch.object(socket,'socket',return_value=connection):self.assertEqual({'result':scope['stopped_socket_result'](result)},scope['stopped_socket']('172.22.0.5',time.monotonic()+2))
             connection.connect_ex.assert_called_once_with(('172.22.0.5',9090));connection.close.assert_called_once()
+        for error in (socket.gaierror('PRIVATE_CANARY'),socket.timeout('PRIVATE_CANARY'),OSError('PRIVATE_CANARY')):
+            connection=Mock();connection.connect_ex.side_effect=error
+            with patch.object(socket,'socket',return_value=connection),contextlib.redirect_stderr(io.StringIO()) as stream:
+                with self.assertRaises(type(error)) as caught:scope['stopped_socket']('172.22.0.5',time.monotonic()+2)
+            self.assertIs(error,caught.exception);self.assertNotIn('PRIVATE',stream.getvalue());connection.connect_ex.assert_called_once();connection.close.assert_called_once()
         for address in ('sso-service','127.0.0.1:9090','172.22.0.5?x','::1'):
             with patch.object(socket,'socket') as create:
                 with self.assertRaises(Exception):scope['stopped_socket'](address,time.monotonic()+2)

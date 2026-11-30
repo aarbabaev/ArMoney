@@ -574,12 +574,13 @@ def closed_historical_clock(value):
     return out
 
 
-PACKAGED_SUBSTEPS=frozenset(('DATABASES','BASELINE_STOP','BASELINE_REMOVE','TOOLS_START','TOOLS_FILES','TOOLS_INJECT','PEER_STOP','PEER_REMOVE','PEER_START','PEER_INJECT','PEER_RELEASE','PEER_READY','SSO_STOP','SSO_REMOVE','SSO_START','SSO_INJECT','SSO_RELEASE','SSO_READY','CLOSED_STOP','CLOSED_STATE','CLOSED_SOCKET','PACKAGED_STOP','PACKAGED_REMOVE','PACKAGED_ABSENCE','FINAL_IMAGE','RECEIPT_BUDGET'))
+PACKAGED_SUBSTEPS=frozenset(('DATABASES','BASELINE_STOP','BASELINE_REMOVE','TOOLS_START','TOOLS_FILES','TOOLS_INJECT','PEER_STOP','PEER_REMOVE','PEER_START','PEER_INJECT','PEER_RELEASE','PEER_READY','SSO_STOP','SSO_REMOVE','SSO_START','SSO_INJECT','SSO_RELEASE','SSO_READY','CLOSED_STOP','CLOSED_STATE','CLOSED_SOCKET','PACKAGED_STOP','PACKAGED_REMOVE','PACKAGED_ABSENCE','FINAL_IMAGE','RECEIPT_BUDGET','REMOTE_ADMISSION','SOCKET_RESULT'))
 def closed_packaged_failure(value):
     if type(value) is not dict:return {}
     out={}
     if type(value.get('packaged_substep')) is str and value['packaged_substep'] in PACKAGED_SUBSTEPS:out['packaged_substep']=value['packaged_substep']
     if value.get('packaged_snapshot_timing') in ('before_adapter_close','during_adapter_close_failure','after_adapter_close_failure'):out['packaged_snapshot_timing']=value['packaged_snapshot_timing']
+    if type(value.get('packaged_socket_result')) is str and value['packaged_socket_result'] in ('REFUSED','CONNECTED','TIMEOUT','HOST_UNREACHABLE','NETWORK_UNREACHABLE','OTHER'):out['packaged_socket_result']=value['packaged_socket_result']
     if value.get('packaged_close_failed') is True:out['packaged_close_failed']=True
     if type(value.get('packaged_close_substep')) is str and value['packaged_close_substep'] in PACKAGED_SUBSTEPS:out['packaged_close_substep']=value['packaged_close_substep']
     states=closed_dependency_states(value.get('packaged_states'),PACKAGED_SERVICES)
@@ -743,11 +744,21 @@ def need(value):
  if not value:raise ValueError('packaged_hook_rejected')
 def load(name,file):
  s=importlib.util.spec_from_file_location(name,'/run/armoney-rpc/'+file);m=importlib.util.module_from_spec(s);s.loader.exec_module(m);return m
+def stopped_socket_result(code):
+ if type(code) is not int:return 'OTHER'
+ return {0:'CONNECTED',errno.ECONNREFUSED:'REFUSED',errno.ETIMEDOUT:'TIMEOUT',errno.EHOSTUNREACH:'HOST_UNREACHABLE',errno.ENETUNREACH:'NETWORK_UNREACHABLE'}.get(code,'OTHER')
+
 def stopped_socket(address,deadline):
  need(type(address) is str and str(ipaddress.IPv4Address(address))==address)
  remaining=deadline-time.monotonic();need(remaining>0)
  s=socket.socket(socket.AF_INET,socket.SOCK_STREAM);s.settimeout(min(1,remaining))
- try:return {'refused':s.connect_ex((address,9090))==errno.ECONNREFUSED}
+ try:return {'result':stopped_socket_result(s.connect_ex((address,9090)))}
+ except socket.gaierror:
+  sys.stderr.write('ARMONEY_PACKAGED_SOCKET=NAME_RESOLUTION\n');raise
+ except socket.timeout:
+  sys.stderr.write('ARMONEY_PACKAGED_SOCKET=TIMEOUT\n');raise
+ except OSError:
+  sys.stderr.write('ARMONEY_PACKAGED_SOCKET=OTHER\n');raise
  finally:s.close()
 
 def closed_socket(deadline):
@@ -1604,6 +1615,7 @@ class PackagedAdapter:
                 states.update(closed_dependency_states({role:{'state':state.get('Status'),'exit_code':state.get('ExitCode'),'oom_killed':state.get('OOMKilled')}},PACKAGED_SERVICES))
             except Exception:pass
         facts['packaged_states']=states
+        if getattr(self,'socket_result',None) in ('REFUSED','CONNECTED','TIMEOUT','HOST_UNREACHABLE','NETWORK_UNREACHABLE','OTHER'):facts['packaged_socket_result']=self.socket_result
         return closed_packaged_failure(facts)
 
     def setup(self):
@@ -1730,6 +1742,7 @@ class PackagedAdapter:
         return binding
 
     def stop(self,timeout):
+        self.socket_result=None
         end=time.monotonic()+timeout;self.stop_deadline=end
         identifier=self.runner.cid('sso-service',deadline=end)
         row=self.closure_actor(identifier,end)
@@ -1743,15 +1756,24 @@ class PackagedAdapter:
         self.mutate(['stop','--timeout',str(max(1,min(20,int(remaining)-1))),'sso-service'],remaining)
 
     def stopped(self,timeout):
+        self.socket_result=None
         require(hasattr(self,'stop_deadline'))
         end=min(self.stop_deadline,time.monotonic()+timeout)
         require(self.stopped_id is not None and self.runner.cid('sso-service',deadline=end)==self.stopped_id)
         self.substep='CLOSED_STATE'
         binding=self.stopped_closure_binding(self.stopped_id,end)
-        self.substep='CLOSED_SOCKET'
+        self.substep='REMOTE_ADMISSION';self.socket_result=None
         remaining=end-time.monotonic();require(remaining>0)
-        result=self.remote('stopped_socket',remaining,cleanup=True,closure_ip=binding['address'],closure_deadline=end)
-        require(type(result) is dict and set(result)=={'refused'} and result['refused'] is True)
+        try:result=self.remote('stopped_socket',remaining,cleanup=True,closure_ip=binding['address'],closure_deadline=end)
+        except CommandFailure as error:
+            category=error.metadata.get('stderr_category')
+            if category=='packaged_socket_timeout':self.socket_result='TIMEOUT'
+            elif category in ('packaged_socket_name_resolution','packaged_socket_other'):self.socket_result='OTHER'
+            raise
+        self.substep='SOCKET_RESULT'
+        require(type(result) is dict and set(result)=={'result'} and type(result['result']) is str and result['result'] in ('REFUSED','CONNECTED','TIMEOUT','HOST_UNREACHABLE','NETWORK_UNREACHABLE','OTHER'))
+        self.socket_result=result['result']
+        require(self.socket_result=='REFUSED')
         return {'process_exited':True,'rpc_closed':True}
 
     def start(self,mode,timeout):
