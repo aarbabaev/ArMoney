@@ -17,6 +17,7 @@ import shlex
 import subprocess
 import sys
 import time
+import threading
 import unittest
 import uuid
 import zipfile
@@ -48,6 +49,31 @@ KAFKA_SETUP_STEPS = frozenset(('PREPARE_CREDENTIALS', 'CREATE_NODES', 'INVENTORY
                                'FORMAT_NODE', 'START_QUORUM', 'INIT_TOPICS', 'WAIT_ISR'))
 
 
+LOAD_STEPS=frozenset(('AUDIT_ABSENT','CREATE_PAIRS','STOP_BROKERS','ADMIT_PENDING','UNIQUE_IDS','KILL_HANDLERS','RESTORE_BROKERS','WAIT_GROUPS','FINISH_PAYMENTS','CATCH_UP','ASSERT_PAYMENTS','RESTORE_HANDLERS'))
+INVENTORY_CLAUSES=frozenset(('RESOURCE_LIST','BANK_ROW','BANK_LABELS','BANK_NAME','BANK_IMAGE','BANK_USER','BANK_MOUNTS','BANK_CAPABILITIES','BANK_IDENTITY','BANK_VOLUMES','BANK_NETWORK','NETWORK_ONEOFF','KAFKA_ROW','KAFKA_VOLUMES','KAFKA_NETWORK','COMPLETE_GRAPH'))
+DIAGNOSTIC_ROLES=frozenset((*APPS,*DBS,*FIXTURES,*K.NODES,'curl-client','fault-helper'))
+DIAGNOSTIC_FUNCTIONS=frozenset(('need','concurrent_recovery_load','admit','finish','inventory','inventory_once','bank_row','fault_row','change','http','sql','expect','group_members','terminal','assert_payment','eventually','scenario_pair','make_owner'))
+_DIAGNOSTIC=threading.local()
+def load_step(step):
+    _DIAGNOSTIC.step=step if step in LOAD_STEPS else 'UNKNOWN'
+    _DIAGNOSTIC.clause='NONE';_DIAGNOSTIC.role='NONE'
+def inventory_clause(clause,role=None):
+    _DIAGNOSTIC.clause=clause if clause in INVENTORY_CLAUSES else 'UNKNOWN'
+    _DIAGNOSTIC.role=role if role in DIAGNOSTIC_ROLES else 'NONE'
+def load_diagnostic(error):
+    value=getattr(error,'load_context',{})
+    if type(value) is not dict or set(value)!={'substep','inventory_clause','service_role'} or not all(type(v) is str for v in value.values()):value={}
+    step=value.get('substep','UNKNOWN');clause=value.get('inventory_clause','NONE');role=value.get('service_role','NONE')
+    frames=[];tb=error.__traceback__
+    while tb is not None:
+        code=tb.tb_frame.f_code
+        if code.co_filename==__file__ and code.co_name in DIAGNOSTIC_FUNCTIONS and 0<tb.tb_lineno<=100000:
+            frames.append({'function':code.co_name,'line':tb.tb_lineno})
+        tb=tb.tb_next
+    return {'substep':step if step in LOAD_STEPS else 'UNKNOWN','inventory_clause':clause if clause in INVENTORY_CLAUSES else 'NONE',
+            'service_role':role if role in DIAGNOSTIC_ROLES else 'NONE','trace':frames[-6:]}
+
+
 class Failed(Exception):
     pass
 
@@ -65,6 +91,7 @@ def closed_failure(error):
               'timeout_category': 'COMMAND_TIMEOUT' if category == 'SUBPROCESS_TIMEOUT' else 'UNKNOWN',
               'errors': [], 'format_stage': 'UNKNOWN', 'format_reason': 'UNCLASSIFIED',
               'storage_tool_category': 'UNKNOWN'}
+    record['saga_diagnostic']=load_diagnostic(error)
     if not isinstance(error, K.Failed):
         return record
     # Never publish exception prose. Only a complete known formatter shape may
@@ -132,7 +159,9 @@ def execute_suite(smoke, suite):
 
 def need(ok):
     if not ok:
-        raise Failed('Saga acceptance guard failed; private details withheld')
+        error=Failed('Saga acceptance guard failed; private details withheld')
+        error.load_context={'substep':getattr(_DIAGNOSTIC,'step','UNKNOWN'),'inventory_clause':getattr(_DIAGNOSTIC,'clause','NONE'),'service_role':getattr(_DIAGNOSTIC,'role','NONE')}
+        raise error
 
 
 def strict_json(raw):
@@ -296,8 +325,10 @@ class SagaSmoke:
                 self.docker('network', 'ls', '-q', '--no-trunc', '--filter', selector).stdout.split())
 
     def bank_row(self, row):
+        inventory_clause('BANK_ROW',row.get('Config',{}).get('Labels',{}).get('com.docker.compose.service'))
         labels = row['Config'].get('Labels') or {}
         service = labels.get('com.docker.compose.service')
+        inventory_clause('BANK_LABELS',service)
         need(labels.get('com.docker.compose.project') == self.project and labels.get('io.armoney.saga-fixture') == self.token)
         need(labels.get('com.docker.compose.project.config_files') == str(self.compose_path))
         oneoff = labels.get('com.docker.compose.oneoff', '').lower() == 'true'
@@ -305,6 +336,7 @@ class SagaSmoke:
             need(row['Name'].lstrip('/') == self.project + '-fault-helper' and row['Id'] == self.fault_id)
             self.fault_row(row)
             return service, row['Id'], True
+        inventory_clause('BANK_NAME',service)
         need((service in APPS + DBS + FIXTURES and not oneoff and row['Name'].lstrip('/') == self.project + '-' + service + '-1')
              or (service == 'curl-client' and oneoff and re.fullmatch(re.escape(self.project) + '-probe-[a-f0-9]{32}', row['Name'].lstrip('/')) is not None))
         h = row['HostConfig']
@@ -314,9 +346,12 @@ class SagaSmoke:
         expected_networks = {self.project + '_bank'} | ({self.kafka.project + '_kafka'} if service in BRIDGES + FIXTURES else set())
         need(set(row['NetworkSettings']['Networks']) == expected_networks)
         role = 'postgres' if service in DBS else 'payment' if service.startswith('payment-') else 'ledger' if service.startswith('ledger-') else 'user' if service == 'user-service' else 'wallet' if service == 'wallet-service' else 'curl'
+        inventory_clause('BANK_IMAGE',service)
         need(row['Image'] == self.marker['images'][role])
+        inventory_clause('BANK_USER',service)
         if service in APPS + FIXTURES:
             need(row['Config']['User'] == '1000:1000')
+        inventory_clause('BANK_MOUNTS',service)
         persistent = [m for m in row['Mounts'] if m['Type'] != 'tmpfs']
         if service in DBS:
             need(len(persistent) == 1 and persistent[0]['Type'] == 'volume' and persistent[0]['Name'] == self.project + '_' + service
@@ -340,6 +375,7 @@ class SagaSmoke:
                 need(values.get('CI') == 'true' and values.get('ARMONEY_SAGA_ACCEPTANCE_ISOLATED') == 'true')
         else:
             need(not persistent and not h.get('CapAdd'))
+        inventory_clause('BANK_IDENTITY',service)
         if not oneoff and service in self.known:
             need(self.known[service] == row['Id'])
         return service, row['Id'], oneoff
@@ -428,6 +464,7 @@ class SagaSmoke:
                     raise
 
     def inventory_once(self, complete=True):
+        inventory_clause('RESOURCE_LIST')
         bank_ids, volumes, networks = self.resources()
         services = {}
         bridges = set()
@@ -439,19 +476,23 @@ class SagaSmoke:
                 services[service] = identity
                 if service in BRIDGES + FIXTURES:
                     bridges.add(identity)
+        inventory_clause('BANK_VOLUMES')
         need(set(volumes) <= {self.project + '_' + s for s in DBS} and len(networks) <= 1)
         for name in volumes:
+            inventory_clause('BANK_VOLUMES')
             row = json.loads(self.docker('volume', 'inspect', name).stdout)[0]
             labels = row.get('Labels') or {}
             need(labels.get('com.docker.compose.project') == self.project and labels.get('com.docker.compose.volume') in DBS
                  and row['Driver'] == 'local' and not row.get('Options'))
         for net in networks:
+            inventory_clause('BANK_NETWORK')
             row = json.loads(self.docker('network', 'inspect', net).stdout)[0]
             for extra in set(row.get('Containers') or {}) - set(bank_ids):
                 probe = json.loads(self.docker('inspect', extra).stdout)[0]
                 _, identity, oneoff = self.bank_row(probe)
                 need(oneoff)
                 bank_ids.append(identity)
+            inventory_clause('BANK_NETWORK')
             need(row['Name'] == self.project + '_bank' and row['Internal'] and row['Driver'] == 'bridge'
                  and row.get('Labels', {}).get('com.docker.compose.project') == self.project
                  and set(row.get('Containers') or {}) <= set(bank_ids))
@@ -460,20 +501,25 @@ class SagaSmoke:
         nodes = {}
         for cid in kafka_ids:
             row = json.loads(self.docker('inspect', cid).stdout)[0]
+            inventory_clause('KAFKA_ROW',row.get('Config',{}).get('Labels',{}).get('com.docker.compose.service'))
             service, identity, oneoff = K.check_container(row, self.kafka.project, ROOT, self.kafka.secrets, self.kafka.known)
             if not oneoff:
                 nodes[service] = identity
+        inventory_clause('KAFKA_VOLUMES')
         expected = {self.kafka.project + '_' + n + '-data' for n in K.NODES}
         need(set(kafka_volumes) == expected and len(kafka_networks) == 1 and set(nodes) == set(K.NODES))
         for name in kafka_volumes:
             row = json.loads(self.docker('volume', 'inspect', name).stdout)[0]
             need(row.get('Labels', {}).get('com.docker.compose.project') == self.kafka.project and row['Driver'] == 'local' and not row.get('Options'))
+        inventory_clause('KAFKA_NETWORK')
         net = json.loads(self.docker('network', 'inspect', kafka_networks[0]).stdout)[0]
         need(net['Name'] == self.kafka.project + '_kafka' and net['Internal'] and net['Driver'] == 'bridge'
              and net.get('Labels', {}).get('com.docker.compose.project') == self.kafka.project
              and set(net.get('Containers') or {}) <= set(kafka_ids) | bridges)
         if complete:
+            inventory_clause('COMPLETE_GRAPH')
             need(set(services) == set(APPS + DBS) | ({self.fixture['service']} if self.fixture else set()) and len(volumes) == len(DBS) and len(networks) == 1)
+        inventory_clause('UNKNOWN')
         return bank_ids, volumes, networks, services
 
     def kafka_probe(self, principal, *command, input=None, check=True):
@@ -1029,14 +1075,18 @@ CREATE TRIGGER ci_saga_lease_observe AFTER UPDATE ON {table} FOR EACH ROW EXECUT
 
     def concurrent_recovery_load(self):
         self.report['phase'] = 'CONCURRENT_RECOVERY_LOAD'
+        load_step('AUDIT_ABSENT')
         for database in ('payment-db', 'ledger-db'):
             need(self.sql(database, "SELECT to_regclass('public.ci_saga_lease_audit') IS NULL AND to_regprocedure('public.ci_saga_lease_observe()') IS NULL;") == 't')
+        load_step('CREATE_PAIRS')
         commands = []
         for index in range(4):
             owner, command = self.scenario_pair('+9715600000' + str(10 + index * 2), '+9715600000' + str(11 + index * 2))
             commands += [(owner, command, uuid.uuid4().hex, n % 2) for n in range(8)]
+        load_step('STOP_BROKERS')
         self.change('stop', ('kafka-broker-1', 'kafka-broker-2', 'kafka-broker-3'))
         def admit(item):
+            load_step('ADMIT_PENDING')
             owner, command, key, endpoint = item
             started = time.monotonic()
             payment, seconds = self.submit(owner, command, key, 'payment-a' if endpoint == 0 else 'payment-b')
@@ -1045,22 +1095,29 @@ CREATE TRIGGER ci_saga_lease_observe AFTER UPDATE ON {table} FOR EACH ROW EXECUT
         try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
                 accepted = list(pool.map(admit, commands))
+            load_step('UNIQUE_IDS')
             need(len({p[1] for p in accepted}) == len(commands))
+            load_step('KILL_HANDLERS')
             self.change('kill', ('payment-a', 'ledger-a'))
         finally:
+            load_step('RESTORE_BROKERS')
             self.change('start', ('kafka-broker-1', 'kafka-broker-2', 'kafka-broker-3'))
         restored = time.monotonic()
         try:
+            load_step('WAIT_GROUPS')
             for group in ('ledger-transfer-v1', 'payment-ledger-result-v1'):
                 self.eventually(lambda: self.group_members(group), lambda count: count == 1)
             def finish(item):
+                load_step('FINISH_PAYMENTS')
                 owner, pid, started, admission = item
                 need(self.terminal(pid, owner)['status'] == 'COMPLETED')
                 return admission, time.monotonic() - started
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
                 times = list(pool.map(finish, accepted))
+            load_step('CATCH_UP')
             self.caught_up('ledger-transfer-v1')
             self.caught_up('payment-ledger-result-v1')
+            load_step('ASSERT_PAYMENTS')
             for _, pid, _, _ in accepted:
                 self.assert_payment(pid, 'COMPLETED')
             self.report['measurements']['concurrent_backlog'] = {'samples': len(times), 'admission_concurrency': 8,
@@ -1070,6 +1127,7 @@ CREATE TRIGGER ci_saga_lease_observe AFTER UPDATE ON {table} FOR EACH ROW EXECUT
                 'load_model': '32_unique_payments_4_owners_broker_outage_then_one_surviving_handler_per_group'}
             self.report['full_boundary_matrix']['multi-instance-load-and-recovery'] = 'PASS'
         finally:
+            load_step('RESTORE_HANDLERS')
             self.change('start', ('payment-a', 'ledger-a'))
 
 

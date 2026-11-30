@@ -94,6 +94,37 @@ class Entrypoint(unittest.TestCase):
         self.assertIn('need(not interrupted and returncode == 0', BODY)
 
 
+class ConcurrentDiagnostics(unittest.TestCase):
+    def test_actual_exception_retains_thread_local_clause_after_other_worker_changes(self):
+        import concurrent.futures,threading
+        barrier=threading.Barrier(2)
+        def fail(role,clause):
+            SAGA.load_step('ADMIT_PENDING');SAGA.inventory_clause(clause,role);barrier.wait()
+            try:SAGA.need(False)
+            except SAGA.Failed as error:return error
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            a=pool.submit(fail,'payment-a','BANK_IMAGE');b=pool.submit(fail,'ledger-b','BANK_MOUNTS')
+            errors=[a.result(),b.result()]
+        SAGA.load_step('RESTORE_HANDLERS');SAGA.inventory_clause('COMPLETE_GRAPH')
+        for error,role,clause in zip(errors,('payment-a','ledger-b'),('BANK_IMAGE','BANK_MOUNTS')):
+            value=SAGA.closed_failure(error)['saga_diagnostic']
+            self.assertEqual(value['substep'],'ADMIT_PENDING');self.assertEqual(value['inventory_clause'],clause);self.assertEqual(value['service_role'],role)
+            self.assertLessEqual(len(value['trace']),6)
+    def test_private_canary_and_unknown_diagnostic_fields_never_publish(self):
+        error=SAGA.Failed('private-token-phone-body')
+        error.load_context={'substep':'private-token-phone-body','inventory_clause':'private-token-phone-body','service_role':'private-token-phone-body','body':'private-token-phone-body'}
+        value=SAGA.closed_failure(error)['saga_diagnostic']
+        self.assertEqual(value,{'substep':'UNKNOWN','inventory_clause':'NONE','service_role':'NONE','trace':[]})
+        self.assertNotIn('private-token',json.dumps(SAGA.closed_failure(error)))
+    def test_real_guard_trace_has_only_six_static_function_line_frames(self):
+        SAGA.load_step('ASSERT_PAYMENTS');SAGA.inventory_clause('BANK_IMAGE','payment-a')
+        try:SAGA.need(False)
+        except SAGA.Failed as error:value=SAGA.closed_failure(error)['saga_diagnostic']
+        self.assertTrue(value['trace'])
+        for frame in value['trace']:
+            self.assertEqual(set(frame),{'function','line'});self.assertIn(frame['function'],SAGA.DIAGNOSTIC_FUNCTIONS);self.assertIs(type(frame['line']),int)
+
+
 class SetupDiagnostics(unittest.TestCase):
     def smoke(self):
         smoke = SAGA.SagaSmoke.__new__(SAGA.SagaSmoke)
