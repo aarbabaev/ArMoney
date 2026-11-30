@@ -145,6 +145,39 @@ class HistoricalLogTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == 'posix', 'private POSIX fixture custody is required')
 class ManifestTests(unittest.TestCase):
+    def test_actual_generated_packaged_manifest_roundtrip_and_exact_cohort_negatives(self):
+        spec=importlib.util.spec_from_file_location('packaged_roundtrip_generator',ROOT/'sso-service/provider/rpc-acceptance/generate-fixture.py')
+        generator=importlib.util.module_from_spec(spec);spec.loader.exec_module(generator)
+        receipt={'version':1,'source_revision':'c'*40,'source_archive_sha256':'b'*64,'roles':{role:{'id':'sha256:'+'a'*64,'source_sha256':'b'*64} for role in generator.BUILT}}
+        output=generator.material(receipt,packaged_tls=True);manifest=generator.strict(output['manifest.json'])
+        with tempfile.TemporaryDirectory() as directory,patch.object(R.subprocess,'Popen') as process:
+            root=Path(directory);root.chmod(0o700)
+            for entries in [*manifest['inject'].values(),*manifest['packaged_tls_modes'].values()]:
+                for source in entries.values():output.setdefault(source,b'public synthetic fixture only')
+            for name,body in output.items():
+                path=root/name;path.write_bytes(body);path.chmod(0o600)
+            self.assertEqual(R.parse_manifest(root/'manifest.json'),manifest)
+            original=generator.environment(output['controller.env']);targets=json.loads(original['AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_TARGETS'])
+            variants=[targets[:1],targets+targets[:1],list(reversed(targets)),[targets[0],dict(targets[1],email='unknown@fixture.test')],[dict(targets[0],extra=True),targets[1]]]
+            for value in variants:
+                changed=dict(original,AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_TARGETS=json.dumps(value))
+                (root/'controller.env').write_bytes(generator.B.env_bytes(changed))
+                with self.assertRaises(R.Refused):R.parse_manifest(root/'manifest.json')
+            (root/'controller.env').write_bytes(output['controller.env'])
+            changed=dict(original,AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_ENABLED='false')
+            (root/'controller.env').write_bytes(generator.B.env_bytes(changed))
+            with self.assertRaises(R.Refused):R.parse_manifest(root/'manifest.json')
+            (root/'controller.env').write_bytes(output['controller.env'])
+            migration=generator.environment(output['controller-migration.env']);migration['AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_ENABLED']='true'
+            (root/'controller-migration.env').write_bytes(generator.B.env_bytes(migration))
+            with self.assertRaises(R.Refused):R.parse_manifest(root/'manifest.json')
+            (root/'controller-migration.env').write_bytes(output['controller-migration.env'])
+            wrong=dict(manifest);wrong.pop('packaged_tls_modes');wrong.pop('packaged_victim')
+            wrong['inject']=dict(manifest['inject']);wrong['inject']['tools']=dict(manifest['inject']['tools']);wrong['inject']['tools'].pop('packaged-victim.json')
+            (root/'manifest.json').write_text(json.dumps(wrong))
+            with self.assertRaises(R.Refused):R.parse_manifest(root/'manifest.json')
+            process.assert_not_called()
+
     def test_generated_historical_manifest_refuses_fake_peer_or_managed_authority(self):
         spec=importlib.util.spec_from_file_location('historical_fixture_generator',ROOT/'sso-service/provider/rpc-acceptance/generate-fixture.py')
         generator=importlib.util.module_from_spec(spec);spec.loader.exec_module(generator)
@@ -222,7 +255,9 @@ class ManifestTests(unittest.TestCase):
         victim=dict(baseline,username='+971501234569',email='victim@fixture.test')
         write('packaged-victim.json',json.dumps(victim).encode())
         original='AUTH_PRODUCTION_ACCEPTANCE_USERNAME='+baseline['username']+'\nAUTH_PRODUCTION_ACCEPTANCE_EMAIL='+baseline['email']+'\nDB_URL=synthetic-owning-db\n'
-        write('controller.env',original.encode());data['environments']['CONTROLLER']='controller.env'
+        cohort='AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_ENABLED=true\nAUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_TARGETS='+json.dumps([{'username':baseline['username'],'email':baseline['email']},{'username':victim['username'],'email':victim['email']}],separators=(',',':'))+'\n'
+        write('controller.env',(original+cohort).encode());data['environments']['CONTROLLER']='controller.env'
+        data['environments']['CONTROLLER_MIGRATION']=write('controller-migration.env',b'AUTH_PRODUCTION_ACCEPTANCE_MIGRATION_ENABLED=true\n')
         write('controller-packaged.env',original.replace(baseline['username'],victim['username']).replace(baseline['email'],victim['email']).encode())
         data['packaged_victim']={'configuration':'packaged-victim.json','controller_environment':'controller-packaged.env'}
         data['inject']['tools']['packaged-victim.json']='packaged-victim.json'

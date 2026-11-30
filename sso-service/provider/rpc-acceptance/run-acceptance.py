@@ -374,6 +374,9 @@ def parse_manifest(path):
         for key in ('SSO_TO_AUTH_NOTICE_CANDIDATE_KEY','AUTH_TO_SSO_NOTICE_CONTACT_KEY'):
             require(type(auth.get(key)) is str and re.fullmatch('[!-~]{32,256}',auth[key]) and auth[key]==provider.get(key))
         require(auth['SSO_TO_AUTH_NOTICE_CANDIDATE_KEY']!=auth['AUTH_TO_SSO_NOTICE_CONTACT_KEY'])
+    if 'packaged_tls_modes' not in data:
+        raw=(directory/data['environments']['CONTROLLER']).read_text(encoding='ascii')
+        require(not any(line.partition('=')[0] in {'AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_ENABLED','AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_TARGETS'} for line in raw.splitlines()))
     if 'packaged_tls_modes' in data:
         victim=data['packaged_victim']
         require(type(victim) is dict and set(victim)=={'configuration','controller_environment'})
@@ -390,7 +393,17 @@ def parse_manifest(path):
                 values[key]=value[1:-1] if value.startswith("'") and value.endswith("'") else value
             return values
         original=environment(data['environments']['CONTROLLER']);changed=environment(victim['controller_environment'])
-        require(set(original)==set(changed) and {key for key in original if original[key]!=changed[key]}=={'AUTH_PRODUCTION_ACCEPTANCE_USERNAME','AUTH_PRODUCTION_ACCEPTANCE_EMAIL'})
+        cohort_keys={'AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_ENABLED','AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_TARGETS'}
+        require(original.get('AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_ENABLED')=='true')
+        declared=json.loads(original.get('AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_TARGETS','null'),object_pairs_hook=pairs)
+        require(declared==[{'username':acceptance.get('username'),'email':acceptance.get('email')},
+            {'username':target.get('username'),'email':target.get('email')}])
+        require(original.get('AUTH_PRODUCTION_ACCEPTANCE_USERNAME')==acceptance.get('username')
+            and original.get('AUTH_PRODUCTION_ACCEPTANCE_EMAIL')==acceptance.get('email'))
+        expected={key:value for key,value in original.items() if key not in cohort_keys}
+        expected.update(AUTH_PRODUCTION_ACCEPTANCE_USERNAME=target['username'],AUTH_PRODUCTION_ACCEPTANCE_EMAIL=target['email'])
+        require(changed==expected)
+        require(not cohort_keys.intersection(environment(data['environments']['CONTROLLER_MIGRATION'])))
         require(changed['AUTH_PRODUCTION_ACCEPTANCE_USERNAME']==target['username'] and changed['AUTH_PRODUCTION_ACCEPTANCE_EMAIL']==target['email'])
         modes=data['packaged_tls_modes']
         require(type(modes) is dict and set(modes)=={'TRUSTED','MISSING_CLIENT_CERT','UNTRUSTED_CLIENT_CERT','WRONG_HOSTNAME'})
