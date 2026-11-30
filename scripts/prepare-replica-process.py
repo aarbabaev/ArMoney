@@ -135,7 +135,7 @@ def private_failure(error):
     if globals().get('private_render_reason') is not None:result['reason']=private_render_reason
     return result
 
-RUNTIME_STEPS=('COMPOSE','CONTAINER_IDENTITY','RESOURCE_IDENTITY','ROW_IMAGE','ROW_CAPABILITIES','ROW_NETWORK','ROW_ALIASES','ROW_USER','ROW_ENVIRONMENT','ROW_COMMAND','ROW_MOUNTS','ROW_BINDS','ROW_TMPFS','RESOURCE_GRAPH','FIXTURE_IMAGE_VOLUMES','TOOL_ADMIT','TOOL_START','TOOL_EXIT','CLEANUP_INVENTORY','CLEANUP_CONTAINERS','CLEANUP_RESOURCES')
+RUNTIME_STEPS=('MANAGED_READINESS','COMPOSE','CONTAINER_IDENTITY','RESOURCE_IDENTITY','ROW_IMAGE','ROW_CAPABILITIES','ROW_NETWORK','ROW_ALIASES','ROW_USER','ROW_ENVIRONMENT','ROW_COMMAND','ROW_MOUNTS','ROW_BINDS','ROW_TMPFS','RESOURCE_GRAPH','FIXTURE_IMAGE_VOLUMES','TOOL_ADMIT','TOOL_START','TOOL_EXIT','CLEANUP_INVENTORY','CLEANUP_CONTAINERS','CLEANUP_RESOURCES')
 MANAGED_SUBPHASES=('historical','provision','sso_ready','managed_sender','probe','enroll_sender','managed_recipient','enroll_recipient','migration_delivery','migration','seal')
 managed_readiness_role=None
 managed_subphase=None
@@ -559,7 +559,9 @@ class OwnedRuntime:
     def cleanup(self):
         runtime_checkpoint('CLEANUP_INVENTORY')
         self.inventory(shape=False)
-        union=set(docker('ps','-aq','--filter','label='+LABEL+'='+self.nonce).split())
+        enumerated=docker('ps','-aq','--no-trunc','--filter','label='+LABEL+'='+self.nonce).split()
+        need(all(re.fullmatch('[a-f0-9]{64}',identity) is not None for identity in enumerated) and len(enumerated)==len(set(enumerated)))
+        union=set(enumerated)
         need(union==set(self.ids.values())|set(self.jobs))
         for identity,name in list(self.jobs.items()):
             row=json.loads(docker('inspect',identity))[0]
@@ -957,6 +959,7 @@ def managed_ready(runtime,probe,role,environment,mounts):
     script=script.replace('except Exception:pass',"except Exception as failure:\n  last_exception=type(failure).__name__ if type(failure).__name__ in ('HTTPError','URLError','TimeoutError','ConnectionError','OSError') else 'OTHER'\n  last_status=failure.code if isinstance(failure,urllib.error.HTTPError) else None")
     script=script.replace('except OSError:',"except OSError as failure:\n  last_exception=type(failure).__name__ if type(failure).__name__ in ('TimeoutError','ConnectionRefusedError','OSError') else 'OTHER'\n ")
     script=prefix+script
+    runtime_checkpoint('MANAGED_READINESS',role)
     try:
         tool(runtime,probe,('python3','-B','-c',script),mounts,environment=environment,timeout=170)
     except BaseException as error:
@@ -970,6 +973,7 @@ def managed_ready(runtime,probe,role,environment,mounts):
             need(status in ('created','running','paused','restarting','removing','exited','dead') and type(code) is int and -2147483648<=code<=2147483647 and type(state.get('OOMKilled')) is bool)
             error.proof_readiness_state={'available':True,'status':status,'exit_code':code,'oom_killed':state['OOMKilled']}
         except BaseException:pass
+        runtime_checkpoint('MANAGED_READINESS',role)
         raise
     managed_readiness_role=None
 

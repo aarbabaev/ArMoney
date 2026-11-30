@@ -18,6 +18,37 @@ spec=importlib.util.spec_from_file_location('replica_builder',ROOT/'scripts/prep
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 
 class ReplicaBuilder(unittest.TestCase):
+    def test_cleanup_requires_full_ids_and_exact_owned_actor_set_before_removal(self):
+        for enumerated,accepted in ((['a'*64],True),(['a'*12],False),([],False),(['a'*64,'b'*64],False),(['a'*64,'a'*64],False)):
+            runtime=m.OwnedRuntime.__new__(m.OwnedRuntime);runtime.project='synthetic';runtime.nonce='owned'
+            runtime.ids={'auth-service':'a'*64};runtime.jobs={};runtime.volumes={};runtime.networks={}
+            runtime.inventory=lambda shape=False:None;removed=[]
+            def docker(*args):
+                if args[:2]==('ps','-aq'):
+                    self.assertIn('--no-trunc',args);return ' '.join(enumerated)
+                if args[0]=='rm':removed.append(args[-1]);return ''
+                if args[1]=='ls':return ''
+                raise AssertionError('Unexpected fixture operation')
+            with self.subTest(lengths=[len(v) for v in enumerated]),patch.object(m,'docker',side_effect=docker,create=True):
+                if accepted:runtime.cleanup();self.assertEqual(removed,['a'*64])
+                else:
+                    with self.assertRaises(RuntimeError):runtime.cleanup()
+                    self.assertEqual(removed,[])
+    def test_managed_readiness_replaces_stale_row_checkpoint_after_state_inventory(self):
+        m.runtime_checkpoint('ROW_TMPFS','redis-quota')
+        def inventory():m.runtime_checkpoint('RESOURCE_IDENTITY')
+        runtime=SimpleNamespace(nonce='owned',ids={'production-controller':'a'*64},inventory=inventory)
+        primary=RuntimeError('PRIVATE_CANARY')
+        row={'Id':'a'*64,'Config':{'Labels':{m.LABEL:'owned','com.docker.compose.service':'production-controller'}},'State':{'Status':'exited','ExitCode':1,'OOMKilled':False}}
+        def failed_tool(*args,**kwargs):
+            m.runtime_checkpoint('TOOL_EXIT');raise primary
+        with patch.object(m,'tool',side_effect=failed_tool),patch.object(m,'docker',return_value=json.dumps([row]),create=True):
+            with self.assertRaises(RuntimeError) as caught:m.managed_ready(runtime,'probe','production-controller','private-env',[])
+        self.assertIs(caught.exception,primary)
+        detail=m.runtime_failure(primary)
+        self.assertEqual(detail['step'],'MANAGED_READINESS');self.assertEqual(detail['service'],'production-controller')
+        self.assertEqual(detail['readiness_role_state']['exit_code'],1);self.assertNotIn('PRIVATE',json.dumps(detail))
+
     def test_readiness_role_state_is_captured_without_replacing_primary_failure(self):
         for unavailable in (False,True):
             runtime=SimpleNamespace(nonce='owned',ids={'auth-service':'a'*64},inventory=lambda:None)
