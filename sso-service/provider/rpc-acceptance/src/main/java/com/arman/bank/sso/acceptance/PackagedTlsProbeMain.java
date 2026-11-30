@@ -11,6 +11,29 @@ import java.util.*;
 /** Actual JSSE handshake against the packaged listener; no configurable destinations. */
 public final class PackagedTlsProbeMain {
     enum Mode { TRUSTED, MISSING_CLIENT_CERT, UNTRUSTED_CLIENT_CERT, WRONG_HOSTNAME }
+    enum Stage { LOAD, CONTEXT, CONNECT, HANDSHAKE, ASSERTION }
+    enum FailureClass { ILLEGAL_ARGUMENT, FILE_MISSING, FILE_ACCESS, SECURITY, SSL_HANDSHAKE, SSL, CONNECT, TIMEOUT, DNS, IO, OTHER }
+    static FailureClass failureClass(Exception failure) {
+        if(failure instanceof java.nio.file.NoSuchFileException)return FailureClass.FILE_MISSING;
+        if(failure instanceof java.nio.file.AccessDeniedException)return FailureClass.FILE_ACCESS;
+        if(failure instanceof SSLHandshakeException)return FailureClass.SSL_HANDSHAKE;
+        if(failure instanceof SSLException)return FailureClass.SSL;
+        if(failure instanceof java.net.SocketTimeoutException)return FailureClass.TIMEOUT;
+        if(failure instanceof java.net.ConnectException)return FailureClass.CONNECT;
+        if(failure instanceof java.net.UnknownHostException)return FailureClass.DNS;
+        if(failure instanceof java.security.GeneralSecurityException)return FailureClass.SECURITY;
+        if(failure instanceof IllegalArgumentException)return FailureClass.ILLEGAL_ARGUMENT;
+        if(failure instanceof java.io.IOException)return FailureClass.IO;
+        return FailureClass.OTHER;
+    }
+    static final class ProbeFailure extends RuntimeException {
+        final Stage stage;final FailureClass kind;
+        ProbeFailure(Stage stage,Exception failure){super("Packaged TLS not verified",null,false,false);this.stage=stage;this.kind=failureClass(failure);}
+    }
+    static String failureReceipt(Mode mode,Stage stage,FailureClass kind){
+        Objects.requireNonNull(stage);Objects.requireNonNull(kind);
+        return "{\"phase\":\"packaged_tls\",\"mode\":\""+(mode==null?"UNKNOWN":mode.name())+"\",\"status\":\"not_verified\",\"stage\":\""+stage.name()+"\",\"failure_class\":\""+kind.name()+"\"}";
+    }
     record Settings(Mode mode, String trustPassword, String keyPassword) {
         @Override public String toString() { return "PackagedTlsSettings[REDACTED]"; }
     }
@@ -89,33 +112,39 @@ public final class PackagedTlsProbeMain {
         return parameters;
     }
     static String probe(Settings settings) throws Exception {
-        SSLContext context = context(settings); // Configuration failures never count as rejection.
-        try (var connected = new Socket()) {
-            connected.connect(new InetSocketAddress("sso-service", 9090), 4000);
-            String hostname = settings.mode() == Mode.WRONG_HOSTNAME ? "fixture.invalid" : "sso-service";
-            try (var socket = (SSLSocket) context.getSocketFactory().createSocket(connected, hostname, 9090, true)) {
-                socket.setSoTimeout(4000); socket.setSSLParameters(parameters(settings.mode()));
-                try { socket.startHandshake(); }
-                catch (SSLHandshakeException rejected) {
-                    require(settings.mode() != Mode.TRUSTED); return "rejected";
+        Stage stage=Stage.CONTEXT;
+        try {
+            SSLContext context=context(settings); // Configuration failures never count as rejection.
+            stage=Stage.CONNECT;
+            try(var connected=new Socket()){
+                connected.connect(new InetSocketAddress("sso-service",9090),4000);
+                String hostname=settings.mode()==Mode.WRONG_HOSTNAME?"fixture.invalid":"sso-service";
+                try(var socket=(SSLSocket)context.getSocketFactory().createSocket(connected,hostname,9090,true)){
+                    socket.setSoTimeout(4000);socket.setSSLParameters(parameters(settings.mode()));stage=Stage.HANDSHAKE;
+                    try{socket.startHandshake();}
+                    catch(SSLHandshakeException rejected){
+                        if(settings.mode()==Mode.TRUSTED)throw new ProbeFailure(stage,rejected);
+                        return "rejected";
+                    }
+                    stage=Stage.ASSERTION;
+                    require(settings.mode()==Mode.TRUSTED&&socket.getApplicationProtocol().equals("h2"));
+                    return "accepted";
                 }
-                require(settings.mode() == Mode.TRUSTED && socket.getApplicationProtocol().equals("h2"));
-                return "accepted";
             }
-        }
+        }catch(ProbeFailure safe){throw safe;}
+        catch(Exception failure){throw new ProbeFailure(stage,failure);}
     }
     static String receipt(Mode mode, String status) {
         require(status.equals(mode == Mode.TRUSTED ? "accepted" : "rejected"));
         return "{\"phase\":\"packaged_tls\",\"mode\":\"" + mode.name() + "\",\"status\":\"" + status + "\"}";
     }
     public static void main(String[] args) {
-        int result = 1;
-        try {
-            Settings settings = load(args, System.getenv());
-            System.out.println(receipt(settings.mode(), probe(settings))); result = 0;
-        } catch (Exception unavailable) {
-            System.out.println("{\"phase\":\"packaged_tls\",\"status\":\"not_verified\"}");
-        }
+        int result=1;Settings settings=null;Stage stage=Stage.LOAD;
+        try{
+            settings=load(args,System.getenv());String outcome=probe(settings);stage=Stage.ASSERTION;
+            System.out.println(receipt(settings.mode(),outcome));result=0;
+        }catch(ProbeFailure safe){System.out.println(failureReceipt(settings==null?null:settings.mode(),safe.stage,safe.kind));}
+        catch(Exception unavailable){System.out.println(failureReceipt(settings==null?null:settings.mode(),stage,failureClass(unavailable)));}
         System.exit(result);
     }
 }

@@ -258,6 +258,23 @@ class PackagedFixedReadinessTests(unittest.TestCase):
         with patch.object(urllib.request,'build_opener',return_value=opener):self.assertFalse(function(time.monotonic()+5))
         opener.open.assert_called_once();self.assertLessEqual(opener.open.call_args.kwargs['timeout'],3)
 
+class PackagedTlsFailureDiagnosticsTests(unittest.TestCase):
+    def failure(self):return {'phase':'packaged_tls','mode':'TRUSTED','status':'not_verified','stage':'CONTEXT','failure_class':'FILE_MISSING'}
+    def test_nonzero_wait_reads_only_closed_failure_and_still_rejects(self):
+        adapter=R.PackagedAdapter.__new__(R.PackagedAdapter);adapter.deadline=R.time.monotonic()+30;adapter.runner=Mock();adapter.runner.compose=['docker','compose'];adapter.runner.data={'packaged_tls_modes':{'TRUSTED':{}}};adapter.runner.cid.return_value='a'*64;adapter.mutate=Mock()
+        adapter.runner.call.side_effect=[b'1',json.dumps(self.failure()).encode()]
+        with self.assertRaises(R.Refused):adapter.tls('TRUSTED',10)
+        self.assertEqual('TLS_WAIT',adapter.substep);self.assertEqual(1,adapter.tls_exit_code);self.assertEqual('FILE_MISSING',adapter.tls_failure['failure_class'])
+        self.assertEqual(2,adapter.runner.call.call_count);self.assertEqual(['docker','logs','a'*64],adapter.runner.call.call_args_list[-1].args[0])
+    def test_failure_schema_unknown_duplicate_private_mode_mismatch_never_retained(self):
+        good=self.failure();self.assertIsNotNone(R.parse_tls_failure(json.dumps(good).encode(),'TRUSTED'))
+        for bad in (dict(good,mode='WRONG_HOSTNAME'),dict(good,stage='PRIVATE_CANARY'),dict(good,failure_class='PRIVATE_CANARY'),dict(good,extra='PRIVATE_CANARY'),dict(good,status='accepted')):
+            self.assertIsNone(R.parse_tls_failure(json.dumps(bad).encode(),'TRUSTED'))
+        self.assertIsNone(R.parse_tls_failure(b' '*513,'TRUSTED'))
+        raw=json.dumps(good).replace('"stage": "CONTEXT"','"stage":"CONTEXT","stage":"LOAD"').encode();self.assertIsNone(R.parse_tls_failure(raw,'TRUSTED'))
+        load=dict(good,mode='UNKNOWN',stage='LOAD');self.assertIsNotNone(R.parse_tls_failure(json.dumps(load).encode(),'TRUSTED'))
+        self.assertNotIn('PRIVATE',repr(R.closed_packaged_failure({'packaged_tls_mode':'TRUSTED','packaged_tls_failure':{'mode':'TRUSTED','stage':'PRIVATE_CANARY','failure_class':'IO'}})))
+
 class PackagedPeerAttemptDiagnosticsTests(unittest.TestCase):
     def test_original_restart_deadline_retains_last_attempt_then_resets_on_next_success(self):
         clock=[0.0];failure=R.CommandFailure(7);failure.metadata.update(packaged_peer_http_status=401,stderr_category='unclassified')

@@ -574,7 +574,7 @@ def closed_historical_clock(value):
     return out
 
 
-PACKAGED_SUBSTEPS=frozenset(('DATABASES','BASELINE_STOP','BASELINE_REMOVE','TOOLS_START','TOOLS_FILES','TOOLS_INJECT','PEER_STOP','PEER_REMOVE','PEER_START','PEER_INJECT','PEER_RELEASE','PEER_READY','SSO_STOP','SSO_REMOVE','SSO_START','SSO_INJECT','SSO_RELEASE','SSO_READY','CLOSED_STOP','CLOSED_STATE','CLOSED_SOCKET','PACKAGED_STOP','PACKAGED_REMOVE','PACKAGED_ABSENCE','FINAL_IMAGE','RECEIPT_BUDGET','REMOTE_ADMISSION','SOCKET_RESULT','TERMINAL_SEAL'))
+PACKAGED_SUBSTEPS=frozenset(('DATABASES','BASELINE_STOP','BASELINE_REMOVE','TOOLS_START','TOOLS_FILES','TOOLS_INJECT','PEER_STOP','PEER_REMOVE','PEER_START','PEER_INJECT','PEER_RELEASE','PEER_READY','SSO_STOP','SSO_REMOVE','SSO_START','SSO_INJECT','SSO_RELEASE','SSO_READY','CLOSED_STOP','CLOSED_STATE','CLOSED_SOCKET','PACKAGED_STOP','PACKAGED_REMOVE','PACKAGED_ABSENCE','FINAL_IMAGE','RECEIPT_BUDGET','REMOTE_ADMISSION','SOCKET_RESULT','TERMINAL_SEAL','TLS_STOP','TLS_REMOVE','TLS_START','TLS_INJECT','TLS_RELEASE','TLS_WAIT','TLS_RECEIPT'))
 PACKAGED_TRACE_FUNCTIONS=frozenset(('execute_packaged','__init__','budget','mutate','remote','setup','restart_peer','augment_enabled_without_network','stop','stopped','start','observe','tls','typed_observation','capture_genuine_session','observe_captured_session','realm_session_policy','wait_quiescent','remove','close','seal_terminal','terminal_handoff','terminal_fingerprint','daemon_identity','closure_inspect','closure_actor','closure_network','live_closure_binding','stopped_closure_binding','cid','call','require','inject','inject_bytes','release','manual_guard','verify_source'))
 def packaged_trace(error):
     frames=[];trace=error.__traceback__
@@ -600,6 +600,30 @@ def peer_http_status(buffers):
     return int(matches[0]) if len(matches)==1 else None
 
 
+PACKAGED_TLS_MODES=('TRUSTED','MISSING_CLIENT_CERT','UNTRUSTED_CLIENT_CERT','WRONG_HOSTNAME')
+PACKAGED_TLS_STAGES=('LOAD','CONTEXT','CONNECT','HANDSHAKE','ASSERTION')
+PACKAGED_TLS_CLASSES=('ILLEGAL_ARGUMENT','FILE_MISSING','FILE_ACCESS','SECURITY','SSL_HANDSHAKE','SSL','CONNECT','TIMEOUT','DNS','IO','OTHER')
+def closed_tls_failure(value,requested):
+    if type(requested) is not str or requested not in PACKAGED_TLS_MODES:return None
+    if type(value) is not dict or set(value)!={'mode','stage','failure_class'}:return None
+    if any(type(value[key]) is not str for key in value):return None
+    if value['stage'] not in PACKAGED_TLS_STAGES or value['failure_class'] not in PACKAGED_TLS_CLASSES:return None
+    if value['mode']!=requested and not(value['mode']=='UNKNOWN' and value['stage']=='LOAD'):return None
+    return dict(value)
+
+def parse_tls_failure(raw,requested):
+    if type(raw) is not bytes or len(raw)>512:return None
+    def unique(items):
+        value={}
+        for key,item in items:
+            if key in value:raise ValueError('Duplicate diagnostic field')
+            value[key]=item
+        return value
+    try:value=json.loads(raw,object_pairs_hook=unique)
+    except (ValueError,Refused):return None
+    if type(value) is not dict or set(value)!={'phase','mode','status','stage','failure_class'} or value['phase']!='packaged_tls' or value['status']!='not_verified':return None
+    return closed_tls_failure({key:value[key] for key in ('mode','stage','failure_class')},requested)
+
 def closed_packaged_failure(value):
     if type(value) is not dict:return {}
     out={}
@@ -618,6 +642,12 @@ def closed_packaged_failure(value):
         if 'http_status' in converted:converted['packaged_peer_http_status']=converted.pop('http_status')
         safe=packaged_command_facts(converted)
         if safe:out['peer_last_attempt']=safe
+    mode=value.get('packaged_tls_mode')
+    if type(mode) is str and mode in PACKAGED_TLS_MODES:
+        out['packaged_tls_mode']=mode
+        failure=closed_tls_failure(value.get('packaged_tls_failure'),mode)
+        if failure is not None:out['packaged_tls_failure']=failure
+    if type(value.get('packaged_tls_exit_code')) is int and 0<=value['packaged_tls_exit_code']<=255:out['packaged_tls_exit_code']=value['packaged_tls_exit_code']
     states=closed_dependency_states(value.get('packaged_states'),PACKAGED_SERVICES)
     if states:out['packaged_states']=states
     return out
@@ -1664,6 +1694,9 @@ class PackagedAdapter:
                 states.update(closed_dependency_states({role:{'state':state.get('Status'),'exit_code':state.get('ExitCode'),'oom_killed':state.get('OOMKilled')}},PACKAGED_SERVICES))
             except Exception:pass
         facts['packaged_states']=states
+        if hasattr(self,'tls_mode'):facts['packaged_tls_mode']=self.tls_mode
+        if getattr(self,'tls_exit_code',None) is not None:facts['packaged_tls_exit_code']=self.tls_exit_code
+        if getattr(self,'tls_failure',None) is not None:facts['packaged_tls_failure']=self.tls_failure
         if hasattr(self,'peer_deadline_exhausted'):facts['peer_deadline_exhausted']=self.peer_deadline_exhausted
         if getattr(self,'peer_last_attempt',None):facts['peer_last_attempt']=dict(self.peer_last_attempt)
         if getattr(self,'socket_result',None) in ('REFUSED','CONNECTED','TIMEOUT','HOST_UNREACHABLE','NETWORK_UNREACHABLE','WOULD_BLOCK','OTHER'):facts['packaged_socket_result']=self.socket_result
@@ -1953,13 +1986,28 @@ class PackagedAdapter:
 
     def tls(self,mode,timeout):
         require(mode in self.runner.data['packaged_tls_modes'])
+        self.tls_mode=mode;self.tls_exit_code=None;self.tls_failure=None
         end=time.monotonic()+self.budget(timeout)
+        self.substep='TLS_STOP'
         self.mutate(['--profile','packaged','stop','--timeout','1','packaged-tls'],max(.001,end-time.monotonic()))
+        self.substep='TLS_REMOVE'
         self.mutate(['--profile','packaged','rm','-f','packaged-tls'],max(.001,end-time.monotonic()))
+        self.substep='TLS_START'
         self.mutate(['--profile','packaged','up','--no-build','--no-deps','-d','packaged-tls'],max(.001,end-time.monotonic()))
-        self.runner.inject('packaged-tls',self.runner.data['packaged_tls_modes'][mode]);self.runner.release('packaged-tls')
+        self.substep='TLS_INJECT';self.runner.inject('packaged-tls',self.runner.data['packaged_tls_modes'][mode])
+        self.substep='TLS_RELEASE';self.runner.release('packaged-tls')
         identity=self.runner.cid('packaged-tls')
-        require(self.runner.call(['docker','wait',identity],timeout=max(.001,end-time.monotonic())).strip()==b'0')
+        self.substep='TLS_WAIT'
+        exited=self.runner.call(['docker','wait',identity],timeout=max(.001,end-time.monotonic())).strip()
+        if re.fullmatch(rb'(?:0|[1-9][0-9]{0,2})',exited) and int(exited)<=255:self.tls_exit_code=int(exited)
+        if exited!=b'0':
+            try:
+                self.substep='TLS_RECEIPT'
+                raw=self.runner.call(['docker','logs',identity],timeout=max(.001,end-time.monotonic()))
+                self.tls_failure=parse_tls_failure(raw,mode)
+            except Exception:pass
+            self.substep='TLS_WAIT';require(False)
+        self.substep='TLS_RECEIPT'
         raw=self.runner.call(['docker','logs',identity],timeout=max(.001,end-time.monotonic()))
         require(len(raw)<=512);result=json.loads(raw)
         require(result=={'phase':'packaged_tls','mode':mode,'status':'accepted' if mode=='TRUSTED' else 'rejected'})
