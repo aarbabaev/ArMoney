@@ -19,7 +19,8 @@ jobs:
   impact:
     if: github.actor == 'aarbabaev' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, linux, x64, armoney-local]
-    timeout-minutes: 5
+    # Retain a bounded watchdog while allowing ephemeral-runner setup time.
+    timeout-minutes: 10
     outputs:
       dispatcher: ${{ steps.select.outputs.dispatcher }}
       build: ${{ steps.select.outputs.build }}

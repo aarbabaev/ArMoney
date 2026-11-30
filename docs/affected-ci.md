@@ -7,6 +7,11 @@ checks still require a working Docker CLI and Compose plugin; a disabled desktop
 integration shim is not a Linux Compose environment. The step has a five-minute
 bound and does not replace Gradle, database or runtime acceptance.
 
+The impact job has a ten-minute total watchdog for ephemeral-runner setup and
+selection checks. It runs the same mandatory checks; a failed, cancelled or
+expired impact result still blocks every dependent component guard. This bound
+does not extend test deadlines or the backend job budget.
+
 Pull requests select checks from the complete merge-base-to-head Git diff. The
 selector verifies the checked-out head and handles deletions and both sides of
 renames. Missing history or unknown paths select the full suite; invalid head
