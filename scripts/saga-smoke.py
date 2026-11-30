@@ -52,9 +52,22 @@ KAFKA_SETUP_STEPS = frozenset(('PREPARE_CREDENTIALS', 'CREATE_NODES', 'INVENTORY
 LOAD_STEPS=frozenset(('AUDIT_ABSENT','CREATE_PAIRS','STOP_BROKERS','ADMIT_PENDING','UNIQUE_IDS','KILL_HANDLERS','RESTORE_BROKERS','WAIT_GROUPS','FINISH_PAYMENTS','CATCH_UP','ASSERT_PAYMENTS','RESTORE_HANDLERS'))
 INVENTORY_CLAUSES=frozenset(('RESOURCE_LIST','BANK_ROW','BANK_LABELS','BANK_NAME','BANK_IMAGE','BANK_USER','BANK_MOUNTS','BANK_CAPABILITIES','BANK_IDENTITY','BANK_VOLUMES','BANK_NETWORK','NETWORK_ONEOFF','KAFKA_ROW','KAFKA_VOLUMES','KAFKA_NETWORK','COMPLETE_GRAPH'))
 DIAGNOSTIC_ROLES=frozenset((*APPS,*DBS,*FIXTURES,*K.NODES,'curl-client','fault-helper'))
-DIAGNOSTIC_FUNCTIONS=frozenset(('need','concurrent_recovery_load','admit','finish','inventory','inventory_once','bank_row','fault_row','change','http','sql','expect','group_members','terminal','assert_payment','eventually','scenario_pair','make_owner'))
+DIAGNOSTIC_FUNCTIONS=frozenset(('need','concurrent_recovery_load','admit','finish','inventory','inventory_once','bank_row','fault_row','change','http','sql','expect','group_members','terminal','assert_payment','eventually','scenario_pair','make_owner','boundary_case','begin_fixture','end_fixture','read_boundary','release_fixture','fixture_command','drain','caught_up','group_offsets','peer_marked'))
 _DIAGNOSTIC=threading.local()
+STALE_STEPS=frozenset(('SETUP','DRAIN','ADMISSION','MARKER','SNAPSHOT','OFFSET','EXPIRY','PEER_CLAIM','RELEASE_CUSTODY','ACK_WITNESS','SNAPSHOT_STABLE','AUDIT_STABLE','RESTORE','TERMINAL','FINANCIAL_RECONCILE'))
+RETRY_CATEGORIES=frozenset(('NONE','SAGA_GUARD','KAFKA_GUARD','PREDICATE_NOT_MET'))
+def stale_checkpoint(step,role,enabled=True):
+    _DIAGNOSTIC.stale_context={'substep':step,'assertion_category':step,'service_role':role} if enabled else None
+    _DIAGNOSTIC.last_retry_category='NONE'
+def stale_diagnostic(error):
+    value=getattr(error,'stale_context',None)
+    if type(value) is not dict or set(value)!={'substep','assertion_category','service_role','last_retry_category'}:return None
+    if not all(type(v) is str for v in value.values()):return None
+    if value['substep'] not in STALE_STEPS or value['assertion_category'] not in STALE_STEPS or value['service_role'] not in ('payment','ledger') or value['last_retry_category'] not in RETRY_CATEGORIES:return None
+    return dict(value)
+
 def load_step(step):
+    _DIAGNOSTIC.stale_context=None
     _DIAGNOSTIC.step=step if step in LOAD_STEPS else 'UNKNOWN'
     _DIAGNOSTIC.clause='NONE';_DIAGNOSTIC.role='NONE'
 def inventory_clause(clause,role=None):
@@ -92,6 +105,8 @@ def closed_failure(error):
               'errors': [], 'format_stage': 'UNKNOWN', 'format_reason': 'UNCLASSIFIED',
               'storage_tool_category': 'UNKNOWN'}
     record['saga_diagnostic']=load_diagnostic(error)
+    stale=stale_diagnostic(error)
+    if stale is not None:record['stale_diagnostic']=stale
     if not isinstance(error, K.Failed):
         return record
     # Never publish exception prose. Only a complete known formatter shape may
@@ -161,6 +176,8 @@ def need(ok):
     if not ok:
         error=Failed('Saga acceptance guard failed; private details withheld')
         error.load_context={'substep':getattr(_DIAGNOSTIC,'step','UNKNOWN'),'inventory_clause':getattr(_DIAGNOSTIC,'clause','NONE'),'service_role':getattr(_DIAGNOSTIC,'role','NONE')}
+        stale=getattr(_DIAGNOSTIC,'stale_context',None)
+        if type(stale) is dict:error.stale_context={**stale,'last_retry_category':getattr(_DIAGNOSTIC,'last_retry_category','NONE')}
         raise error
 
 
@@ -534,8 +551,9 @@ class SagaSmoke:
                 value = action()
                 if predicate(value):
                     return value
-            except (Failed, K.Failed):
-                pass
+                _DIAGNOSTIC.last_retry_category='PREDICATE_NOT_MET'
+            except (Failed, K.Failed) as retry_error:
+                _DIAGNOSTIC.last_retry_category='KAFKA_GUARD' if isinstance(retry_error,K.Failed) else 'SAGA_GUARD'
             need(time.monotonic() < deadline)
             time.sleep(1)
 
@@ -962,12 +980,15 @@ class SagaSmoke:
         self.report['full_boundary_matrix']['delayed-result-reconciliation'] = 'PASS'
 
     def boundary_case(self, role, phase, stale=False):
+        stale_checkpoint('SETUP',role,stale)
         need(role in MAINS and phase in ('consumed', 'published') and (not stale or phase == 'published'))
         self.report['phase'] = 'STALE_LEASE' if stale else 'BOUNDARY_' + role.upper() + '_' + phase.upper()
         index = (0 if role == 'ledger' else 2) + (0 if phase == 'consumed' else 1) + (4 if stale else 0)
         owner, command = self.scenario_pair('+9715600001' + f'{index * 2:02d}', '+9715600001' + f'{index * 2 + 1:02d}')
+        stale_checkpoint('DRAIN',role,stale)
         self.drain()
         pair = ('ledger-a', 'ledger-b') if role == 'ledger' else ('payment-a', 'payment-b')
+        stale_checkpoint('ADMISSION',role,stale)
         payment = None
         if role == 'payment':
             # Admit via the real HTTP server while no producer can obtain an ACK;
@@ -987,6 +1008,7 @@ class SagaSmoke:
             if payment is None:
                 payment, _ = self.submit(owner, command)
             pid = canonical(payment['id'])
+            stale_checkpoint('MARKER',role,stale)
             marker = self.eventually(self.read_boundary, seconds=100)
             db = 'ledger-db' if role == 'ledger' else 'payment-db'
             table = 'ledger_result_outbox' if role == 'ledger' else 'payment_message_outbox'
@@ -1005,12 +1027,14 @@ class SagaSmoke:
                 need(before['committed'] is None or before['committed'] <= marker['offset'])
             else:
                 condition = "payment_id='" + pid + "'" + (" AND message_type='PostTransfer'" if role == 'payment' else '')
+                stale_checkpoint('SNAPSHOT',role,stale)
                 snapshot = strict_json(self.sql(db, 'SELECT json_build_object(\'event\',event_id,\'hash\',payload_hash,\'token\',lease_token,\'marked\',' + marked + ',\'attempts\',attempts) FROM ' + table + ' WHERE ' + condition + ';'))
                 event = canonical(snapshot['event'])
                 original_token = canonical(snapshot['token'])
                 need(snapshot['hash'] == marker['hash'] and snapshot['marked'] is None)
                 group = 'payment-ledger-result-v1' if role == 'ledger' else 'ledger-transfer-v1'
                 key = marker['topic'] + ':' + str(marker['partition'])
+                stale_checkpoint('OFFSET',role,stale)
                 need(self.group_offsets(group)[key]['end'] > marker['offset'])
                 if stale:
                     # AFTER UPDATE copies observation metadata only. It neither
@@ -1021,17 +1045,23 @@ CREATE FUNCTION ci_saga_lease_observe() RETURNS trigger LANGUAGE plpgsql AS $$ B
 IF NEW.event_id='{event}'::uuid THEN INSERT INTO ci_saga_lease_audit(token,attempts,marked) VALUES(NEW.lease_token,NEW.attempts,NEW.{marked}); END IF;
 RETURN NEW; END; $$;
 CREATE TRIGGER ci_saga_lease_observe AFTER UPDATE ON {table} FOR EACH ROW EXECUTE FUNCTION ci_saga_lease_observe();""")
+                    stale_checkpoint('EXPIRY',role,stale)
                     self.eventually(lambda: self.sql(db, "SELECT lease_until<clock_timestamp() FROM " + table + " WHERE event_id='" + event + "';"), lambda value: value == 't', seconds=STALE_LEASE_WAIT_SECONDS)
+                    stale_checkpoint('PEER_CLAIM',role,stale)
                     self.change('start', (pair[0],))
                     def peer_marked():
                         return self.sql(db, f"SELECT {marked} IS NOT NULL AND EXISTS(SELECT 1 FROM ci_saga_lease_audit WHERE token IS NOT NULL AND token<>'{original_token}'::uuid) FROM {table} WHERE event_id='{event}';")
                     self.eventually(peer_marked, lambda value: value == 't', seconds=STALE_PEER_WAIT_SECONDS)
                     stable = self.sql(db, f"SELECT json_build_array(event_id,payload_hash,{marked},attempts) FROM {table} WHERE event_id='{event}';")
                     history = self.sql(db, 'SELECT coalesce(json_agg(json_build_array(token,attempts,marked) ORDER BY ordinal),\'[]\'::json) FROM ci_saga_lease_audit;')
+                    stale_checkpoint('RELEASE_CUSTODY',role,stale)
                     self.release_fixture()
+                    stale_checkpoint('ACK_WITNESS',role,stale)
                     witness = self.eventually(lambda: self.read_boundary('.ack-attempted'), seconds=STALE_RELEASE_WAIT_SECONDS)
                     need(witness == marker)
+                    stale_checkpoint('SNAPSHOT_STABLE',role,stale)
                     need(self.sql(db, f"SELECT json_build_array(event_id,payload_hash,{marked},attempts) FROM {table} WHERE event_id='{event}';") == stable)
+                    stale_checkpoint('AUDIT_STABLE',role,stale)
                     need(self.sql(db, 'SELECT coalesce(json_agg(json_build_array(token,attempts,marked) ORDER BY ordinal),\'[]\'::json) FROM ci_saga_lease_audit;') == history)
             if not stale:
                 self.inventory()
@@ -1040,11 +1070,14 @@ CREATE TRIGGER ci_saga_lease_observe AFTER UPDATE ON {table} FOR EACH ROW EXECUT
                 need(json.loads(self.docker('inspect', self.fixture['id']).stdout)[0]['State']['ExitCode'] == 137)
             self.end_fixture()
         finally:
+            stale_checkpoint('RESTORE',role,stale)
             if audit_attempted:
                 self.sql(db, 'DROP TRIGGER IF EXISTS ci_saga_lease_observe ON ' + table + '; DROP FUNCTION IF EXISTS ci_saga_lease_observe(); DROP TABLE IF EXISTS ci_saga_lease_audit;')
             self.end_fixture()
             self.change('start', pair)
+        stale_checkpoint('TERMINAL',role,stale)
         need(self.terminal(pid, owner)['status'] == 'COMPLETED')
+        stale_checkpoint('FINANCIAL_RECONCILE',role,stale)
         self.caught_up('ledger-transfer-v1')
         self.caught_up('payment-ledger-result-v1')
         self.assert_payment(pid, 'COMPLETED')

@@ -94,6 +94,37 @@ class Entrypoint(unittest.TestCase):
         self.assertIn('need(not interrupted and returncode == 0', BODY)
 
 
+class StaleDiagnostics(unittest.TestCase):
+    def test_actual_boundary_marker_failure_keeps_original_substep_after_restore(self):
+        smoke=SAGA.SagaSmoke.__new__(SAGA.SagaSmoke);smoke.report={};events=[]
+        smoke.scenario_pair=lambda *args:('synthetic-owner',{})
+        smoke.drain=lambda:None;smoke.change=lambda action,roles:events.append(action)
+        smoke.submit=lambda *args:({'id':'00000000-0000-0000-0000-000000000001','status':'PENDING'},0)
+        smoke.begin_fixture=lambda *args:None;smoke.end_fixture=lambda:events.append('end')
+        smoke.read_boundary=lambda:SAGA.need(False)
+        smoke.eventually=lambda action,**kw:action()
+        try:smoke.boundary_case('payment','published',stale=True)
+        except SAGA.Failed as error:report=SAGA.closed_failure(error)
+        else:self.fail('Expected original marker failure')
+        value=report['stale_diagnostic']
+        self.assertEqual(value,{'substep':'MARKER','assertion_category':'MARKER','service_role':'payment','last_retry_category':'NONE'})
+        self.assertIn('end',events);self.assertEqual(events[-1],'start')
+        self.assertIn('boundary_case',[v['function']for v in report['saga_diagnostic']['trace']])
+    def test_actual_expiry_retry_failure_class_is_closed_and_preserved(self):
+        for error,expected in ((SAGA.Failed('private-canary'),'SAGA_GUARD'),(SAGA.K.Failed('private-canary'),'KAFKA_GUARD')):
+            SAGA.stale_checkpoint('EXPIRY','payment')
+            smoke=SAGA.SagaSmoke.__new__(SAGA.SagaSmoke)
+            def action():raise error
+            with patch.object(SAGA.time,'monotonic',side_effect=[0,1]):
+                with self.assertRaises(SAGA.Failed)as caught:smoke.eventually(action,seconds=0)
+            value=SAGA.closed_failure(caught.exception)
+            self.assertEqual(value['stale_diagnostic']['last_retry_category'],expected);self.assertNotIn('private-canary',json.dumps(value))
+    def test_unknown_or_private_stale_context_is_not_published(self):
+        for changed in ({'substep':'private-canary'}, {'extra':'private-canary'}, {'last_retry_category':[]}, {'service_role':'private-canary'}):
+            error=SAGA.Failed('private-canary');error.stale_context={'substep':'EXPIRY','assertion_category':'EXPIRY','service_role':'payment','last_retry_category':'NONE',**changed}
+            self.assertNotIn('stale_diagnostic',SAGA.closed_failure(error));self.assertNotIn('private-canary',json.dumps(SAGA.closed_failure(error)))
+
+
 class ConcurrentDiagnostics(unittest.TestCase):
     def test_actual_exception_retains_thread_local_clause_after_other_worker_changes(self):
         import concurrent.futures,threading

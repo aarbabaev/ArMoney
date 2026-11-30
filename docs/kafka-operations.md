@@ -314,6 +314,13 @@ Capture bounded diagnostics without credentials or message bodies containing
 personal data. A failed or unrun case remains explicitly blocked. Deployment and
 runtime verification are separate from source completion.
 
+Saga stale-lease diagnostics record fixed substeps from setup through lease
+expiry, peer ownership, stale acknowledgment checks and final reconciliation.
+The original failure retains its substep through cleanup; bounded traces and
+closed retry categories exclude identifiers, payloads, SQL results and exception
+messages. These observations change no predicate, action, retry or time budget
+and do not establish a cause or successful recovery for a failed run.
+
 ## Assigned #32 persistence scope checkpoint (proposal, not implemented)
 
 The orchestrator's scope decision assigns #31 broker infrastructure, security and
