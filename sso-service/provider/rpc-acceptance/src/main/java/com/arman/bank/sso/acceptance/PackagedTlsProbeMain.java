@@ -111,26 +111,37 @@ public final class PackagedTlsProbeMain {
         parameters.setServerNames(List.of(new SNIHostName(mode == Mode.WRONG_HOSTNAME ? "fixture.invalid" : "sso-service")));
         return parameters;
     }
-    static String probe(Settings settings) throws Exception {
+    /** Package-local IO seam keeps resource-order tests free of network/configuration IO. */
+    static class ProbeIo {
+        SSLContext context(Settings settings)throws Exception{return PackagedTlsProbeMain.context(settings);}
+        Socket open(){return new Socket();}
+        void connect(Socket socket)throws Exception{socket.connect(new InetSocketAddress("sso-service",9090),4000);}
+        SSLSocket wrap(SSLContext context,Socket connected,String hostname)throws Exception{
+            return (SSLSocket)context.getSocketFactory().createSocket(connected,hostname,9090,true);
+        }
+    }
+    static String probe(Settings settings)throws Exception{return probe(settings,new ProbeIo());}
+    static String probe(Settings settings,ProbeIo io)throws Exception{
         Stage stage=Stage.CONTEXT;
-        try {
-            SSLContext context=context(settings); // Configuration failures never count as rejection.
+        try{
+            SSLContext context=io.context(settings); // Configuration failures never count as rejection.
             stage=Stage.CONNECT;
-            try(var connected=new Socket()){
-                connected.connect(new InetSocketAddress("sso-service",9090),4000);
+            try(var connected=io.open()){
+                io.connect(connected);
                 String hostname=settings.mode()==Mode.WRONG_HOSTNAME?"fixture.invalid":"sso-service";
-                try(var socket=(SSLSocket)context.getSocketFactory().createSocket(connected,hostname,9090,true)){
+                try(var socket=io.wrap(context,connected,hostname)){
                     socket.setSoTimeout(4000);socket.setSSLParameters(parameters(settings.mode()));stage=Stage.HANDSHAKE;
-                    try{socket.startHandshake();}
-                    catch(SSLHandshakeException rejected){
-                        if(settings.mode()==Mode.TRUSTED)throw new ProbeFailure(stage,rejected);
-                        return "rejected";
-                    }
+                    socket.startHandshake();
                     stage=Stage.ASSERTION;
                     require(settings.mode()==Mode.TRUSTED&&socket.getApplicationProtocol().equals("h2"));
                     return "accepted";
                 }
             }
+        }catch(SSLHandshakeException rejected){
+            // Both resources have closed. Their IO failures are suppressed on the
+            // actual handshake rejection, rather than replacing a handled return.
+            if(stage==Stage.HANDSHAKE&&settings.mode()!=Mode.TRUSTED)return "rejected";
+            throw new ProbeFailure(stage,rejected);
         }catch(ProbeFailure safe){throw safe;}
         catch(Exception failure){throw new ProbeFailure(stage,failure);}
     }

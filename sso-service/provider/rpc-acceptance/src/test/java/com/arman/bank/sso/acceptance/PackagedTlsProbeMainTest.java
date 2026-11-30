@@ -22,6 +22,84 @@ class PackagedTlsProbeMainTest {
         String load=PackagedTlsProbeMain.failureReceipt(null,PackagedTlsProbeMain.Stage.LOAD,PackagedTlsProbeMain.FailureClass.ILLEGAL_ARGUMENT);
         assertTrue(load.contains("\"mode\":\"UNKNOWN\""));assertTrue(load.contains("not_verified"));
     }
+    @Test void actualHandshakeRejectionRemainsPrimaryWhenBothResourceClosesThrowIo()throws Exception{
+        for(var mode:List.of(PackagedTlsProbeMain.Mode.MISSING_CLIENT_CERT,PackagedTlsProbeMain.Mode.UNTRUSTED_CLIENT_CERT,PackagedTlsProbeMain.Mode.WRONG_HOSTNAME)){
+            var handshake=new javax.net.ssl.SSLHandshakeException("PRIVATE_HANDSHAKE");
+            var io=new ScriptedIo(handshake,new java.io.IOException("PRIVATE_TLS_CLOSE"),new java.io.IOException("PRIVATE_CONNECTED_CLOSE"));
+            assertEquals("rejected",PackagedTlsProbeMain.probe(settings(mode),io));
+            assertEquals(1,io.tls.closes);assertEquals(1,io.connected.closes);assertEquals(2,handshake.getSuppressed().length);
+        }
+    }
+    @Test void arbitraryHandshakeIoAndSuccessfulHandshakeCloseErrorsNeverCountAsRejection()throws Exception{
+        for(var error:List.of(new java.io.IOException("PRIVATE"),new java.io.EOFException("PRIVATE"),new java.net.SocketException("PRIVATE"),new java.net.SocketTimeoutException("PRIVATE"))){
+            var failure=assertThrows(PackagedTlsProbeMain.ProbeFailure.class,()->PackagedTlsProbeMain.probe(settings(PackagedTlsProbeMain.Mode.MISSING_CLIENT_CERT),new ScriptedIo(error,null,null)));
+            assertEquals(PackagedTlsProbeMain.Stage.HANDSHAKE,failure.stage);
+        }
+        for(var mode:PackagedTlsProbeMain.Mode.values()){
+            var failure=assertThrows(PackagedTlsProbeMain.ProbeFailure.class,()->PackagedTlsProbeMain.probe(settings(mode),new ScriptedIo(null,new javax.net.ssl.SSLHandshakeException("PRIVATE_CLOSE_ONLY"),null)));
+            assertEquals(PackagedTlsProbeMain.Stage.ASSERTION,failure.stage);
+        }
+        var trusted=assertThrows(PackagedTlsProbeMain.ProbeFailure.class,()->PackagedTlsProbeMain.probe(settings(PackagedTlsProbeMain.Mode.TRUSTED),new ScriptedIo(new javax.net.ssl.SSLHandshakeException("PRIVATE"),new java.io.IOException("PRIVATE"),null)));
+        assertEquals(PackagedTlsProbeMain.Stage.HANDSHAKE,trusted.stage);assertEquals(PackagedTlsProbeMain.FailureClass.SSL_HANDSHAKE,trusted.kind);
+        for(var mode:PackagedTlsProbeMain.Mode.values())if(mode!=PackagedTlsProbeMain.Mode.TRUSTED)
+            assertThrows(PackagedTlsProbeMain.ProbeFailure.class,()->PackagedTlsProbeMain.probe(settings(mode),new ScriptedIo(null,null,null)));
+        assertEquals("accepted",PackagedTlsProbeMain.probe(settings(PackagedTlsProbeMain.Mode.TRUSTED),new ScriptedIo(null,null,null)));
+        var positiveClose=assertThrows(PackagedTlsProbeMain.ProbeFailure.class,()->PackagedTlsProbeMain.probe(settings(PackagedTlsProbeMain.Mode.TRUSTED),new ScriptedIo(null,new java.io.IOException("PRIVATE"),null)));
+        assertEquals(PackagedTlsProbeMain.Stage.ASSERTION,positiveClose.stage);
+    }
+    @Test void contextOrConnectHandshakeExceptionsCannotMasqueradeAsServerRejection(){
+        var mode=settings(PackagedTlsProbeMain.Mode.MISSING_CLIENT_CERT);
+        var contextFailure=assertThrows(PackagedTlsProbeMain.ProbeFailure.class,()->PackagedTlsProbeMain.probe(mode,new PackagedTlsProbeMain.ProbeIo(){
+            @Override javax.net.ssl.SSLContext context(PackagedTlsProbeMain.Settings ignored)throws Exception{throw new javax.net.ssl.SSLHandshakeException("PRIVATE_CONTEXT");}
+        }));
+        assertEquals(PackagedTlsProbeMain.Stage.CONTEXT,contextFailure.stage);
+        var connected=new CloseSocket(new java.io.IOException("PRIVATE_CLOSE"));
+        var connectFailure=assertThrows(PackagedTlsProbeMain.ProbeFailure.class,()->PackagedTlsProbeMain.probe(mode,new PackagedTlsProbeMain.ProbeIo(){
+            @Override javax.net.ssl.SSLContext context(PackagedTlsProbeMain.Settings ignored){return null;}
+            @Override java.net.Socket open(){return connected;}
+            @Override void connect(java.net.Socket ignored)throws Exception{throw new javax.net.ssl.SSLHandshakeException("PRIVATE_CONNECT");}
+        }));
+        assertEquals(PackagedTlsProbeMain.Stage.CONNECT,connectFailure.stage);assertEquals(1,connected.closes);
+    }
+    PackagedTlsProbeMain.Settings settings(PackagedTlsProbeMain.Mode mode){return new PackagedTlsProbeMain.Settings(mode,"a".repeat(64),"b".repeat(64));}
+    static final class ScriptedIo extends PackagedTlsProbeMain.ProbeIo{
+        final CloseSocket connected;final HandshakeSocket tls;
+        ScriptedIo(java.io.IOException handshake,java.io.IOException tlsClose,java.io.IOException connectedClose){connected=new CloseSocket(connectedClose);tls=new HandshakeSocket(handshake,tlsClose);}
+        @Override javax.net.ssl.SSLContext context(PackagedTlsProbeMain.Settings settings){return null;}
+        @Override java.net.Socket open(){return connected;}
+        @Override void connect(java.net.Socket socket){assertSame(connected,socket);}
+        @Override javax.net.ssl.SSLSocket wrap(javax.net.ssl.SSLContext context,java.net.Socket socket,String host){assertSame(connected,socket);assertTrue(Set.of("sso-service","fixture.invalid").contains(host));return tls;}
+    }
+    static final class CloseSocket extends java.net.Socket{
+        final java.io.IOException failure;int closes;CloseSocket(java.io.IOException failure){this.failure=failure;}
+        @Override public void close()throws java.io.IOException{closes++;if(failure!=null)throw failure;}
+    }
+    static final class HandshakeSocket extends javax.net.ssl.SSLSocket{
+        final java.io.IOException handshake,close;int closes;
+        HandshakeSocket(java.io.IOException handshake,java.io.IOException close){this.handshake=handshake;this.close=close;}
+        @Override public void startHandshake()throws java.io.IOException{if(handshake!=null)throw handshake;}
+        @Override public void close()throws java.io.IOException{closes++;if(close!=null)throw close;}
+        @Override public void setSoTimeout(int timeout){assertEquals(4000,timeout);}
+        @Override public void setSSLParameters(javax.net.ssl.SSLParameters parameters){assertEquals("HTTPS",parameters.getEndpointIdentificationAlgorithm());assertArrayEquals(new String[]{"TLSv1.2"},parameters.getProtocols());}
+        @Override public String getApplicationProtocol(){return "h2";}
+        @Override public String[] getSupportedCipherSuites(){return new String[0];}
+        @Override public String[] getEnabledCipherSuites(){return new String[0];}
+        @Override public void setEnabledCipherSuites(String[] suites){}
+        @Override public String[] getSupportedProtocols(){return new String[0];}
+        @Override public String[] getEnabledProtocols(){return new String[0];}
+        @Override public void setEnabledProtocols(String[] protocols){}
+        @Override public javax.net.ssl.SSLSession getSession(){return null;}
+        @Override public void addHandshakeCompletedListener(javax.net.ssl.HandshakeCompletedListener listener){}
+        @Override public void removeHandshakeCompletedListener(javax.net.ssl.HandshakeCompletedListener listener){}
+        @Override public void setUseClientMode(boolean mode){}
+        @Override public boolean getUseClientMode(){return true;}
+        @Override public void setNeedClientAuth(boolean need){}
+        @Override public boolean getNeedClientAuth(){return false;}
+        @Override public void setWantClientAuth(boolean want){}
+        @Override public boolean getWantClientAuth(){return false;}
+        @Override public void setEnableSessionCreation(boolean enabled){}
+        @Override public boolean getEnableSessionCreation(){return true;}
+    }
     @Test void closedModesAndNoCredentialDiagnostics() {
         for (var mode : PackagedTlsProbeMain.Mode.values()) {
             var p = properties(); p.setProperty("mode", mode.name());
