@@ -231,6 +231,12 @@ The sender and recipient phases replace only Auth A/B and retain the controller
 identity, configuration, single worker and original 600-second lifetime; they do
 not reset its budget or clear delivery evidence. Migration replaces it with the
 existing historical-owner-bound v3 controller and removes native cohort settings.
+The launcher admits Full evidence only with genuine managed authority, the six
+ordered replacement witnesses and all eight nested QA cases passing. Scoped
+receipts retain their unverified managed-authority status. Quota bootstrap keeps
+its decimal-string wire format; the marker builder validates a canonical positive
+ASCII value and converts it to the integer required by the strict QA contract.
+
 All six transitions across the seven states must pass custody before sealing:
 
 ```mermaid

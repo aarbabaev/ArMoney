@@ -194,6 +194,14 @@ also covers private generation and cleanup. It does not claim Baseline or
 Packaged coverage. All ten cases, exact source/images and cleanup must pass;
 unexecuted cases and preserved failure evidence cannot make the proof green.
 
+The pinned-primary outage fixture accepts either raw `UNAVAILABLE` or
+`DEADLINE_EXCEEDED`: both production reads fail closed with HTTP 503. The
+three-second per-call cap remains within the original four-second request
+budget, with no redispatch or HTTP fallback. After a failed proof stops its tools
+container, restoration may probe the fixed primary readiness URL through the
+still-admitted technical driver. HTTP 200 proves readiness only, not successful
+business execution; the original restoration deadline still applies.
+
 Historical evidence uses an additional test-only controller class family. Both
 builders require exactly eight named fixture families, including Historical,
 and reject missing or unexpected families. None belongs in the normal Auth

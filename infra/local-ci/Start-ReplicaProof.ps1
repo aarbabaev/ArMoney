@@ -98,13 +98,30 @@ function Assert-ReplicaReport {
     $report=Get-Content -LiteralPath $files[0].FullName -Raw|ConvertFrom-Json
     $requested=@{ Full='full'; LegacyAvailable='available'; Financial='financial' }[$Mode]
     if($report.schema_version -ne 1 -or $report.mode -ne $requested -or $report.qa.mode -ne $requested -or $report.source_revision -ne $ExpectedRevision -or $report.source_archive_sha256 -ne $proofCanonicalArchiveHash -or $report.cleanup_verified -isnot [bool] -or -not $report.cleanup_verified -or $report.normal_publish_fixture_absent -isnot [bool] -or -not $report.normal_publish_fixture_absent){throw 'Replica source proof incomplete.'}
-    if($report.capabilities.managed_sso -isnot [bool] -or $report.capabilities.managed_sso -or $report.sso_state -ne 'created'){throw 'Managed SSO scope must remain unclaimed.'}
+    if($report.capabilities.legacy_public_financial -isnot [bool] -or -not $report.capabilities.legacy_public_financial -or $report.capabilities.managed_sso -isnot [bool]){throw 'Replica capability type differs.'}
+    if($requested -eq 'full') {
+        if(-not $report.capabilities.managed_sso -or $report.sso_state -ne 'genuine_authority_prepared'){throw 'Full requires genuine managed authority.'}
+        $phases=@('sso_ready','controller_ready','managed_sender','managed_recipient','migration_delivery','decision_primary')
+        $phaseRoles=@(@('sso-service'),@('production-controller'),@('auth-service','auth-b'),@('auth-service','auth-b'),@('auth-service','auth-b','production-controller'),@('auth-service'))
+        if(@($report.managed_phase_evidence).Count -ne 6){throw 'Managed phase evidence incomplete.'}
+        for($index=0;$index -lt 6;$index++) {
+            $phase=$report.managed_phase_evidence[$index]
+            if(($phase.PSObject.Properties.Name|Sort-Object|ConvertTo-Json -Compress) -ne (@('phase','model_sha256','retired_ids','replacement_ids')|Sort-Object|ConvertTo-Json -Compress) -or $phase.phase -ne $phases[$index] -or $phase.model_sha256 -cnotmatch '^[a-f0-9]{64}$'){throw 'Managed phase shape/order differs.'}
+            foreach($field in @('retired_ids','replacement_ids')) {
+                if(($phase.$field.PSObject.Properties.Name|Sort-Object|ConvertTo-Json -Compress) -ne ($phaseRoles[$index]|Sort-Object|ConvertTo-Json -Compress)){throw 'Managed phase role differs.'}
+                foreach($role in $phaseRoles[$index]){if($phase.$field.$role -cnotmatch '^[a-f0-9]{64}$'){throw 'Managed phase identity invalid.'}}
+            }
+            foreach($role in $phaseRoles[$index]){if($phase.retired_ids.$role -eq $phase.replacement_ids.$role){throw 'Managed phase identity was not replaced.'}}
+        }
+    } elseif($report.capabilities.managed_sso -or $report.sso_state -ne 'created'){throw 'Scoped managed SSO must remain unclaimed.'}
     if($report.probe_exit_code -ne 0 -or $null -eq $report.probe_exit_code){throw 'Actual admitted probe did not exit successfully.'}
     if($report.qa.schema_version -ne 1 -or $report.qa.source_revision -ne $ExpectedRevision -or $report.qa.source_archive_sha256 -ne $proofCanonicalArchiveHash -or $report.qa.cancelled -isnot [bool] -or $report.qa.cancelled){throw 'Nested QA source or interruption differs.'}
     $cases=@('financial-failover','replica-eligibility','shared-auth-quota','assistant-owner-quota','redis-owner-capacity','redis-uncertainty','drain-and-origin','purpose-isolation')
     if(@($report.qa.cases.PSObject.Properties|Where-Object{$_}).Count -ne $cases.Count){throw 'QA case matrix differs.'}
     if($requested -eq 'full') {
         if($report.result -ne 'passed' -or $report.full_verified -isnot [bool] -or -not $report.full_verified -or $report.qa.verified -isnot [bool] -or -not $report.qa.verified){throw 'Replica full phase incomplete.'}
+        foreach($flag in @('full_verified','managed_sso_verified')){if($report.qa.$flag -isnot [bool] -or -not $report.qa.$flag){throw 'Full QA authority flag incomplete.'}}
+        if($report.qa.scope -ne 'same_topology_managed_replicas_all_eight_runtime_cases' -or ($report.qa.required_cases|ConvertTo-Json -Compress) -ne ($cases|ConvertTo-Json -Compress) -or $report.qa.whole_issue_34_verified -isnot [bool] -or $report.qa.whole_issue_34_verified){throw 'Full QA scope differs.'}
         foreach($case in $cases){if($report.qa.cases.$case -ne 'PASS'){throw 'Replica mandatory case not passed.'}}
         $script:proofFullVerified=$true
     } else {

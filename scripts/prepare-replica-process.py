@@ -1101,6 +1101,15 @@ def complete_report(value):
     return (type(value) is dict and value.get('verified') is True and type(value.get('cases')) is dict and set(value['cases'])==set(CASES)
             and all(value['cases'][case]=='PASS' for case in CASES))
 
+def quota_marker_bootstrap(boot):
+    value=boot['not_before_us']
+    need(type(value) is str and re.fullmatch('[1-9][0-9]{0,15}',value) is not None)
+    number=int(value);need(0<number<4102444800000000)
+    result={key:boot[key] for key in ('gate_sha256','init_sha256','boot_id','not_before_us','status')}
+    result['not_before_us']=number
+    return result
+
+
 def acceptance_receipt(value,mode,revision,archive_sha):
     need(mode in ('full','available','financial') and type(value) is dict)
     need(value.get('schema_version')==1 and type(value['schema_version']) is int and value.get('mode')==mode)
@@ -1239,7 +1248,7 @@ def main():
                 [(init_dir/file,'/run/quota-init/'+file,True) for file in ('certificate.crt','key.pem','ca.crt','password')])
         code,raw=tool(runtime,images['probe'],('python3','-B',str(ROOT/'infra/replicated-runtime/bootstrap-quota.py'),'--mode','bootstrap','--gate-sha256',gate_hash,'--init-sha256',init_hash,'--boot-id',nonce),mounts,('quota-admission',))
         boot=json.loads(raw);need(boot['status']=='initialized_quarantined')
-        quota_bootstrap={key:boot[key] for key in ('gate_sha256','init_sha256','boot_id','not_before_us','status')}
+        quota_bootstrap=quota_marker_bootstrap(boot)
         observer_mounts=probe_mounts(directory)+[(quota_json,str(quota_json),True)]+[(observer/file,str(observer/file),True) for file in ('ca.crt','certificate.crt','key.pem','password')]
         def current_minute():
             _,raw=tool(runtime,images['probe'],('python3','-B',str(ROOT/'scripts/prepare-replica-process.py'),'--quota-time',str(quota_json)),observer_mounts,('quota-admission',),environment=helper_env)

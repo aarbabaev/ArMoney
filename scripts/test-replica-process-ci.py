@@ -18,6 +18,19 @@ spec=importlib.util.spec_from_file_location('replica_builder',ROOT/'scripts/prep
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 
 class ReplicaBuilder(unittest.TestCase):
+    def test_quota_bootstrap_wire_string_converts_once_into_actual_strict_marker(self):
+        import importlib.util
+        spec=importlib.util.spec_from_file_location('qa_quota_contract',ROOT/'scripts/replicated-runtime-acceptance.py');qa=importlib.util.module_from_spec(spec);spec.loader.exec_module(qa)
+        token='a'*32;project='armoney-replicated-test-'+token
+        boot={'gate_sha256':'b'*64,'init_sha256':'c'*64,'boot_id':token,'not_before_us':'1796000000000000','status':'initialized_quarantined'}
+        marker={'version':1,'source_revision':'d'*40,'project':project,'docker_host':qa.HOST,'daemon_id':'owned','model_sha256':'e'*64,
+                'resources':{'containers':{role:f'{i+1:064x}' for i,role in enumerate(sorted(qa.REQUIRED))},'volumes':{},'networks':{}},'capabilities':{'legacy_public_financial':True,'managed_sso':False},'quota_bootstrap':m.quota_marker_bootstrap(boot),'setup_complete_redis_minute':1}
+        marker['images']={role:'sha256:'+'f'*64 for role in qa.REQUIRED}
+        env={'DOCKER_HOST':qa.HOST,'CI':'true','ARMONEY_DISPOSABLE_CI':'true','ARMONEY_REPLICA_ACCEPTANCE_ISOLATED':'true'}
+        qa.marker_contract(marker,env);self.assertIs(type(marker['quota_bootstrap']['not_before_us']),int);self.assertIs(type(boot['not_before_us']),str)
+        for value in (True,1,'0','01','+1',' 1','1\n','١','4102444800000000','9999999999999999'):
+            with self.assertRaises(RuntimeError):m.quota_marker_bootstrap(dict(boot,not_before_us=value))
+
     def test_native_delivery_read_metadata_parser_accepts_only503_exact_closed_schema(self):
         native={'diagnostic':'NATIVE_DELIVERY_READ_V1','read_stage':'CAPTURE','failure_kind':'DEADLINE'}
         value={'phase':'enroll_recipient','exception_type':'OTHER','http_status':503,'trace':[],'native_delivery_read':native}

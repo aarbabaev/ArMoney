@@ -141,11 +141,22 @@ class Bootstrap(unittest.TestCase):
         cases=('financial-failover','replica-eligibility','shared-auth-quota','assistant-owner-quota','redis-owner-capacity','redis-uncertainty','drain-and-origin','purpose-isolation')
         revision='a'*40;digest='b'*64
         report=dict(schema_version=1,mode='full',full_verified=True,probe_exit_code=0,source_revision=revision,source_archive_sha256=digest,result='passed',cleanup_verified=True,normal_publish_fixture_absent=True,
-                    capabilities={'legacy_public_financial':True,'managed_sso':False},sso_state='created',qa={'schema_version':1,'mode':'full','source_revision':revision,'source_archive_sha256':digest,'cancelled':False,'verified':True,'cases':{name:'PASS' for name in cases}})
+                    capabilities={'legacy_public_financial':True,'managed_sso':True},sso_state='genuine_authority_prepared',qa={'schema_version':1,'mode':'full','source_revision':revision,'source_archive_sha256':digest,'cancelled':False,'verified':True,'cases':{name:'PASS' for name in cases}})
+        report['qa'].update(full_verified=True,managed_sso_verified=True,whole_issue_34_verified=False,scope='same_topology_managed_replicas_all_eight_runtime_cases',required_cases=list(cases))
+        roles=[('sso_ready',['sso-service']),('controller_ready',['production-controller']),('managed_sender',['auth-service','auth-b']),('managed_recipient',['auth-service','auth-b']),('migration_delivery',['auth-service','auth-b','production-controller']),('decision_primary',['auth-service'])]
+        report['managed_phase_evidence']=[{'phase':phase,'model_sha256':'c'*64,'retired_ids':{role:f'{index*10+j+1:064x}' for j,role in enumerate(names)},'replacement_ids':{role:f'{index*10+j+5:064x}' for j,role in enumerate(names)}} for index,(phase,names) in enumerate(roles)]
         with tempfile.TemporaryDirectory() as temp:
             path=Path(temp)/'result.json'
             prefix="$t=$null;$e=$null;$ast=[System.Management.Automation.Language.Parser]::ParseFile('"+str(SCRIPT)+"',[ref]$t,[ref]$e);$f=$ast.Find({param($n)$n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-ReplicaReport'},$true);Invoke-Expression $f.Extent.Text;$Mode='Full';$proofCanonicalArchiveHash='"+digest+"';"
             path.write_text(json.dumps(report));self.powershell(prefix+"Assert-ReplicaReport '"+str(path.parent)+"' '"+revision+"'")
+            for mutation in ('legacy','missing_phase','phase_order','same_id','no_managed_qa'):
+                changed=json.loads(json.dumps(report))
+                if mutation=='legacy':changed['capabilities']['managed_sso']=False;changed['sso_state']='created'
+                elif mutation=='missing_phase':changed['managed_phase_evidence'].pop()
+                elif mutation=='phase_order':changed['managed_phase_evidence'].reverse()
+                elif mutation=='same_id':changed['managed_phase_evidence'][0]['replacement_ids']=changed['managed_phase_evidence'][0]['retired_ids']
+                else:changed['qa']['managed_sso_verified']=False
+                path.write_text(json.dumps(changed));self.powershell(prefix+"$rejected=$false;try{Assert-ReplicaReport '"+str(path.parent)+"' '"+revision+"'}catch{$rejected=$true};if(-not $rejected){throw 'full evidence mutation admitted'}")
             for name in cases:
                 changed=json.loads(json.dumps(report));changed['qa']['cases'][name]='PASS_SCOPED';path.write_text(json.dumps(changed))
                 self.powershell(prefix+"$rejected=$false;try{Assert-ReplicaReport '"+str(path.parent)+"' '"+revision+"'}catch{$rejected=$true};if(-not $rejected){throw 'scoped result promoted'}")
