@@ -25,11 +25,28 @@ public final class ProductionProviderAcceptanceController implements AutoCloseab
         long millis(){return Math.max(1,TimeUnit.NANOSECONDS.toMillis(remaining()));}
     }
     interface Operations {
+        default Map<String,?> delivery(String purpose,Deadline deadline,ReadObservation observation) throws Exception {return delivery(purpose,deadline);}
         default Map<String,?> notices(Deadline deadline){throw new Rejected(503);}
         Map<String,?> delivery(String purpose,Deadline deadline) throws Exception;
         Map<String,?> outcomes(Deadline deadline) throws Exception;
         void removePolicy(Deadline deadline) throws Exception;
         void restorePolicy(Deadline deadline) throws Exception;
+    }
+    enum ReadStage { ADMISSION,DB_ACCEPTANCE,CAPTURE,METADATA,FENCE,READY,CLOSED }
+    enum ReadFailureKind { DEADLINE,INTERRUPTED,SQL_OR_UNAVAILABLE,OTHER }
+    record ReadSnapshot(ReadStage stage,ReadFailureKind kind) {
+        Map<String,?> body(){return Map.of("diagnostic","NATIVE_DELIVERY_READ_V1","read_stage",stage.name(),"failure_kind",kind.name());}
+    }
+    /** One admitted request only; never shared between targets or worker attempts. */
+    static final class ReadObservation {
+        private ReadStage stage=ReadStage.ADMISSION;
+        private ReadSnapshot failure;
+        synchronized void stage(ReadStage value){if(failure==null)stage=Objects.requireNonNull(value);}
+        synchronized ReadSnapshot fail(ReadFailureKind kind){if(failure==null)failure=new ReadSnapshot(stage,kind);return failure;}
+    }
+    static final class ReadFailure extends RuntimeException {
+        final ReadSnapshot snapshot;
+        ReadFailure(ReadSnapshot snapshot){super("native_delivery_read_unavailable");this.snapshot=snapshot;}
     }
     interface MigrationOperations {
         default Map<String,?> bind(Map<String,String> context,Deadline deadline){throw new Rejected(503);}
@@ -91,7 +108,7 @@ public final class ProductionProviderAcceptanceController implements AutoCloseab
                     throw new io.javalin.http.HttpResponseException(404,"");});
             config.routes.exception(Exception.class,(error,ctx)->ctx.status(error instanceof io.javalin.http.HttpResponseException e&&e.getStatus()==404?404:503).result(""));
             for(String operation:supported())config.routes.post(route(operation),ctx->{
-                boolean acquired=false,migrationReadAuthorized=false;Future<Map<String,?>> pending=null;byte[] bytes=null;
+                boolean acquired=false,migrationReadAuthorized=false;Future<Map<String,?>> pending=null;byte[] bytes=null;ReadObservation nativeRead=null;
                 try{
                     CodeIntentHttp.authenticate(ctx,HEADER,key); // Must precede body reads and work admission.
                     if(historical!=null&&!historicalPhaseOpen.getAsBoolean())throw new Rejected(503);
@@ -114,9 +131,11 @@ public final class ProductionProviderAcceptanceController implements AutoCloseab
                     if(operation.equals("bind_migration_context")||operation.equals("historical_bind")||operation.equals("historical_observe"))for(String field:fields){if(!body.path(field).isTextual())throw new Rejected(400);context.put(field,body.path(field).textValue());}
                     UUID issue=operation.equals("migration_read_delivery")?ProductionProviderAcceptanceTransport.uuid(body.path("issue_command_id").asText("")):null;
                     migrationReadAuthorized=operation.equals("migration_read_delivery");
+                    if(operation.equals("read_delivery"))nativeRead=new ReadObservation();
+                    ReadObservation readObservation=nativeRead;
                     pending=executor.submit(()->{deadline.remaining();return switch(operation){
                         case "capabilities"->Map.of("version",migration==null?2:3,"production_provider_only",true,"operations",migration==null?OPERATIONS:supported());
-                        case "read_delivery"->selected.delivery(purpose,deadline);
+                        case "read_delivery"->selected.delivery(purpose,deadline,readObservation);
                         case "bind_migration_context"->migration.bind(Collections.unmodifiableMap(context),deadline);
                         case "migration_read_delivery"->migration.delivery(purpose,issue,deadline);
                         case "migration_journal"->migration.journal(deadline);
@@ -133,9 +152,9 @@ public final class ProductionProviderAcceptanceController implements AutoCloseab
                     Map<String,?> result=pending.get(deadline.remaining(),TimeUnit.NANOSECONDS);deadline.remaining();
                     if(historical!=null&&!historicalPhaseOpen.getAsBoolean())throw new Rejected(503);
                     CodeIntentHttp.reply(ctx,200,result);
-                }catch(Rejected rejected){if(rejected.status==503)unavailable(ctx,migrationReadAuthorized);else ctx.status(rejected.status).result("");}
+                }catch(Rejected rejected){if(rejected.status==503&&nativeRead!=null)CodeIntentHttp.reply(ctx,503,nativeRead.fail(Thread.currentThread().isInterrupted()?ReadFailureKind.INTERRUPTED:ReadFailureKind.DEADLINE).body());else if(rejected.status==503)unavailable(ctx,migrationReadAuthorized);else ctx.status(rejected.status).result("");}
                 catch(com.arman.bank.authservice.domain.LoginProof.Failure rejected){int status=CodeIntentHttp.status(rejected.error());if(status==503)unavailable(ctx,migrationReadAuthorized);else ctx.status(status).result("");}
-                catch(Exception unavailable){unavailable(ctx,migrationReadAuthorized);}
+                catch(Exception unavailable){if(nativeRead!=null){Throwable cause=unavailable instanceof ExecutionException?unavailable.getCause():unavailable;ReadSnapshot snapshot=cause instanceof ReadFailure failure?failure.snapshot:nativeRead.fail(cause instanceof TimeoutException?ReadFailureKind.DEADLINE:cause instanceof InterruptedException?ReadFailureKind.INTERRUPTED:ReadFailureKind.OTHER);CodeIntentHttp.reply(ctx,503,snapshot.body());}else unavailable(ctx,migrationReadAuthorized);}
                 finally{if(pending!=null)pending.cancel(true);if(bytes!=null)Arrays.fill(bytes,(byte)0);if(acquired)controls.release();}
             });
         });

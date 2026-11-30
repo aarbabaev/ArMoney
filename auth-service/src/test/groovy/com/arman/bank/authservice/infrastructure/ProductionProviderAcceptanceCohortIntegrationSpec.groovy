@@ -47,10 +47,13 @@ class ProductionProviderAcceptanceCohortIntegrationSpec extends Specification {
         scopes.first().requireFresh(new ProductionProviderAcceptanceController.Deadline())
         delivery=new ProductionProviderAcceptanceDelivery(database,scopes,environment(),sms.origin())
         def operations=[:]
-        scopes.each{scope->operations[scope.username]=[
-            delivery:{purpose,deadline->delivery.read(scope.username,purpose,deadline)},outcomes:{deadline->scope.outcomes(deadline)},
-            removePolicy:{deadline->throw new ProductionProviderAcceptanceController.Rejected(503)},restorePolicy:{deadline->throw new ProductionProviderAcceptanceController.Rejected(503)}
-        ] as ProductionProviderAcceptanceController.Operations}
+        scopes.each{scope->operations[scope.username]=new ProductionProviderAcceptanceController.Operations(){
+            Map delivery(String purpose,ProductionProviderAcceptanceController.Deadline deadline){ProductionProviderAcceptanceCohortIntegrationSpec.this.delivery.read(scope.username,purpose,deadline)}
+            Map delivery(String purpose,ProductionProviderAcceptanceController.Deadline deadline,ProductionProviderAcceptanceController.ReadObservation observation){ProductionProviderAcceptanceCohortIntegrationSpec.this.delivery.read(scope.username,purpose,deadline,observation)}
+            Map outcomes(ProductionProviderAcceptanceController.Deadline deadline){scope.outcomes(deadline)}
+            void removePolicy(ProductionProviderAcceptanceController.Deadline deadline){throw new ProductionProviderAcceptanceController.Rejected(503)}
+            void restorePolicy(ProductionProviderAcceptanceController.Deadline deadline){throw new ProductionProviderAcceptanceController.Rejected(503)}
+        }}
         controller=new ProductionProviderAcceptanceController(KEY,TARGETS.first().username,operations[TARGETS.first().username],operations)
         controller.start('127.0.0.1',0)
     }
@@ -58,6 +61,32 @@ class ProductionProviderAcceptanceCohortIntegrationSpec extends Specification {
         .timeout(Duration.ofSeconds(5)).header(ProductionProviderAcceptanceController.HEADER,KEY).header('Content-Type','application/json')
         .POST(HttpRequest.BodyPublishers.ofString(JsonOutput.toJson(body))).build(),HttpResponse.BodyHandlers.ofString())}
     Map outcome(Map target){def response=post('outcomes',[username:target.username]);assert response.statusCode()==200;new JsonSlurper().parseText(response.body()) as Map}
+    def 'actual unavailable Auth database yields only request scoped closed read diagnostic'(){
+        given:startCohort();database.close()
+        when:def actual=post('read_delivery',[username:TARGETS[1].username,purpose:'REGISTRATION_EMAIL'])
+        boolean diagnosticMatches=new JsonSlurper().parseText(actual.body())==[diagnostic:'NATIVE_DELIVERY_READ_V1',read_stage:'DB_ACCEPTANCE',failure_kind:'SQL_OR_UNAVAILABLE']
+        boolean privateValuesAbsent=!actual.body().contains('jdbc:')&&!actual.body().contains(TARGETS[1].email)&&!actual.body().contains(TARGETS[1].username)
+        then:actual.statusCode()==503;diagnosticMatches;privateValuesAbsent
+    }
+    def 'scheduled worker read waits for genuine SMTP and accepted fence while unresolved target expires within original budget'(){
+        given:startCohort();def first=enroll(TARGETS[0],'async-native')
+        def issued=observed(TARGETS[0],first.flow){o,t->authority.issue(WRITER,new Issue(UUID.randomUUID(),first.enrollment,first.flow,Purpose.REGISTRATION_EMAIL,1),o,t)}
+        assert issued.error()==null
+        when:delivery.start() // Actual initial1s/fixed-delay2s scheduler; no manual tick.
+        def actual=post('read_delivery',[username:TARGETS[0].username,purpose:'REGISTRATION_EMAIL'])
+        def received=new JsonSlurper().parseText(actual.body())
+        boolean receivedSchemaMatches=received.keySet()==['code','challenge_id'] as Set
+        boolean validReceivedCode=received.code==~'[0-9]{6}'
+        boolean sameChallenge=received.challenge_id==issued.challengeId().toString()
+        then:actual.statusCode()==200;receivedSchemaMatches;validReceivedCode;sameChallenge
+        database.transaction{it.fetchOne("select count(*) from verification_delivery_outbox where state='ACCEPTED'").get(0,Long)}==1L
+        when:def consumed=observed(TARGETS[0],first.flow){o,t->authority.consume(WRITER,new Consume(UUID.randomUUID(),first.enrollment,issued.challengeId(),first.flow,Purpose.REGISTRATION_EMAIL,1,received.code),o,t)}
+        then:consumed.error()==null;count('verification_receipts')==1
+        when:long before=System.nanoTime();def unresolved=post('read_delivery',[username:TARGETS[1].username,purpose:'REGISTRATION_EMAIL']);long elapsed=System.nanoTime()-before
+        boolean pendingDiagnosticMatches=new JsonSlurper().parseText(unresolved.body())==[diagnostic:'NATIVE_DELIVERY_READ_V1',read_stage:'DB_ACCEPTANCE',failure_kind:'DEADLINE']
+        then:unresolved.statusCode()==503;pendingDiagnosticMatches
+        elapsed<java.util.concurrent.TimeUnit.SECONDS.toNanos(6);count('verification_receipts')==1;count('sessions')==0
+    }
     def observed(Map target,Flow flow,Closure action){def started=authority.admit(WRITER,flow);action.call(new Observation(flow,target.username,target.email,target.username,true,true,started.plusSeconds(600),started),started)}
     def enroll(Map target,String subject){
         def flow=new Flow(ISSUER,subject,'armoney-web','root-'+subject,'tab-'+subject,Base64.urlEncoder.withoutPadding().encodeToString(([3]*32) as byte[]))

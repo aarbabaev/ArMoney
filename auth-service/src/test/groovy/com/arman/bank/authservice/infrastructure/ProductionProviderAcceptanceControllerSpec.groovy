@@ -9,6 +9,53 @@ import java.util.concurrent.atomic.AtomicInteger
 import spock.lang.Specification
 
 class ProductionProviderAcceptanceControllerSpec extends Specification {
+    def 'rate rejected read has no diagnostic before request admission'(){
+        given:def limited=null
+        when:
+        for(int i=0;i<64;i++){def response=post('capabilities',[:]);if(response.statusCode()==429){limited=response;break}}
+        def read=post('read_delivery',[username:USER,purpose:'REGISTRATION_EMAIL'])
+        then:limited!=null;limited.body()=='';read.statusCode()==429;read.body()=='';calls.get()==0
+    }
+    def 'native read failure diagnostics are scoped authenticated closed and retain actual HTTP status'(){
+        given:
+        controller.close()
+        def operations=new ProductionProviderAcceptanceController.Operations(){
+            Map delivery(String p,ProductionProviderAcceptanceController.Deadline d){throw new AssertionError('observation overload required')}
+            Map delivery(String p,ProductionProviderAcceptanceController.Deadline d,ProductionProviderAcceptanceController.ReadObservation observation){
+                calls.incrementAndGet();observation.stage(ProductionProviderAcceptanceController.ReadStage.DB_ACCEPTANCE)
+                throw new ProductionProviderAcceptanceController.ReadFailure(observation.fail(ProductionProviderAcceptanceController.ReadFailureKind.SQL_OR_UNAVAILABLE))
+            }
+            Map outcomes(ProductionProviderAcceptanceController.Deadline d){throw new IllegalStateException('PRIVATE_SQL_CANARY')}
+            void removePolicy(ProductionProviderAcceptanceController.Deadline d){}
+            void restorePolicy(ProductionProviderAcceptanceController.Deadline d){}
+        }
+        controller=new ProductionProviderAcceptanceController(KEY,USER,operations);controller.start('127.0.0.1',0)
+        when:def denied=post('read_delivery',[username:USER,purpose:'REGISTRATION_EMAIL'],'wrong')
+        def outsider=post('read_delivery',[username:'+971541234567',purpose:'REGISTRATION_EMAIL'])
+        def invalid=post('read_delivery',[username:USER,purpose:'OTHER'])
+        then:denied.statusCode()==401;denied.body()=='';outsider.statusCode()==400;outsider.body()=='';invalid.statusCode()==400;invalid.body()=='';calls.get()==0
+        when:def actual=post('read_delivery',[username:USER,purpose:'REGISTRATION_EMAIL'])
+        then:actual.statusCode()==503;new JsonSlurper().parseText(actual.body())==[diagnostic:'NATIVE_DELIVERY_READ_V1',read_stage:'DB_ACCEPTANCE',failure_kind:'SQL_OR_UNAVAILABLE'];calls.get()==1
+        when:def other=post('outcomes',[username:USER])
+        then:other.statusCode()==503;other.body()=='';!actual.body().contains('PRIVATE_SQL_CANARY')
+    }
+    def 'native read timeout freezes same request stage before cancelling original four second future'(){
+        given:controller.close();def cancelled=new CountDownLatch(1)
+        controller=new ProductionProviderAcceptanceController(KEY,USER,new ProductionProviderAcceptanceController.Operations(){
+            Map delivery(String p,ProductionProviderAcceptanceController.Deadline d){throw new AssertionError('observation overload required')}
+            Map delivery(String p,ProductionProviderAcceptanceController.Deadline d,ProductionProviderAcceptanceController.ReadObservation o){
+                o.stage(ProductionProviderAcceptanceController.ReadStage.FENCE)
+                try{new CountDownLatch(1).await(10,TimeUnit.SECONDS);return [:]}
+                catch(InterruptedException interrupted){cancelled.countDown();o.stage(ProductionProviderAcceptanceController.ReadStage.READY);Thread.currentThread().interrupt();throw interrupted}
+            }
+            Map outcomes(ProductionProviderAcceptanceController.Deadline d){[:]}
+            void removePolicy(ProductionProviderAcceptanceController.Deadline d){}
+            void restorePolicy(ProductionProviderAcceptanceController.Deadline d){}
+        });controller.start('127.0.0.1',0)
+        when:long before=System.nanoTime();def actual=post('read_delivery',[username:USER,purpose:'REGISTRATION_PHONE']);long elapsed=System.nanoTime()-before
+        then:actual.statusCode()==503;new JsonSlurper().parseText(actual.body())==[diagnostic:'NATIVE_DELIVERY_READ_V1',read_stage:'FENCE',failure_kind:'DEADLINE']
+        elapsed<TimeUnit.SECONDS.toNanos(6);cancelled.await(1,TimeUnit.SECONDS)
+    }
     def 'historical namespace authenticates before bind and returns only six closed counts'(){
         given:
         controller.close()

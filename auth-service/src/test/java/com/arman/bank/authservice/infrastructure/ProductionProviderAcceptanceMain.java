@@ -138,6 +138,7 @@ public final class ProductionProviderAcceptanceMain {
             var scopedOperations=new LinkedHashMap<String,Operations>();
             for(var target:evidenceTargets)scopedOperations.put(target.username,new Operations(){
                 public Map<String,?> delivery(String purpose,Deadline deadline){return boundDelivery.read(target.username,purpose,deadline);}
+                public Map<String,?> delivery(String purpose,Deadline deadline,ReadObservation observation){return boundDelivery.read(target.username,purpose,deadline,observation);}
                 public Map<String,?> outcomes(Deadline deadline){return target.outcomes(deadline);}
                 public Map<String,?> notices(Deadline deadline){return target.loginNotices(deadline);}
                 public void removePolicy(Deadline deadline)throws Exception{boundPolicy.remove(deadline);}

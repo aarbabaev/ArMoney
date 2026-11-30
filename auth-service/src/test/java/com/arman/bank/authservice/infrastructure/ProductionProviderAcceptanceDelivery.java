@@ -101,20 +101,33 @@ final class ProductionProviderAcceptanceDelivery implements AutoCloseable {
     void start(){if(closed.get())throw new Rejected(503);worker.start();}
     Map<String,?> read(String purpose,Deadline deadline){return read(evidence.username,purpose,deadline);}
     Map<String,?> read(String username,String purpose,Deadline deadline){
+        return read(username,purpose,deadline,new ReadObservation());
+    }
+    Map<String,?> read(String username,String purpose,Deadline deadline,ReadObservation observation){
         var selected=targets.stream().filter(t->t.username.equals(username)).findFirst().orElseThrow(()->new Rejected(400));
+        if(!Set.of("REGISTRATION_EMAIL","REGISTRATION_PHONE").contains(purpose))throw new Rejected(400);
+        try{
         while(true){
-            deadline.remaining();if(closed.get())throw new Rejected(503);
+            deadline.remaining();if(closed.get()){observation.stage(ReadStage.CLOSED);throw new ReadFailure(observation.fail(ReadFailureKind.OTHER));}
             try{
+                observation.stage(ReadStage.DB_ACCEPTANCE);
                 var current=selected.currentDelivery(purpose,deadline);
                 synchronized(captures){
+                    observation.stage(ReadStage.CAPTURE);
                     Capture capture=captures.get(current.deliveryId());
-                    if(capture==null||!capture.metadata.equals(current)||!acceptedFences.contains(capture.fence))throw new Rejected(503);
+                    if(capture==null)throw new Rejected(503);
+                    observation.stage(ReadStage.METADATA);if(!capture.metadata.equals(current))throw new Rejected(503);
+                    observation.stage(ReadStage.FENCE);if(!acceptedFences.contains(capture.fence))throw new Rejected(503);
+                    observation.stage(ReadStage.READY);
                     deadline.remaining();return Map.of("code",capture.code,"challenge_id",current.challengeId().toString());
                 }
             }catch(Rejected absent){if(absent.status!=503)throw absent;}
             try{TimeUnit.NANOSECONDS.sleep(Math.min(TimeUnit.MILLISECONDS.toNanos(25),deadline.remaining()));}
             catch(InterruptedException interrupted){Thread.currentThread().interrupt();throw new Rejected(503);}
         }
+        }catch(ReadFailure failure){throw failure;}
+        catch(Rejected failure){if(failure.status!=503)throw failure;throw new ReadFailure(observation.fail(Thread.currentThread().isInterrupted()?ReadFailureKind.INTERRUPTED:ReadFailureKind.DEADLINE));}
+        catch(RuntimeException failure){throw new ReadFailure(observation.fail(ReadFailureKind.SQL_OR_UNAVAILABLE));}
     }
     private List<com.fasterxml.jackson.databind.JsonNode> smsMessages(Deadline deadline) throws Exception {
         var bytes=new ProductionProviderAcceptanceTransport.Bytes(65536);
