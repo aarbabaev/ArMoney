@@ -39,7 +39,7 @@ class Guards(unittest.TestCase):
         rows[helper_id]['Mounts']=[{'Type':'tmpfs','Destination':'/var/lib/docker','RW':True}]
         def docker(*args,**kwargs):
             if args[0]=='info':return 'owned'
-            if args[0]=='ps':return helper_id+' '+target_id
+            if args[0]=='ps':return ' '.join(value if '--no-trunc' in args else value[:12] for value in (helper_id,target_id))
             if args[0]=='inspect':return json.dumps([rows[args[1]]])
             if args[:2]==('image','inspect'):
                 return json.dumps([{'Config':{'Labels':{'io.armoney.replica.source-revision':'b'*40,'io.armoney.replica.source-archive-sha256':'c'*64}},'RepoDigests':['docker@sha256:3f3c01aaaebf7cce837356b688b7c059a4749f10bd7660dec7c58fc454a283f0']}])
@@ -61,6 +61,28 @@ class Guards(unittest.TestCase):
                 rows[identity]=saved
             rows[target]['HostConfig']['CapAdd']=['CAP_NET_ADMIN']
             with self.assertRaises(runner.Failed):run.inventory()
+
+    def test_inventory_requests_full_ids_and_rejects_extra_missing_or_same_prefix_actor(self):
+        run,rows,identity,target=self.helper_inventory_fixture('fault-gateway');original=run.docker;calls=[]
+        def recorded(*args,**kwargs):calls.append(args);return original(*args,**kwargs)
+        run.docker=recorded;run.inventory()
+        self.assertTrue(all('--no-trunc' in args for args in calls if args[0]=='ps'))
+        self.assertEqual(original('ps','-aq').split(),[identity[:12],target[:12]])
+        for mutation in ('extra','missing','same_prefix'):
+            def changed(*args,mutation=mutation,**kwargs):
+                value=original(*args,**kwargs)
+                if args[0]=='ps':
+                    ids=value.split()
+                    if mutation=='extra':ids.append('f'*64)
+                    elif mutation=='missing':ids.pop()
+                    else:ids[0]=ids[0][:12]+'9'*52
+                    return ' '.join(ids)
+                return value
+            run.docker=changed;runner.qa_checkpoint('INVENTORY');runner.qa_service('fault-assistant')
+            try:run.inventory()
+            except runner.Failed as error:metadata=runner.failure_metadata(error)
+            else:self.fail('Non-exact inventory must fail')
+            self.assertEqual(metadata['phase'],'INVENTORY');self.assertEqual(metadata['service'],'OTHER')
 
     def test_actual_inventory_failure_metadata_survives_later_phase_and_excludes_private_values(self):
         run,rows,identity,target=self.helper_inventory_fixture('fault-assistant');rows[identity]['HostConfig']['CapAdd']=['PRIVATE_CANARY'];runner.qa_checkpoint('INVENTORY')

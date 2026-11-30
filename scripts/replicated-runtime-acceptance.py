@@ -313,8 +313,9 @@ class Run:
         return self.command(['docker', '--host', HOST, *args], data, timeout)
 
     def inventory(self):
+        qa_service('OTHER')
         need(self.docker('info', '--format', '{{.ID}}').strip() == self.marker['daemon_id'])
-        ids = self.docker('ps', '-aq', '--filter', 'label=com.docker.compose.project=' + self.marker['project']).split()
+        ids = self.docker('ps', '-aq', '--no-trunc', '--filter', 'label=com.docker.compose.project=' + self.marker['project']).split()
         need(set(ids) == set(self.marker['resources']['containers'].values()))
         for service, identity in self.marker['resources']['containers'].items():
             qa_service(service)
