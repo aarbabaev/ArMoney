@@ -9,6 +9,33 @@ ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('migration_runtime',ROOT/'sso-service/provider/rpc-acceptance/runtime-cases.py')
 R=importlib.util.module_from_spec(spec);spec.loader.exec_module(R)
 class PortsTests(unittest.TestCase):
+ def test_actual_peer_httperror_retains_only_closed_outage_step_and_grpc_code(self):
+  import io,json,urllib.error
+  value={'diagnostic':'PURPOSE_OUTAGE_V1','step':'ORDINARY_BEFORE','grpc_code':'UNAVAILABLE'}
+  failure=urllib.error.HTTPError('http://private.invalid',503,'PRIVATE_CANARY',{},io.BytesIO(json.dumps(value).encode()))
+  opener=Mock();opener.open.side_effect=failure;R.checkpoint(17)
+  with patch.object(R.urllib.request,'build_opener',return_value=opener),self.assertRaises(R.C.Rejected) as caught:
+   R.peer_document('private-control','migration-outage',None,time.monotonic()+2)
+  self.assertEqual(R.failure_frame(caught.exception),b'FAIL 72 1 114 503\n')
+  self.assertNotIn('PRIVATE',repr(R.failure_frame(caught.exception)))
+ def test_outage_body_is_closed_and_every_status_maps_to_exact_finite_label(self):
+  import json
+  for code in R.PURPOSE_OUTAGE_CODES:
+   value={'diagnostic':'PURPOSE_OUTAGE_V1','step':'DECISION','grpc_code':code}
+   self.assertEqual(R.purpose_outage_failure(json.dumps(value).encode()),(74,'PURPOSE_OUTAGE_'+code))
+  good={'diagnostic':'PURPOSE_OUTAGE_V1','step':'DECISION','grpc_code':'UNAVAILABLE'}
+  for bad in (dict(good,step='PRIVATE_CANARY'),dict(good,grpc_code='PRIVATE_CANARY'),dict(good,cause='PRIVATE_CANARY'),dict(good,diagnostic='unknown')):
+   self.assertIsNone(R.purpose_outage_failure(json.dumps(bad).encode()))
+  for raw in (b'{}',b' '*1025,b'{"diagnostic":"PURPOSE_OUTAGE_V1","diagnostic":"duplicate"}'):
+   self.assertIsNone(R.purpose_outage_failure(raw))
+ def test_unknown_peer_503_is_still_rejected_with_actual_status(self):
+  import io,urllib.error
+  opener=Mock();opener.open.side_effect=urllib.error.HTTPError('http://private.invalid',503,'PRIVATE_CANARY',{},io.BytesIO(b'{}'))
+  R.checkpoint(17)
+  with patch.object(R.urllib.request,'build_opener',return_value=opener),self.assertRaises(R.C.Rejected) as caught:
+   R.peer_document('private-control','migration-outage',None,time.monotonic()+2)
+  self.assertEqual(R.failure_frame(caught.exception),b'FAIL 17 1 17 503\n')
+
  def test_historical_tables_are_exact_parent_whitelists(self):
   spec=importlib.util.spec_from_file_location('historical_diagnostic_contract',ROOT/'sso-service/provider/rpc-acceptance/historical-runtime-cases.py')
   module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)

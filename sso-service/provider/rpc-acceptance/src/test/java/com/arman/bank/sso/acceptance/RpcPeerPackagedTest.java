@@ -6,6 +6,16 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
 final class RpcPeerPackagedTest {
+    @Test void outageFailureContainsOnlyClosedStepAndCodeWithoutUnderlyingThrowable(){
+        var privateFailure=Status.DEADLINE_EXCEEDED.withDescription("PRIVATE_CANARY").withCause(new IllegalStateException("private"));
+        var safe=new RpcPeer.OutageFailure(RpcPeer.OutageStep.DECISION,privateFailure.asRuntimeException());
+        assertEquals("{\"diagnostic\":\"PURPOSE_OUTAGE_V1\",\"step\":\"DECISION\",\"grpc_code\":\"DEADLINE_EXCEEDED\"}",safe.document());
+        assertNull(safe.getCause());assertEquals(0,safe.getSuppressed().length);assertEquals(0,safe.getStackTrace().length);
+        assertFalse(safe.toString().contains("PRIVATE"));assertFalse(safe.document().contains("PRIVATE"));
+        assertTrue(new RpcPeer.OutageFailure(RpcPeer.OutageStep.CONTEXT,new IllegalArgumentException("PRIVATE_CANARY")).document().contains("LOCAL_CHECK"));
+        for(var code:Status.Code.values())assertTrue(new RpcPeer.OutageFailure(RpcPeer.OutageStep.ORDINARY_BEFORE,code.toStatus().asRuntimeException()).document().contains("\"grpc_code\":\""+code.name()+"\""));
+    }
+
     private SessionBinding binding(String sid){return SessionBinding.newBuilder().setIssuer("https://fixture.local:8443/sso/realms/armoney")
         .setSubject("synthetic-subject").setClientId("armoney-android").setUserSessionId(sid).build();}
     @Test void captureIsArmedOnceAndRetainsFirstActualAcknowledgedBinding(){

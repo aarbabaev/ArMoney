@@ -10,6 +10,18 @@ ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('migration_runner',ROOT/'sso-service/provider/rpc-acceptance/run-acceptance.py')
 R=importlib.util.module_from_spec(spec);spec.loader.exec_module(R)
 class DuplexTests(unittest.TestCase):
+ def test_outage_three_digit_fixed_status_survives_nonzero_failure(self):
+  import json
+  with self.assertRaises(R.CommandFailure) as caught:self.run_child("print('FAIL 74 1 104 503');sys.stderr.write('PRIVATE_CANARY');sys.exit(7)",[],3)
+  value=R.closed_runtime_failure(caught.exception)
+  self.assertEqual(value['child_checkpoint'],'PURPOSE_OUTAGE_DECISION');self.assertEqual(value['child_assertion'],'PURPOSE_OUTAGE_DEADLINE_EXCEEDED')
+  self.assertEqual(value['exit_code'],7);self.assertEqual(value['child_http_status'],503)
+  safe=R.sanitized_child_receipts([json.dumps(dict(value,phase='sso_rpc_acceptance',status='not_verified')).encode()+b'\n',b''])
+  self.assertEqual(safe[0]['child_assertion'],'PURPOSE_OUTAGE_DEADLINE_EXCEEDED');self.assertNotIn('PRIVATE',repr(safe))
+  for frame in (b'FAIL 74 1 118 503\n',b'FAIL 74 1 999 503\n',b'FAIL 99 1 104 503\n',b'FAIL 74 1 0104 503\n',b'FAIL 74 1 PRIVATE 503\n'):
+   self.assertIsNone(R.parse_duplex_failure(frame))
+  self.assertLessEqual(len(b'FAIL 74 1 117 503\n'),64)
+
  def test_historical_slow_snapshot_runs_after_child_kill_but_before_tools_stop(self):
   import subprocess
   actual_popen=subprocess.Popen;processes=[];events=[]

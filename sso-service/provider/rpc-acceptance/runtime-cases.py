@@ -40,6 +40,9 @@ CHILD_CHECKPOINTS.update({29: 'MIGRATION_BIND', 30: 'MIGRATION_EMAIL_DELIVERY', 
 CHILD_ASSERTIONS.update({73: 'MIGRATION_DELIVERY_EXPIRE_FAILED', 74: 'MIGRATION_DELIVERY_CLAIM_FAILED', 75: 'MIGRATION_DELIVERY_VALIDATE_FAILED', 76: 'MIGRATION_DELIVERY_VALIDATE_REJECTED', 77: 'MIGRATION_DELIVERY_METADATA_REJECTED', 78: 'MIGRATION_DELIVERY_DESTINATION_REJECTED', 79: 'MIGRATION_DELIVERY_CAPTURE_LIMIT', 80: 'MIGRATION_DELIVERY_SEND_REJECTED', 81: 'MIGRATION_DELIVERY_RECEIVE_REJECTED', 82: 'MIGRATION_DELIVERY_UNSENT_FINISH', 83: 'MIGRATION_DELIVERY_FINISH_REJECTED', 84: 'MIGRATION_DELIVERY_PHASE_UNBOUND', 85: 'MIGRATION_DELIVERY_PHASE_CLOSED', 86: 'MIGRATION_DELIVERY_PHASE_IDLE', 87: 'MIGRATION_DELIVERY_PHASE_EXPIRE', 88: 'MIGRATION_DELIVERY_PHASE_CLAIM', 89: 'MIGRATION_DELIVERY_PHASE_CLAIM_EMPTY', 90: 'MIGRATION_DELIVERY_PHASE_CLAIMED', 91: 'MIGRATION_DELIVERY_PHASE_VALIDATE', 92: 'MIGRATION_DELIVERY_PHASE_VALIDATED', 93: 'MIGRATION_DELIVERY_PHASE_METADATA', 94: 'MIGRATION_DELIVERY_PHASE_SEND', 95: 'MIGRATION_DELIVERY_PHASE_RECEIVE', 96: 'MIGRATION_DELIVERY_PHASE_CAPTURED', 97: 'MIGRATION_DELIVERY_PHASE_FINISH', 98: 'MIGRATION_DELIVERY_PHASE_ACCEPTED'})
 CHILD_CHECKPOINTS.update({50: 'HISTORICAL_ADMISSION', 51: 'HISTORICAL_CONFIGURATION', 52: 'HISTORICAL_PROFILE_SETUP', 53: 'HISTORICAL_PROVIDER_USER', 54: 'HISTORICAL_SMTP_SETUP', 55: 'HISTORICAL_CONTROLLER_BIND', 56: 'HISTORICAL_CONTROLLER_OBSERVE', 57: 'HISTORICAL_CONTROLLER_OUTCOMES', 58: 'HISTORICAL_WITNESS', 59: 'HISTORICAL_AUTHORIZATION', 60: 'HISTORICAL_COOKIE_AUTHORIZATION', 61: 'HISTORICAL_UNSELECTED_AUTHORIZATION', 62: 'HISTORICAL_AUTH_RESTART', 63: 'HISTORICAL_CONTACT_CHANGE', 64: 'HISTORICAL_CONTACT_UNVERIFY', 65: 'HISTORICAL_POLICY_DISABLE', 66: 'HISTORICAL_POLICY_RESTORE', 67: 'HISTORICAL_SMTP_BLOCK', 68: 'HISTORICAL_SMTP_RESTORE', 69: 'HISTORICAL_SMTP_REFUSAL', 70: 'HISTORICAL_COMPLETE_ACK'})
 CHILD_ASSERTIONS.update({14:"historical_runtime_contract"})
+CHILD_CHECKPOINTS.update({71: 'PURPOSE_OUTAGE_CONTEXT', 72: 'PURPOSE_OUTAGE_ORDINARY_BEFORE', 73: 'PURPOSE_OUTAGE_CHANNEL_OPEN', 74: 'PURPOSE_OUTAGE_DECISION', 75: 'PURPOSE_OUTAGE_EVIDENCE', 76: 'PURPOSE_OUTAGE_CHANNEL_CLOSE', 77: 'PURPOSE_OUTAGE_ORDINARY_AFTER'})
+CHILD_ASSERTIONS.update({100: 'PURPOSE_OUTAGE_OK', 101: 'PURPOSE_OUTAGE_CANCELLED', 102: 'PURPOSE_OUTAGE_UNKNOWN', 103: 'PURPOSE_OUTAGE_INVALID_ARGUMENT', 104: 'PURPOSE_OUTAGE_DEADLINE_EXCEEDED', 105: 'PURPOSE_OUTAGE_NOT_FOUND', 106: 'PURPOSE_OUTAGE_ALREADY_EXISTS', 107: 'PURPOSE_OUTAGE_PERMISSION_DENIED', 108: 'PURPOSE_OUTAGE_RESOURCE_EXHAUSTED', 109: 'PURPOSE_OUTAGE_FAILED_PRECONDITION', 110: 'PURPOSE_OUTAGE_ABORTED', 111: 'PURPOSE_OUTAGE_OUT_OF_RANGE', 112: 'PURPOSE_OUTAGE_UNIMPLEMENTED', 113: 'PURPOSE_OUTAGE_INTERNAL', 114: 'PURPOSE_OUTAGE_UNAVAILABLE', 115: 'PURPOSE_OUTAGE_DATA_LOSS', 116: 'PURPOSE_OUTAGE_UNAUTHENTICATED', 117: 'PURPOSE_OUTAGE_LOCAL_CHECK'})
+CHILD_ASSERTIONS.update({15:'purpose_peer_route',16:'purpose_peer_bound',17:'purpose_peer_reply'})
 CHILD_HTTP_STATUSES={0,200,201,202,204,302,303,400,401,403,404,409,415,422,429,500,502,503,504}
 child_checkpoint=0
 child_http_status=0
@@ -261,15 +264,40 @@ class MigrationPorts:
         self.exchange_signal('DELIVERY_CLOSED','PRIMARY_RESTORED',deadline)
 
 
+PURPOSE_OUTAGE_STEPS=('CONTEXT', 'ORDINARY_BEFORE', 'CHANNEL_OPEN', 'DECISION', 'EVIDENCE', 'CHANNEL_CLOSE', 'ORDINARY_AFTER')
+PURPOSE_OUTAGE_CODES=('OK', 'CANCELLED', 'UNKNOWN', 'INVALID_ARGUMENT', 'DEADLINE_EXCEEDED', 'NOT_FOUND', 'ALREADY_EXISTS', 'PERMISSION_DENIED', 'RESOURCE_EXHAUSTED', 'FAILED_PRECONDITION', 'ABORTED', 'OUT_OF_RANGE', 'UNIMPLEMENTED', 'INTERNAL', 'UNAVAILABLE', 'DATA_LOSS', 'UNAUTHENTICATED', 'LOCAL_CHECK')
+
+
+def purpose_outage_failure(raw):
+    if type(raw) is not bytes or len(raw)>1024:return None
+    try:value=C.parse_json(raw)
+    except C.Rejected:return None
+    if type(value) is not dict or set(value)!={'diagnostic','step','grpc_code'} or value['diagnostic']!='PURPOSE_OUTAGE_V1':return None
+    if type(value['step']) is not str or value['step'] not in PURPOSE_OUTAGE_STEPS:return None
+    if type(value['grpc_code']) is not str or value['grpc_code'] not in PURPOSE_OUTAGE_CODES:return None
+    return PURPOSE_OUTAGE_STEPS.index(value['step'])+71,'PURPOSE_OUTAGE_'+value['grpc_code']
+
+
 def peer_document(key,path,document,deadline):
+    global child_http_status
     C.require(path in ('retain-ordinary-session','migration-readback','migration-outage'),'purpose_peer_route')
     body=b'' if document is None else json.dumps(document,separators=(',',':')).encode('ascii')
     C.require(len(body)<=12288 and time.monotonic()<deadline,'purpose_peer_bound')
     request=urllib.request.Request('http://auth-service:9091/control/'+path,data=body,method='POST',
         headers={'X-ArMoney-Rpc-Control-Key':key,'Content-Type':'application/json'})
     opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),C.NoRedirect())
-    with opener.open(request,timeout=min(15,deadline-time.monotonic())) as response:
-        raw=response.read(1025);C.require(response.status==200 and len(raw)<=1024,'purpose_peer_reply')
+    try:response=opener.open(request,timeout=min(15,deadline-time.monotonic()))
+    except urllib.error.HTTPError as failure:response=failure
+    with response:
+        status=response.status
+        child_http_status=status if type(status) is int and status in CHILD_HTTP_STATUSES else 0
+        raw=response.read(1025)
+        if path=='migration-outage' and status==503:
+            diagnostic=purpose_outage_failure(raw)
+            if diagnostic is not None:
+                stage,label=diagnostic;checkpoint(stage);child_http_status=503
+                raise C.Rejected(label) from None
+        C.require(status==200 and len(raw)<=1024,'purpose_peer_reply')
         return C.parse_json(raw)
 
 

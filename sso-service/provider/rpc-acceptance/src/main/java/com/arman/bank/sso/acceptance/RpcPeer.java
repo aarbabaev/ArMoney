@@ -208,7 +208,8 @@ final class RpcPeer implements BindableService,AutoCloseable {
             else if(path.matches("/control/arm/(stage|lookup|confirm)/[1-9][0-9]{0,3}")){var parts=path.split("/");arm(parts[3],Integer.parseInt(parts[4]));}
             else {reply(exchange,404,"{}");return;}
             reply(exchange,200,state());
-        }catch(Exception unavailable){try{reply(exchange,503,"{}");}catch(Exception ignored){exchange.close();}}
+        }catch(OutageFailure failure){try{reply(exchange,503,failure.document());}catch(Exception ignored){exchange.close();}}
+        catch(Exception unavailable){try{reply(exchange,503,"{}");}catch(Exception ignored){exchange.close();}}
     }
     static String managedToken(String raw){
         // Closed one-field JSON: no escapes, duplicates, unknown keys or whitespace variants.
@@ -299,14 +300,31 @@ final class RpcPeer implements BindableService,AutoCloseable {
         }
         migrationWitness=w;
     }
-    private synchronized void migrationOutage()throws Exception{
-        var w=migrationWitness;requireManaged(w!=null);ordinaryHealthy();
-        try(var channel=migrationChannel()){
-            var stub=AuthMigrationRpcGrpc.newBlockingStub(channel.channel());
-            try{RpcCalls.boundedPurpose(stub,Duration.ofSeconds(3)).getDecision(decisionRequest(w));throw DriverSettings.refused();}catch(StatusRuntimeException error){requireManaged(error.getStatus().getCode()==Status.Code.UNAVAILABLE);}
-            try{RpcCalls.boundedPurpose(stub,Duration.ofSeconds(3)).getPublicationEvidence(evidenceRequest(w));throw DriverSettings.refused();}catch(StatusRuntimeException error){requireManaged(error.getStatus().getCode()==Status.Code.UNAVAILABLE);}
+    enum OutageStep { CONTEXT,ORDINARY_BEFORE,CHANNEL_OPEN,DECISION,EVIDENCE,CHANNEL_CLOSE,ORDINARY_AFTER }
+    static final class OutageFailure extends RuntimeException {
+        private final OutageStep step;private final String code;
+        OutageFailure(OutageStep step,Exception failure){
+            super("Purpose outage witness failed",null,false,false);this.step=Objects.requireNonNull(step);
+            code=failure instanceof StatusRuntimeException grpc?grpc.getStatus().getCode().name():
+                failure instanceof StatusException grpc?grpc.getStatus().getCode().name():"LOCAL_CHECK";
         }
-        ordinaryHealthy();
+        String document(){return "{\"diagnostic\":\"PURPOSE_OUTAGE_V1\",\"step\":\""+step.name()+"\",\"grpc_code\":\""+code+"\"}";}
+    }
+    private synchronized void migrationOutage()throws Exception{
+        OutageStep step=OutageStep.CONTEXT;
+        try{
+            var w=migrationWitness;requireManaged(w!=null);step=OutageStep.ORDINARY_BEFORE;ordinaryHealthy();
+            step=OutageStep.CHANNEL_OPEN;
+            try(var channel=migrationChannel()){
+                var stub=AuthMigrationRpcGrpc.newBlockingStub(channel.channel());
+                step=OutageStep.DECISION;
+                try{RpcCalls.boundedPurpose(stub,Duration.ofSeconds(3)).getDecision(decisionRequest(w));throw DriverSettings.refused();}catch(StatusRuntimeException error){if(error.getStatus().getCode()!=Status.Code.UNAVAILABLE)throw error;}
+                step=OutageStep.EVIDENCE;
+                try{RpcCalls.boundedPurpose(stub,Duration.ofSeconds(3)).getPublicationEvidence(evidenceRequest(w));throw DriverSettings.refused();}catch(StatusRuntimeException error){if(error.getStatus().getCode()!=Status.Code.UNAVAILABLE)throw error;}
+                step=OutageStep.CHANNEL_CLOSE;
+            }
+            step=OutageStep.ORDINARY_AFTER;ordinaryHealthy();
+        }catch(Exception failure){throw new OutageFailure(step,failure);}
     }
     private String state(){
         var out=new StringBuilder("{\"captured_enrollment\":").append(enrollment!=null).append(",\"captured_session\":").append(session!=null)
