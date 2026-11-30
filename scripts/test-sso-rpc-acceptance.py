@@ -259,6 +259,22 @@ class PackagedFixedReadinessTests(unittest.TestCase):
         opener.open.assert_called_once();self.assertLessEqual(opener.open.call_args.kwargs['timeout'],3)
 
 class PackagedTlsFailureDiagnosticsTests(unittest.TestCase):
+    def test_optional_direction_is_bounded_backward_compatible_and_never_success(self):
+        base=dict(self.failure(),mode='MISSING_CLIENT_CERT',stage='HANDSHAKE',failure_class='SOCKET_EXCEPTION')
+        self.assertIsNotNone(R.parse_tls_failure(json.dumps(base).encode(),'MISSING_CLIENT_CERT'))
+        for direction in ('READ','WRITE','UNKNOWN'):
+            row=dict(base,io_direction=direction)
+            parsed=R.parse_tls_failure(json.dumps(row).encode(),'MISSING_CLIENT_CERT')
+            self.assertEqual(direction,parsed['io_direction'])
+            adapter=R.PackagedAdapter.__new__(R.PackagedAdapter);adapter.deadline=R.time.monotonic()+30;adapter.runner=Mock();adapter.runner.compose=['docker','compose'];adapter.runner.data={'packaged_tls_modes':{'MISSING_CLIENT_CERT':{}}};adapter.runner.cid.return_value='a'*64;adapter.mutate=Mock()
+            adapter.runner.call.side_effect=[b'1',json.dumps(row).encode()]
+            with self.assertRaises(R.Refused):adapter.tls('MISSING_CLIENT_CERT',10)
+            self.assertEqual(1,adapter.tls_exit_code);self.assertEqual(direction,adapter.tls_failure['io_direction'])
+            self.assertEqual(direction,R.closed_packaged_failure({'packaged_tls_mode':'MISSING_CLIENT_CERT','packaged_tls_failure':parsed})['packaged_tls_failure']['io_direction'])
+        for row in (dict(base,io_direction='PRIVATE_CANARY'),dict(base,io_direction=True),dict(base,io_direction='READ',stage='CONNECT'),dict(base,io_direction='READ',failure_class='IO'),dict(base,io_direction='READ',extra='PRIVATE_CANARY'),dict(base,io_direction='READ',status='accepted')):
+            self.assertIsNone(R.parse_tls_failure(json.dumps(row).encode(),'MISSING_CLIENT_CERT'))
+        duplicate=json.dumps(dict(base,io_direction='READ')).replace('"io_direction": "READ"','"io_direction":"READ","io_direction":"WRITE"')
+        self.assertIsNone(R.parse_tls_failure(duplicate.encode(),'MISSING_CLIENT_CERT'))
     def failure(self):return {'phase':'packaged_tls','mode':'TRUSTED','status':'not_verified','stage':'CONTEXT','failure_class':'FILE_MISSING'}
     def test_nonzero_wait_reads_only_closed_failure_and_still_rejects(self):
         adapter=R.PackagedAdapter.__new__(R.PackagedAdapter);adapter.deadline=R.time.monotonic()+30;adapter.runner=Mock();adapter.runner.compose=['docker','compose'];adapter.runner.data={'packaged_tls_modes':{'TRUSTED':{}}};adapter.runner.cid.return_value='a'*64;adapter.mutate=Mock()

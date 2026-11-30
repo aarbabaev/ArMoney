@@ -28,13 +28,31 @@ public final class PackagedTlsProbeMain {
         if(failure instanceof java.io.IOException)return FailureClass.IO;
         return FailureClass.OTHER;
     }
+    enum IoDirection { READ, WRITE, UNKNOWN }
+    static IoDirection ioDirection(Exception failure) {
+        try {
+            var frames=failure.getStackTrace();
+            if(frames.length>32)return IoDirection.UNKNOWN;
+            boolean read=false,write=false;
+            for(var frame:frames){
+                String owner=frame.getClassName(),method=frame.getMethodName();
+                read|=owner.equals("sun.security.ssl.SSLSocketInputRecord")&&Set.of("read","readHeader","readFully").contains(method);
+                write|=owner.equals("sun.security.ssl.SSLSocketOutputRecord")&&Set.of("flush","encodeHandshake","encodeChangeCipherSpec","encodeAlert","deliver").contains(method);
+            }
+            return read==write?IoDirection.UNKNOWN:read?IoDirection.READ:IoDirection.WRITE;
+        }catch(RuntimeException unavailable){return IoDirection.UNKNOWN;}
+    }
     static final class ProbeFailure extends RuntimeException {
-        final Stage stage;final FailureClass kind;
-        ProbeFailure(Stage stage,Exception failure){super("Packaged TLS not verified",null,false,false);this.stage=stage;this.kind=failureClass(failure);}
+        final Stage stage;final FailureClass kind;final IoDirection direction;
+        ProbeFailure(Stage stage,Exception failure){super("Packaged TLS not verified",null,false,false);this.stage=stage;this.kind=failureClass(failure);this.direction=stage==Stage.HANDSHAKE&&kind==FailureClass.SOCKET_EXCEPTION?ioDirection(failure):null;}
     }
     static String failureReceipt(Mode mode,Stage stage,FailureClass kind){
         Objects.requireNonNull(stage);Objects.requireNonNull(kind);
         return "{\"phase\":\"packaged_tls\",\"mode\":\""+(mode==null?"UNKNOWN":mode.name())+"\",\"status\":\"not_verified\",\"stage\":\""+stage.name()+"\",\"failure_class\":\""+kind.name()+"\"}";
+    }
+    static String failureReceipt(Mode mode,ProbeFailure failure){
+        String base=failureReceipt(mode,failure.stage,failure.kind);
+        return failure.direction==null?base:base.substring(0,base.length()-1)+",\"io_direction\":\""+failure.direction.name()+"\"}";
     }
     record Settings(Mode mode, String trustPassword, String keyPassword) {
         @Override public String toString() { return "PackagedTlsSettings[REDACTED]"; }
@@ -156,7 +174,7 @@ public final class PackagedTlsProbeMain {
         try{
             settings=load(args,System.getenv());String outcome=probe(settings);stage=Stage.ASSERTION;
             System.out.println(receipt(settings.mode(),outcome));result=0;
-        }catch(ProbeFailure safe){System.out.println(failureReceipt(settings==null?null:settings.mode(),safe.stage,safe.kind));}
+        }catch(ProbeFailure safe){System.out.println(failureReceipt(settings==null?null:settings.mode(),safe));}
         catch(Exception unavailable){System.out.println(failureReceipt(settings==null?null:settings.mode(),stage,failureClass(unavailable)));}
         System.exit(result);
     }

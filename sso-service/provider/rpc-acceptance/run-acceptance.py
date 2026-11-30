@@ -605,10 +605,11 @@ PACKAGED_TLS_STAGES=('LOAD','CONTEXT','CONNECT','HANDSHAKE','ASSERTION')
 PACKAGED_TLS_CLASSES=('ILLEGAL_ARGUMENT','FILE_MISSING','FILE_ACCESS','SECURITY','SSL_HANDSHAKE','SSL','CONNECT','TIMEOUT','DNS','EOF_EXCEPTION','SOCKET_EXCEPTION','IO','OTHER')
 def closed_tls_failure(value,requested):
     if type(requested) is not str or requested not in PACKAGED_TLS_MODES:return None
-    if type(value) is not dict or set(value)!={'mode','stage','failure_class'}:return None
+    if type(value) is not dict or set(value) not in ({'mode','stage','failure_class'},{'mode','stage','failure_class','io_direction'}):return None
     if any(type(value[key]) is not str for key in value):return None
     if value['stage'] not in PACKAGED_TLS_STAGES or value['failure_class'] not in PACKAGED_TLS_CLASSES:return None
     if value['mode']!=requested and not(value['mode']=='UNKNOWN' and value['stage']=='LOAD'):return None
+    if 'io_direction' in value and (value['stage']!='HANDSHAKE' or value['failure_class']!='SOCKET_EXCEPTION' or value['io_direction'] not in ('READ','WRITE','UNKNOWN')):return None
     return dict(value)
 
 def parse_tls_failure(raw,requested):
@@ -621,8 +622,8 @@ def parse_tls_failure(raw,requested):
         return value
     try:value=json.loads(raw,object_pairs_hook=unique)
     except (ValueError,Refused):return None
-    if type(value) is not dict or set(value)!={'phase','mode','status','stage','failure_class'} or value['phase']!='packaged_tls' or value['status']!='not_verified':return None
-    return closed_tls_failure({key:value[key] for key in ('mode','stage','failure_class')},requested)
+    if type(value) is not dict or set(value) not in ({'phase','mode','status','stage','failure_class'},{'phase','mode','status','stage','failure_class','io_direction'}) or value['phase']!='packaged_tls' or value['status']!='not_verified':return None
+    return closed_tls_failure({key:item for key,item in value.items() if key not in ('phase','status')},requested)
 
 def closed_packaged_failure(value):
     if type(value) is not dict:return {}

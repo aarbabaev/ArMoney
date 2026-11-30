@@ -5,6 +5,28 @@ import java.util.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 class PackagedTlsProbeMainTest {
+    @Test void boundedDirectionUsesOnlyExactTransportFrameNamesAndRemainsFailure(){
+        var error=new java.net.SocketException("PRIVATE_CANARY"){
+            @Override public String getMessage(){throw new AssertionError();}
+            @Override public synchronized Throwable getCause(){throw new AssertionError();}
+        };
+        var read=new StackTraceElement("sun.security.ssl.SSLSocketInputRecord","read","PRIVATE_PATH",123);
+        var write=new StackTraceElement("sun.security.ssl.SSLSocketOutputRecord","flush","PRIVATE_PATH",456);
+        for(var direction:PackagedTlsProbeMain.IoDirection.values()){
+            error.setStackTrace(direction==PackagedTlsProbeMain.IoDirection.READ?new StackTraceElement[]{read}:direction==PackagedTlsProbeMain.IoDirection.WRITE?new StackTraceElement[]{write}:new StackTraceElement[]{read,write});
+            var failure=new PackagedTlsProbeMain.ProbeFailure(PackagedTlsProbeMain.Stage.HANDSHAKE,error);
+            assertEquals(direction,failure.direction);assertEquals(PackagedTlsProbeMain.FailureClass.SOCKET_EXCEPTION,failure.kind);
+            String receipt=PackagedTlsProbeMain.failureReceipt(PackagedTlsProbeMain.Mode.MISSING_CLIENT_CERT,failure);
+            assertTrue(receipt.contains("not_verified"));assertTrue(receipt.contains(direction.name()));assertFalse(receipt.contains("PRIVATE"));
+        }
+        for(var frames:List.of(new StackTraceElement[0],new StackTraceElement[]{new StackTraceElement("foreign.SSLSocketInputRecord","read","PRIVATE",1)},new StackTraceElement[]{new StackTraceElement("sun.security.ssl.SSLSocketInputRecord","decode","PRIVATE",1)})){
+            error.setStackTrace(frames);assertEquals(PackagedTlsProbeMain.IoDirection.UNKNOWN,PackagedTlsProbeMain.ioDirection(error));
+        }
+        var longTrace=new StackTraceElement[33];Arrays.fill(longTrace,read);error.setStackTrace(longTrace);
+        assertEquals(PackagedTlsProbeMain.IoDirection.UNKNOWN,PackagedTlsProbeMain.ioDirection(error));
+        assertNull(new PackagedTlsProbeMain.ProbeFailure(PackagedTlsProbeMain.Stage.CONNECT,error).direction);
+        assertNull(new PackagedTlsProbeMain.ProbeFailure(PackagedTlsProbeMain.Stage.HANDSHAKE,new java.io.EOFException()).direction);
+    }
     Properties properties() {
         var p = new Properties(); p.setProperty("mode", "TRUSTED");
         p.setProperty("trust_password", "a".repeat(64)); p.setProperty("key_password", "b".repeat(64)); return p;

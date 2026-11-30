@@ -247,6 +247,14 @@ It cannot turn a nonzero child exit, incomplete phase or unverified cleanup into
 success. Source tests and driver compilation do not establish that these runtime
 cases passed; packaged execution and deployment remain separate gates.
 
+Handshake socket failures may include the optional closed `io_direction` value
+`READ`, `WRITE` or `UNKNOWN`. Classification examines at most 32 exception
+frames against fixed JDK class/method pairs; absent, conflicting, foreign or
+oversized evidence remains unknown. It exports no exception message, cause,
+file path or stack. Older receipts remain accepted. This is diagnostic context,
+not cause proof: the original failure class, nonzero exit and TLS acceptance
+predicates remain unchanged.
+
 Packaged declares exactly two immutable native contacts while Auth and the SMS
 inbox are fresh. It genuinely enrolls the expiry victim after the original
 Baseline notice/session checks and before migration replaces the controller.
