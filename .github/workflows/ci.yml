@@ -162,6 +162,12 @@ jobs:
         run: |
           python3 scripts/test-local-ci-guards.py
           bash scripts/check-local-ci.sh
+      - name: Check private RPC and replica proof tooling on Linux
+        if: needs.impact.outputs.build == 'true'
+        timeout-minutes: 5
+        run: |
+          python3 -B scripts/test-sso-rpc-acceptance.py -v
+          python3 -B scripts/test-replica-process-ci.py -v
       - name: Compile, Spock, ArchUnit and PostgreSQL Testcontainers
         if: needs.impact.outputs.build == 'true'
         env:

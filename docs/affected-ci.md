@@ -1,5 +1,12 @@
 # Affected CI checks
 
+The existing Linux build job runs the complete private-RPC and replica-proof
+Python suites after toolchain/daemon isolation and before Gradle. This includes
+POSIX-only guards and actual Compose configuration rendering. Configuration-only
+checks still require a working Docker CLI and Compose plugin; a disabled desktop
+integration shim is not a Linux Compose environment. The step has a five-minute
+bound and does not replace Gradle, database or runtime acceptance.
+
 Pull requests select checks from the complete merge-base-to-head Git diff. The
 selector verifies the checked-out head and handles deletions and both sides of
 renames. Missing history or unknown paths select the full suite; invalid head
