@@ -203,6 +203,39 @@ class PackagedFixedReadinessTests(unittest.TestCase):
         with patch.object(urllib.request,'build_opener',return_value=opener):self.assertFalse(function(time.monotonic()+5))
         opener.open.assert_called_once();self.assertLessEqual(opener.open.call_args.kwargs['timeout'],3)
 
+class PackagedPeerAttemptDiagnosticsTests(unittest.TestCase):
+    def test_original_restart_deadline_retains_last_attempt_then_resets_on_next_success(self):
+        clock=[0.0];failure=R.CommandFailure(7);failure.metadata.update(packaged_peer_http_status=401,stderr_category='unclassified')
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);(root/'peer.properties').write_bytes(b'mode=peer\n')
+            runner=Mock();runner.directory=root;runner.data={'inject':{'auth-service':{'peer.properties':'peer.properties'}}}
+            adapter=R.PackagedAdapter.__new__(R.PackagedAdapter);adapter.runner=runner;adapter.deadline=900;adapter.mutate=Mock();adapter.remote=Mock(side_effect=failure)
+            with patch.object(R.time,'monotonic',side_effect=lambda:clock[0]),patch.object(R.time,'sleep',side_effect=lambda _:clock.__setitem__(0,31)):
+                with self.assertRaises(R.Refused):adapter.restart_peer(30)
+            self.assertTrue(adapter.peer_deadline_exhausted);self.assertEqual(401,adapter.peer_last_attempt['http_status']);self.assertEqual(7,adapter.peer_last_attempt['exit_code']);adapter.remote.assert_called_once()
+            clock[0]=0;adapter.remote=Mock(return_value={'peer_ready':True})
+            with patch.object(R.time,'monotonic',side_effect=lambda:clock[0]):adapter.restart_peer(30)
+            self.assertFalse(adapter.peer_deadline_exhausted);self.assertEqual({},adapter.peer_last_attempt);adapter.remote.assert_called_once()
+    def test_actual_nonzero_child_preserves_only_fixed_same_http_marker_and_command_metadata(self):
+        import sys
+        runner=R.Runner.__new__(R.Runner);runner.manual=None;runner.environment=dict(os.environ)
+        with self.assertRaises(R.CommandFailure) as caught:runner.call([sys.executable,'-c',"import sys;sys.stderr.write('ARMONEY_PACKAGED_PEER_HTTP=403\\nPRIVATE_CANARY');sys.exit(7)"])
+        safe=R.packaged_command_facts(caught.exception.metadata)
+        self.assertEqual(403,safe['http_status']);self.assertEqual(7,safe['exit_code']);self.assertNotIn('PRIVATE',repr(safe))
+        for raw in (b'ARMONEY_PACKAGED_PEER_HTTP=999',b'private ARMONEY_PACKAGED_PEER_HTTP=403',b'ARMONEY_PACKAGED_PEER_HTTP=403\nARMONEY_PACKAGED_PEER_HTTP=401',b'ARMONEY_PACKAGED_PEER_HTTP=PRIVATE_CANARY'):
+            self.assertIsNone(R.peer_http_status((b'',raw)))
+    def test_closed_local_trace_filters_foreign_paths_unknown_functions_and_private_values(self):
+        try:R.require(False)
+        except Exception as error:trace=R.packaged_trace(error)
+        self.assertTrue(trace);self.assertTrue(all(frame['function']=='require' for frame in trace))
+        value=R.closed_packaged_failure({'packaged_failure_trace':trace,'peer_deadline_exhausted':True,'peer_last_attempt':{'exit_code':7,'http_status':503,'raw':'PRIVATE_CANARY'}})
+        self.assertNotIn('PRIVATE',repr(value));self.assertEqual(503,value['peer_last_attempt']['http_status'])
+        for bad in ([{'function':'PRIVATE_CANARY','line':1}],[{'function':'require','line':True}],trace*9):
+            self.assertNotIn('packaged_failure_trace',R.closed_packaged_failure({'packaged_failure_trace':bad}))
+        scope={};exec(compile("def remote():\n raise RuntimeError('PRIVATE_CANARY')",'C:/private/run-acceptance.py','exec'),scope)
+        try:scope['remote']()
+        except Exception as error:self.assertEqual([],R.packaged_trace(error))
+
 class PackagedFailureFactsTests(unittest.TestCase):
     def runner(self):
         runner=R.Runner.__new__(R.Runner);runner.data={'packaged_victim':{},'packaged_tls_modes':{},'built_sources':{},'images':{},'source_revision':'a'*40,'source_archive_sha256':'b'*64};runner.cases=list(R.RUNTIME_CASES);runner.execution_kind='manual-owned-dind';runner.victim_enrolled=True

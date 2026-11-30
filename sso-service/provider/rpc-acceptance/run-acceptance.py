@@ -575,6 +575,31 @@ def closed_historical_clock(value):
 
 
 PACKAGED_SUBSTEPS=frozenset(('DATABASES','BASELINE_STOP','BASELINE_REMOVE','TOOLS_START','TOOLS_FILES','TOOLS_INJECT','PEER_STOP','PEER_REMOVE','PEER_START','PEER_INJECT','PEER_RELEASE','PEER_READY','SSO_STOP','SSO_REMOVE','SSO_START','SSO_INJECT','SSO_RELEASE','SSO_READY','CLOSED_STOP','CLOSED_STATE','CLOSED_SOCKET','PACKAGED_STOP','PACKAGED_REMOVE','PACKAGED_ABSENCE','FINAL_IMAGE','RECEIPT_BUDGET','REMOTE_ADMISSION','SOCKET_RESULT'))
+PACKAGED_TRACE_FUNCTIONS=frozenset(('execute_packaged','__init__','budget','mutate','remote','setup','restart_peer','augment_enabled_without_network','stop','stopped','start','observe','tls','typed_observation','capture_genuine_session','observe_captured_session','realm_session_policy','wait_quiescent','remove','close','closure_inspect','closure_actor','closure_network','live_closure_binding','stopped_closure_binding','cid','call','require','inject','inject_bytes','release','manual_guard','verify_source'))
+def packaged_trace(error):
+    frames=[];trace=error.__traceback__
+    while trace is not None:
+        code=trace.tb_frame.f_code
+        if Path(code.co_filename).resolve()==Path(__file__).resolve() and code.co_name in PACKAGED_TRACE_FUNCTIONS and 1<=trace.tb_lineno<=10000:
+            frames.append({'function':code.co_name,'line':trace.tb_lineno})
+        trace=trace.tb_next
+    return frames[-8:]
+
+def packaged_command_facts(value):
+    if type(value) is not dict:return {}
+    out={}
+    if type(value.get('exit_code')) is int and -65536<=value['exit_code']<=65535:out['exit_code']=value['exit_code']
+    for key in ('timeout','output_overflow','incomplete_stream'):
+        if type(value.get(key)) is bool:out[key]=value[key]
+    if type(value.get('stderr_category')) is str and value['stderr_category'] in STDERR_CATEGORIES:out['stderr_category']=value['stderr_category']
+    if type(value.get('packaged_peer_http_status')) is int and 100<=value['packaged_peer_http_status']<=599:out['http_status']=value['packaged_peer_http_status']
+    return out
+
+def peer_http_status(buffers):
+    matches=re.findall(rb'(?m)^ARMONEY_PACKAGED_PEER_HTTP=([1-5][0-9]{2})\r?$',bytes(buffers[1]))
+    return int(matches[0]) if len(matches)==1 else None
+
+
 def closed_packaged_failure(value):
     if type(value) is not dict:return {}
     out={}
@@ -584,6 +609,15 @@ def closed_packaged_failure(value):
     if value.get('packaged_closure_proof')=='process_and_endpoint_removed':out['packaged_closure_proof']='process_and_endpoint_removed'
     if value.get('packaged_close_failed') is True:out['packaged_close_failed']=True
     if type(value.get('packaged_close_substep')) is str and value['packaged_close_substep'] in PACKAGED_SUBSTEPS:out['packaged_close_substep']=value['packaged_close_substep']
+    trace=value.get('packaged_failure_trace')
+    if type(trace) is list and len(trace)<=8 and all(type(frame) is dict and set(frame)=={'function','line'} and type(frame['function']) is str and frame['function'] in PACKAGED_TRACE_FUNCTIONS and type(frame['line']) is int and 1<=frame['line']<=10000 for frame in trace):out['packaged_failure_trace']=[dict(frame) for frame in trace]
+    if type(value.get('peer_deadline_exhausted')) is bool:out['peer_deadline_exhausted']=value['peer_deadline_exhausted']
+    attempt=value.get('peer_last_attempt')
+    if type(attempt) is dict:
+        converted=dict(attempt)
+        if 'http_status' in converted:converted['packaged_peer_http_status']=converted.pop('http_status')
+        safe=packaged_command_facts(converted)
+        if safe:out['peer_last_attempt']=safe
     states=closed_dependency_states(value.get('packaged_states'),PACKAGED_SERVICES)
     if states:out['packaged_states']=states
     return out
@@ -823,9 +857,13 @@ try:
   key=C.read_private('/run/armoney-rpc/control.key').decode('ascii').strip()
   request=urllib.request.Request('http://packaged-peer:9091/control/'+paths[op],data=None if op=='peer_ready' else b'',method='GET' if op=='peer_ready' else 'POST',headers={'X-ArMoney-Rpc-Control-Key':key})
   opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),C.NoRedirect())
-  with opener.open(request,timeout=min(9,deadline-time.monotonic())) as response:
-   body=response.read(16385);need(response.status==200 and len(body)<=16384);result=C.parse_json(body)
-   if op=='peer_ready':need(type(result) is dict);result={'peer_ready':True}
+  try:
+   with opener.open(request,timeout=min(9,deadline-time.monotonic())) as response:
+    body=response.read(16385);need(response.status==200 and len(body)<=16384);result=C.parse_json(body)
+    if op=='peer_ready':need(type(result) is dict);result={'peer_ready':True}
+  except urllib.error.HTTPError as error:
+   if op=='peer_ready' and type(error.code) is int and 100<=error.code<=599:sys.stderr.write('ARMONEY_PACKAGED_PEER_HTTP='+str(error.code)+'\n')
+   error.close();raise
  elif op=='enroll':
   witness=load('packaged_registration','replica-managed-witness.py');result=witness.enroll(C,wire,deadline)
  elif op=='controller_ready':
@@ -930,6 +968,8 @@ class Runner:
             for thread in threads:thread.join(timeout=2)
             failure=CommandFailure(code, timeout=True, output_overflow=overflow.is_set())
             failure.metadata['stderr_category']=command_stderr_category(buffers)
+            status=peer_http_status(buffers)
+            if status is not None:failure.metadata['packaged_peer_http_status']=status
             if getattr(self,'current_operation',None) is not None:failure.metadata['injection']=dict(self.current_operation)
             if child_diagnostics:failure.metadata['child_receipts']=sanitized_child_receipts(buffers)
             if success_context is not None:failure.metadata['validated_success_receipts']=validated_success_receipts(buffers,success_context)
@@ -944,6 +984,8 @@ class Runner:
         if code != 0 or overflow.is_set() or any(thread.is_alive() for thread in threads):
             failure=CommandFailure(code, output_overflow=overflow.is_set(), incomplete_stream=any(thread.is_alive() for thread in threads))
             failure.metadata['stderr_category']=command_stderr_category(buffers)
+            status=peer_http_status(buffers)
+            if status is not None:failure.metadata['packaged_peer_http_status']=status
             if getattr(self,'current_operation',None) is not None:failure.metadata['injection']=dict(self.current_operation)
             if child_diagnostics:failure.metadata['child_receipts']=sanitized_child_receipts(buffers)
             if success_context is not None:failure.metadata['validated_success_receipts']=validated_success_receipts(buffers,success_context)
@@ -1527,8 +1569,10 @@ class Runner:
                 require(type(cases) is tuple and cases and all(type(case) is str for case in cases))
             except BaseException as error:
                 original_failure=error
-                try:error.packaged_failure_facts=adapter.failure_facts()
+                trace=packaged_trace(error)
+                try:error.packaged_failure_facts=closed_packaged_failure(adapter.failure_facts())
                 except Exception:error.packaged_failure_facts={'packaged_substep':getattr(adapter,'substep','DATABASES'),'packaged_snapshot_timing':'before_adapter_close','packaged_states':{role:{'state':'unavailable'} for role in PACKAGED_SERVICES}}
+                error.packaged_failure_facts['packaged_failure_trace']=trace
                 raise
             finally:
                 try:adapter.close()
@@ -1536,7 +1580,9 @@ class Runner:
                     if original_failure is not None:
                         original_failure.packaged_failure_facts.update(packaged_close_failed=True,packaged_close_substep=getattr(adapter,'substep','CLOSED_STOP'))
                     else:
+                        close_trace=packaged_trace(close_error)
                         close_error.packaged_failure_facts=adapter.safe_failure_facts('during_adapter_close_failure')
+                        close_error.packaged_failure_facts['packaged_failure_trace']=close_trace
                         raise
             phase='sso_packaged_'+name
             try:
@@ -1546,7 +1592,7 @@ class Runner:
                 require(all(image_ids[role]==self.data['images'][role] for role in image_ids))
                 adapter.substep='RECEIPT_BUDGET';adapter.budget(.001)
             except Exception as error:
-                error.packaged_failure_facts=adapter.safe_failure_facts('after_adapter_close_failure');raise
+                trace=packaged_trace(error);error.packaged_failure_facts=adapter.safe_failure_facts('after_adapter_close_failure');error.packaged_failure_facts['packaged_failure_trace']=trace;raise
             yield {'phase':phase,'status':'scoped_passed','execution_kind':self.execution_kind,'github_ci_green':False,
                 'source_revision':self.data['source_revision'],'source_archive_sha256':self.data['source_archive_sha256'],
                 'cases':list(cases),'image_ids':image_ids,'phase_cleanup_complete':True,'whole_issue_complete':False}
@@ -1617,6 +1663,8 @@ class PackagedAdapter:
                 states.update(closed_dependency_states({role:{'state':state.get('Status'),'exit_code':state.get('ExitCode'),'oom_killed':state.get('OOMKilled')}},PACKAGED_SERVICES))
             except Exception:pass
         facts['packaged_states']=states
+        if hasattr(self,'peer_deadline_exhausted'):facts['peer_deadline_exhausted']=self.peer_deadline_exhausted
+        if getattr(self,'peer_last_attempt',None):facts['peer_last_attempt']=dict(self.peer_last_attempt)
         if getattr(self,'socket_result',None) in ('REFUSED','CONNECTED','TIMEOUT','HOST_UNREACHABLE','NETWORK_UNREACHABLE','WOULD_BLOCK','OTHER'):facts['packaged_socket_result']=self.socket_result
         if getattr(self,'closure_proof',None)=='process_and_endpoint_removed':facts['packaged_closure_proof']='process_and_endpoint_removed'
         return closed_packaged_failure(facts)
@@ -1644,6 +1692,7 @@ class PackagedAdapter:
         self.restart_peer(self.budget(30))
 
     def restart_peer(self,timeout):
+        self.peer_deadline_exhausted=False;self.peer_last_attempt={}
         end=time.monotonic()+self.budget(timeout)
         self.substep='PEER_STOP'
         self.mutate(['--profile','packaged','stop','--timeout','5','packaged-peer'],min(10,end-time.monotonic()))
@@ -1660,10 +1709,13 @@ class PackagedAdapter:
         self.substep='PEER_READY'
         # Ownership/readiness of the real listener, never a synthetic serving flag.
         while True:
-            require(time.monotonic()<end)
+            if time.monotonic()>=end:
+                self.peer_deadline_exhausted=True;require(False)
+            self.peer_last_attempt={}
             try:
                 require(self.remote('peer_ready',min(9,end-time.monotonic()))=={'peer_ready':True});break
-            except CommandFailure:
+            except CommandFailure as failure:
+                self.peer_last_attempt=packaged_command_facts(failure.metadata)
                 time.sleep(min(.1,max(0,end-time.monotonic())))
 
     def augment_enabled_without_network(self,timeout):
