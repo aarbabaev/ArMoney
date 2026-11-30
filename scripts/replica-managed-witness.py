@@ -176,6 +176,32 @@ def initial_migration_provenance(headers,body):
     return 'UNKNOWN'
 
 
+def initial_migration_shape(headers,body):
+    """Closed observations only; MIME equivalence never changes provenance authority."""
+    if type(body) is not bytes:return None
+    content='OTHER'
+    try:
+        types=headers.get_all('Content-Type',[]) if hasattr(headers,'get_all') else [value for key,value in headers.items() if type(key) is str and key.lower()=='content-type']
+        if not types:content='MISSING'
+        elif len(types)>1:content='MULTIPLE'
+        elif type(types[0]) is str:
+            value=types[0]
+            if value in ('text/plain; charset=utf-8','text/html; charset=utf-8'):content='CANONICAL'
+            elif len(value)<=128 and re.fullmatch(r'(?i)text/(?:plain|html)\s*;\s*charset\s*=\s*(?:utf-8|"utf-8")',value):content='EQUIVALENT'
+    except (TypeError,AttributeError,ValueError):pass
+    body_shape=('EMPTY' if not body else 'GATEWAY_STATIC' if body==b'Migration request rejected' else 'AUTH_STATIC'
+                if body==b'<!doctype html><html lang="en"><head><meta charset="UTF-8"><title>ArMoney migration</title></head><body>Migration request unavailable.</body></html>' else 'OTHER')
+    return {'content_type_shape':content,'body_shape':body_shape,'body_length_bucket':'ZERO' if not body else 'NONZERO'}
+
+
+def valid_migration_shape(value):
+    return (type(value) is dict and set(value)=={'content_type_shape','body_shape','body_length_bucket'}
+            and type(value['content_type_shape']) is str and value['content_type_shape'] in ('CANONICAL','EQUIVALENT','MISSING','MULTIPLE','OTHER')
+            and type(value['body_shape']) is str and value['body_shape'] in ('GATEWAY_STATIC','AUTH_STATIC','EMPTY','OTHER')
+            and type(value['body_length_bucket']) is str and value['body_length_bucket'] in ('ZERO','NONZERO')
+            and ((value['body_shape']=='EMPTY')==(value['body_length_bucket']=='ZERO')))
+
+
 def migration_initial_status_factory(core,observation):
     class InitialMigrationWire(core.Wire):
         def request(self,url,**kwargs):
@@ -184,7 +210,10 @@ def migration_initial_status_factory(core,observation):
             if url=='https://fixture.local:8443/migration/legacy' and not kwargs:
                 status=response[0]
                 if type(status) is int and 100<=status<=599:observation['status']=status
-                if status==503:observation['provenance']=initial_migration_provenance(response[1],response[2])
+                if status==503:
+                    observation['provenance']=initial_migration_provenance(response[1],response[2])
+                    shape=initial_migration_shape(response[1],response[2])
+                    if valid_migration_shape(shape):observation['shape']=shape
             return response
     return InitialMigrationWire
 
@@ -194,9 +223,11 @@ def with_initial_migration_status(operation,observation):
     except Exception as error:
         error.__dict__.pop('migration_initial_http_status',None)
         error.__dict__.pop('migration_response_provenance',None)
+        error.__dict__.pop('migration_response_shape',None)
         status=observation.get('status')
         if type(status) is int and 100<=status<=599 and status!=200:error.migration_initial_http_status=status
         if status==503 and observation.get('provenance') in ('GATEWAY_REJECTION','AUTH_UNAVAILABLE','UNKNOWN'):error.migration_response_provenance=observation['provenance']
+        if status==503 and valid_migration_shape(observation.get('shape')):error.migration_response_shape=dict(observation['shape'])
         raise
     finally:observation.clear()
 
@@ -755,6 +786,8 @@ def failure_diagnostic(error, phase):
             'http_status':status if type(status) is int and 100<=status<=599 else None,'trace':frames[-6:]}
     provenance=getattr(error,'migration_response_provenance',None)
     if phase=='migration' and status==503 and type(provenance) is str and provenance in ('GATEWAY_REJECTION','AUTH_UNAVAILABLE','UNKNOWN'):result['migration_response_provenance']=provenance
+    shape=getattr(error,'migration_response_shape',None)
+    if phase=='migration' and status==503 and provenance in ('GATEWAY_REJECTION','AUTH_UNAVAILABLE','UNKNOWN') and valid_migration_shape(shape):result['migration_response_shape']=dict(shape)
     native=getattr(error,'native_delivery_read',None)
     if valid_native_delivery_diagnostic(native) and status==503 and phase in ('enroll_sender','enroll_recipient'):
         result['native_delivery_read']=dict(native)

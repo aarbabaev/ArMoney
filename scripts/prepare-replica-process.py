@@ -849,6 +849,7 @@ def managed_failure_metadata(stderr):
     if 'native_delivery_read' in value:expected.add('native_delivery_read')
     if 'registration_send_feedback' in value:expected.add('registration_send_feedback')
     if 'migration_response_provenance' in value:expected.add('migration_response_provenance')
+    if 'migration_response_shape' in value:expected.add('migration_response_shape')
     if set(value)!=expected:return None
     if value.get('phase')=='provision' and value['provision_stage'] not in ('config','token','absent','create','clients','roles','flows','actions','profiles','policies','activate','readback'):return None
     if value['phase'] not in ('provision','historical','enroll_sender','enroll_recipient','migration','OTHER'):return None
@@ -865,6 +866,14 @@ def managed_failure_metadata(stderr):
         if not valid_native_delivery_diagnostic(native) or native.get('diagnostic')!='NATIVE_DELIVERY_READ_V3' or native.get('read_purpose')!=feedback['read_purpose']:return None
     if 'migration_response_provenance' in value:
         if value.get('phase')!='migration' or value.get('http_status')!=503 or type(value['migration_response_provenance']) is not str or value['migration_response_provenance'] not in ('GATEWAY_REJECTION','AUTH_UNAVAILABLE','UNKNOWN'):return None
+    if 'migration_response_shape' in value:
+        shape=value['migration_response_shape']
+        if value.get('phase')!='migration' or value.get('http_status')!=503 or value.get('migration_response_provenance') not in ('GATEWAY_REJECTION','AUTH_UNAVAILABLE','UNKNOWN'):return None
+        if type(shape) is not dict or set(shape)!={'content_type_shape','body_shape','body_length_bucket'}:return None
+        if type(shape['content_type_shape']) is not str or shape['content_type_shape'] not in ('CANONICAL','EQUIVALENT','MISSING','MULTIPLE','OTHER'):return None
+        if type(shape['body_shape']) is not str or shape['body_shape'] not in ('GATEWAY_STATIC','AUTH_STATIC','EMPTY','OTHER'):return None
+        if type(shape['body_length_bucket']) is not str or shape['body_length_bucket'] not in ('ZERO','NONZERO'):return None
+        if (shape['body_shape']=='EMPTY')!=(shape['body_length_bucket']=='ZERO'):return None
     status=value['http_status']
     if status is not None and (type(status) is not int or not 100<=status<=599):return None
     if type(value['trace']) is not list or len(value['trace'])>6:return None

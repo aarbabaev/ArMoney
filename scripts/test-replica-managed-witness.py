@@ -17,6 +17,37 @@ spec.loader.exec_module(W)
 
 
 class Witness(unittest.TestCase):
+    def test_initial503_shapes_observe_mime_equivalence_without_reclassifying_unknown_or_retaining_private_bytes(self):
+        from email.message import Message
+        gateway=b'Migration request rejected'
+        auth=b'<!doctype html><html lang="en"><head><meta charset="UTF-8"><title>ArMoney migration</title></head><body>Migration request unavailable.</body></html>'
+        samples=[({'Content-Type':'text/plain; charset=utf-8'},gateway,'CANONICAL','GATEWAY_STATIC','NONZERO'),
+                 ({'Content-Type':'text/plain;charset=UTF-8'},gateway,'EQUIVALENT','GATEWAY_STATIC','NONZERO'),
+                 ({'Content-Type':'TEXT/HTML; charset="utf-8"'},b'PRIVATE_CANARY','EQUIVALENT','OTHER','NONZERO'),
+                 ({},b'','MISSING','EMPTY','ZERO'),({'Content-Type':'application/json'},b'PRIVATE_CANARY','OTHER','OTHER','NONZERO'),
+                 ({'Content-Type':'text/html;charset=UTF-8'},auth,'EQUIVALENT','AUTH_STATIC','NONZERO')]
+        duplicate=Message();duplicate['Content-Type']='text/plain';duplicate['Content-Type']='text/html';samples.append((duplicate,gateway,'MULTIPLE','GATEWAY_STATIC','NONZERO'))
+        for headers,body,content,kind,length in samples:
+            result=W.initial_migration_shape(headers,body)
+            self.assertEqual({'content_type_shape':content,'body_shape':kind,'body_length_bucket':length},result)
+            self.assertTrue(W.valid_migration_shape(result));self.assertNotIn('PRIVATE',json.dumps(result))
+        self.assertEqual('UNKNOWN',W.initial_migration_provenance(samples[1][0],gateway))
+        self.assertEqual('UNKNOWN',W.initial_migration_provenance({'Content-Type':'text/html;charset=UTF-8'},auth))
+        self.assertIsNone(W.initial_migration_shape({},object()))
+        self.assertFalse(W.valid_migration_shape({'content_type_shape':'MISSING','body_shape':'EMPTY','body_length_bucket':'NONZERO'}))
+    def test_same_initial503_shape_attaches_to_same_failure_then_clears_without_extra_requests(self):
+        core,_=W.drivers();observation={};factory=W.migration_initial_status_factory(core,observation);wire=factory.__new__(factory)
+        error=core.Rejected('PRIVATE_CANARY')
+        def operation():wire.request('https://fixture.local:8443/migration/legacy');raise error
+        with patch.object(core.Wire,'request',return_value=(503,{},b'')) as request:
+            with self.assertRaises(core.Rejected) as caught:W.with_initial_migration_status(operation,observation)
+        self.assertIs(error,caught.exception);request.assert_called_once();self.assertEqual({},observation)
+        actual=W.failure_diagnostic(error,'migration');self.assertEqual('UNKNOWN',actual['migration_response_provenance'])
+        self.assertEqual({'content_type_shape':'MISSING','body_shape':'EMPTY','body_length_bucket':'ZERO'},actual['migration_response_shape']);self.assertNotIn('PRIVATE',json.dumps(actual))
+        for status in (200,502):
+            with patch.object(core.Wire,'request',return_value=(status,{},b'PRIVATE_CANARY')):
+                with self.assertRaises(core.Rejected):W.with_initial_migration_status(operation,observation)
+            self.assertFalse(hasattr(error,'migration_response_shape'));self.assertEqual({},observation)
     def test_feedback_contract_matches_actual_provider_literals_and_ftl_sibling_structure(self):
         root=Path(__file__).resolve().parents[1]
         source=(root/'sso-service/provider/src/main/java/com/arman/bank/sso/VerificationAction.java').read_text()

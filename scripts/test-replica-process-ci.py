@@ -18,6 +18,23 @@ spec=importlib.util.spec_from_file_location('replica_builder',ROOT/'scripts/prep
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 
 class ReplicaBuilder(unittest.TestCase):
+    def test_initial_migration503_shape_is_closed_scoped_and_not_provenance_authority(self):
+        base={'phase':'migration','exception_type':'OTHER','http_status':503,'trace':[],'migration_response_provenance':'UNKNOWN',
+              'migration_response_shape':{'content_type_shape':'MISSING','body_shape':'EMPTY','body_length_bucket':'ZERO'}}
+        def envelope(value):return json.dumps({'managed_failure':value})+'\nManaged replica preparation non-PASS; private diagnostics withheld'
+        self.assertEqual(base,m.managed_failure_metadata(envelope(base)))
+        for shape in ({'content_type_shape':'EQUIVALENT','body_shape':'AUTH_STATIC','body_length_bucket':'NONZERO'},
+                      {'content_type_shape':'CANONICAL','body_shape':'GATEWAY_STATIC','body_length_bucket':'NONZERO'}):
+            actual=copy.deepcopy(base);actual['migration_response_shape']=shape
+            self.assertEqual('UNKNOWN',m.managed_failure_metadata(envelope(actual))['migration_response_provenance'])
+        for key,entry in (('phase','enroll_sender'),('http_status',200),('http_status',502),('migration_response_provenance','PRIVATE_CANARY')):
+            actual=copy.deepcopy(base);actual[key]=entry;self.assertIsNone(m.managed_failure_metadata(envelope(actual)))
+        actual=copy.deepcopy(base);actual.pop('migration_response_provenance');self.assertIsNone(m.managed_failure_metadata(envelope(actual)))
+        for shape in ({'content_type_shape':'PRIVATE_CANARY','body_shape':'EMPTY','body_length_bucket':'ZERO'},
+                      {'content_type_shape':'MISSING','body_shape':'EMPTY','body_length_bucket':'NONZERO'},
+                      {'content_type_shape':'MISSING','body_shape':'EMPTY','body_length_bucket':True},
+                      {'content_type_shape':'MISSING','body_shape':'EMPTY','body_length_bucket':'ZERO','raw_body':'PRIVATE_CANARY'}):
+            actual=copy.deepcopy(base);actual['migration_response_shape']=shape;self.assertIsNone(m.managed_failure_metadata(envelope(actual)))
     def test_first_email_send_feedback_is_closed_and_bound_only_to_matching_native_v3_failure(self):
         native={'diagnostic':'NATIVE_DELIVERY_READ_V3','read_stage':'DB_ACCEPTANCE','failure_kind':'DEADLINE','worker_state':'NOT_CLAIMED','smtp_health':'HEALTHY','read_purpose':'REGISTRATION_EMAIL','challenge_state':'ENROLLMENT_MISSING','outbox_state':'NONE','attempt_bucket':'NONE'}
         value={'phase':'enroll_recipient','exception_type':'OTHER','http_status':503,'trace':[],'native_delivery_read':native,'registration_send_feedback':{'read_purpose':'REGISTRATION_EMAIL','kind':'VERIFICATION_UNAVAILABLE'}}
