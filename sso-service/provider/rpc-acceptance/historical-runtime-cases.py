@@ -26,6 +26,7 @@ SELECTED='com.armoney.android:/oauth/callback'
 UNSELECTED=ORIGIN+'/oauth/callback'
 HISTORICAL_STAGES={50: 'HISTORICAL_ADMISSION', 51: 'HISTORICAL_CONFIGURATION', 52: 'HISTORICAL_PROFILE_SETUP', 53: 'HISTORICAL_PROVIDER_USER', 54: 'HISTORICAL_SMTP_SETUP', 55: 'HISTORICAL_CONTROLLER_BIND', 56: 'HISTORICAL_CONTROLLER_OBSERVE', 57: 'HISTORICAL_CONTROLLER_OUTCOMES', 58: 'HISTORICAL_WITNESS', 59: 'HISTORICAL_AUTHORIZATION', 60: 'HISTORICAL_COOKIE_AUTHORIZATION', 61: 'HISTORICAL_UNSELECTED_AUTHORIZATION', 62: 'HISTORICAL_AUTH_RESTART', 63: 'HISTORICAL_CONTACT_CHANGE', 64: 'HISTORICAL_CONTACT_UNVERIFY', 65: 'HISTORICAL_POLICY_DISABLE', 66: 'HISTORICAL_POLICY_RESTORE', 67: 'HISTORICAL_SMTP_BLOCK', 68: 'HISTORICAL_SMTP_RESTORE', 69: 'HISTORICAL_SMTP_REFUSAL', 70: 'HISTORICAL_COMPLETE_ACK'}
 HISTORICAL_STAGES.update({81: 'HISTORICAL_PUBLIC_SSO', 82: 'HISTORICAL_PUBLIC_ME', 83: 'HISTORICAL_PUBLIC_LOGOUT', 84: 'HISTORICAL_TOKEN', 85: 'HISTORICAL_INTROSPECTION'})
+HISTORICAL_STAGES.update({86:"HISTORICAL_CONTACT_CHANGE",87:"HISTORICAL_CONTACT_UNVERIFY"})
 HISTORICAL_HTTP_STATUSES={0,200,201,202,204,302,303,400,401,403,404,409,415,422,429,500,502,503,504}
 HISTORICAL_CORE_LABELS={'http_status':42,'token_schema':43,'inactive_token':44,'unexpected_proof':45,'missing_proof':46,
     'proof_event':47,'proof_value':48,'jwt':49,'id_nonce':50,'id_binding':51,'id_proof':52,'missing_form':9,
@@ -33,6 +34,25 @@ HISTORICAL_CORE_LABELS={'http_status':42,'token_schema':43,'inactive_token':44,'
     'callback_state':58,'callback_code':59,'callback_issuer':60,'body_bound':61,'json':62,'duplicate_field':63}
 HISTORICAL_WITNESS_SOURCE_SHA256='600587a5e3391002e06e19c9201f9b2d7b98071f6b5455d5df81feb389359cd7'
 HISTORICAL_WITNESS_CHECKS={('evidence', 36): 200, ('evidence', 37): 201, ('evidence', 38): 202, ('token_failure', 51): 203, ('token_failure', 53): 204, ('token_failure', 55): 205, ('completed_receipt', 59): 206, ('completed_receipt', 61): 207, ('await_refusal_then_logout', 70): 208, ('await_refusal_then_logout', 71): 209, ('execute', 112): 210, ('execute', 113): 211, ('execute', 114): 212, ('execute', 115): 213, ('execute', 117): 214, ('execute', 119): 215, ('bounded', 124): 216, ('smtp', 131): 217, ('smtp', 132): 218, ('stable', 144): 219, ('inspect', 152): 220, ('inspect', 153): 221, ('inspect', 155): 222, ('inspect', 158): 223, ('exchange', 164): 224, ('exchange', 166): 225, ('control', 170): 226, ('control', 173): 227, ('sent', 178): 228, ('execute', 184): 229, ('execute', 185): 230, ('execute', 190): 231, ('execute', 194): 232, ('execute', 195): 233, ('execute', 208): 234, ('execute', 210): 235, ('execute', 211): 236, ('execute', 220): 237, ('execute', 229): 238, ('execute', 233): 239, ('execute', 244): 240, ('execute', 252): 241, ('execute', 273): 242, ('execute', 276): 243, ('execute', 281): 244, ('execute', 293): 245, ('execute', 314): 246, ('execute', 316): 247, ('execute', 331): 248}
+HISTORICAL_CONTACT_COUNTS=('candidate_count','intent_count','pending_count','sent_count','excluded_count','session_count')
+historical_count_context={'last':None,'baseline':None,'accepted':None,'baseline_accepted':None,'mutation':None}
+
+
+def cache_historical_counts(value):
+    valid=type(value) is dict and set(value)==set(HISTORICAL_CONTACT_COUNTS)
+    valid=valid and all(type(value[key]) is int and 0<=value[key]<=4096 for key in HISTORICAL_CONTACT_COUNTS)
+    valid=valid and value['pending_count']+value['sent_count']+value['excluded_count']<=value['intent_count']
+    historical_count_context['last']=tuple(value[key] for key in HISTORICAL_CONTACT_COUNTS) if valid else None
+
+
+def historical_contact_failure():
+    before=historical_count_context['baseline'];closed=historical_count_context['last'];mutation=historical_count_context['mutation']
+    if type(before) is not tuple or type(closed) is not tuple or mutation not in ('CHANGE','UNVERIFY'):return None
+    # These are only cached, schema-checked integer comparisons. SMTP is not read here.
+    checks=(closed[1]==before[1]+1,closed[4]==before[4]+1,closed[3]==before[3])
+    return (86 if mutation=='CHANGE' else 87),300+sum((1<<index) for index,value in enumerate(checks) if value)
+
+
 historical_stage=50
 historical_http_status=0
 
@@ -59,19 +79,28 @@ def observe_wire(wire):
 
 def failure_frame(error):
     kind={C.Rejected:1,RuntimeError:2,HistoricalRejected:2,ValueError:3,KeyError:4,OSError:5,TimeoutError:6}.get(type(error),0)
-    assertion=14 if type(error) is HistoricalRejected else 0
+    assertion=14 if type(error) is HistoricalRejected else 0;direct_frozen_require=False
     if type(error) is C.Rejected and len(error.args)==1 and type(error.args[0]) is str:
         assertion=HISTORICAL_CORE_LABELS.get(error.args[0],0)
     if type(error) is RuntimeError:
         # Exact frozen source callsites only. Never consult exception arguments or frame locals.
-        expected=(HERE/'historical-login-notice-witness.py').resolve();tb=error.__traceback__
+        expected=(HERE/'historical-login-notice-witness.py').resolve();tb=error.__traceback__;direct_frozen_require=False
         while tb is not None:
             try:known=Path(tb.tb_frame.f_code.co_filename).resolve()==expected
             except (OSError,ValueError,RuntimeError):known=False
             code=HISTORICAL_WITNESS_CHECKS.get((tb.tb_frame.f_code.co_name,tb.tb_lineno)) if known else None
             if code is not None:assertion=code
+            if known and (tb.tb_frame.f_code.co_name,tb.tb_lineno)==('execute',281):
+                next_frame=tb.tb_next
+                if next_frame is not None and next_frame.tb_next is None:
+                    try:direct_frozen_require=Path(next_frame.tb_frame.f_code.co_filename).resolve()==expected and next_frame.tb_frame.f_code.co_name=='require' and next_frame.tb_lineno==32
+                    except (OSError,ValueError,RuntimeError):direct_frozen_require=False
             tb=tb.tb_next
-    return ('FAIL %d %d %d %d\n'%(historical_stage,kind,assertion,historical_http_status)).encode('ascii')
+    stage=historical_stage
+    if assertion==HISTORICAL_WITNESS_CHECKS[('execute',281)] and direct_frozen_require:
+        contact=historical_contact_failure()
+        if contact is not None:stage,assertion=contact
+    return ('FAIL %d %d %d %d\n'%(stage,kind,assertion,historical_http_status)).encode('ascii')
 
 def require(value):
     if not value:raise HistoricalRejected() from None
@@ -135,6 +164,7 @@ class HistoricalPorts:
         self.capabilities=frozenset(('smtp_restart_logout','contact_changed','contact_unverified','initially_unverified','policy_removal','unselected_redirect'))
         self.refusal_origin=None
         self.control_pacer=C.ControlPacer(deadline)
+        historical_count_context.update(last=None,baseline=None,accepted=None,baseline_accepted=None,mutation=None)
     def require_custody(self,deadline):
         require(deadline<=self.deadline and time.monotonic()<deadline and os.environ.get('CI')=='true'
             and os.environ.get('ARMONEY_DISPOSABLE_CI')=='true' and self.wire.data['origin']==ORIGIN)
@@ -150,10 +180,17 @@ class HistoricalPorts:
             self.wire.deadline=min(deadline,time.monotonic()+4)
             status,_,raw=self.wire.request(ORIGIN+'/fixture/historical-login-notice/v1/'+operation,document=payload,
                 headers={'X-ArMoney-Production-Acceptance-Key':self.wire.data['controller_key']})
-            require(status==200 and len(raw)<=2048);return C.parse_json(raw)
+            require(status==200 and len(raw)<=2048)
+            result=C.parse_json(raw)
+            if operation=='outcomes':cache_historical_counts(result)
+            return result
         finally:self.wire.deadline=original
     def snapshot(self,deadline):return self.controller('outcomes',{},deadline)
-    def smtp_snapshot(self,deadline):self.require_custody(deadline);return self.sink.snapshot()
+    def smtp_snapshot(self,deadline):
+        self.require_custody(deadline);result=self.sink.snapshot()
+        valid=type(result) is dict and set(result)=={'accepted','failed'} and type(result['accepted']) is int and 0<=result['accepted']<=4096 and result['failed'] is False
+        historical_count_context['accepted']=result['accepted'] if valid else None
+        return result
     def observe_token(self,claims,deadline):
         require(claims.get('iss')==ORIGIN+'/sso/realms/armoney' and claims.get('sub')==self.subject)
         client=claims.get('client_id');require(client=='armoney-android' and claims.get('azp',client)==client)
@@ -177,7 +214,9 @@ class HistoricalPorts:
     def control(self,operation,deadline):
         checkpoint({'restart_auth':62,'change_contact':63,'unverify_contact':64,'notice_policy_disable':65,'notice_policy_restore':66,'smtp_block':67,'smtp_restore':68,'await_smtp_refusal':69}.get(operation,50))
         self.require_custody(deadline)
-        if operation=='smtp_block':self.refusal_origin=self.sink.set_blocked(True)
+        if operation=='smtp_block':
+            historical_count_context.update(baseline=historical_count_context['last'],baseline_accepted=historical_count_context['accepted'],mutation=None)
+            self.refusal_origin=self.sink.set_blocked(True)
         elif operation=='smtp_restore':self.sink.set_blocked(False)
         elif operation=='await_smtp_refusal':
             require(type(self.refusal_origin) is int)
@@ -187,6 +226,7 @@ class HistoricalPorts:
             sys.stdout.buffer.write(b'HISTORICAL_AUTH_RESTART\n');sys.stdout.buffer.flush()
             require(sys.stdin.buffer.readline(65)==b'HISTORICAL_AUTH_READY\n');self.require_custody(deadline)
         elif operation in ('change_contact','unverify_contact'):
+            historical_count_context['mutation']='CHANGE' if operation=='change_contact' else 'UNVERIFY'
             if operation=='change_contact':self.current=self.changed_recipient
             self.admin.call('PUT',self.admin.P.REALM+'/users/'+self.subject,204,{'email':self.current,'emailVerified':False},False)
         elif operation in ('notice_policy_disable','notice_policy_restore'):

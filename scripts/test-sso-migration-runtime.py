@@ -9,6 +9,15 @@ ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('migration_runtime',ROOT/'sso-service/provider/rpc-acceptance/runtime-cases.py')
 R=importlib.util.module_from_spec(spec);spec.loader.exec_module(R)
 class PortsTests(unittest.TestCase):
+ def test_contact_masks_keep_smtp_unobserved_unless_first_three_comparisons_true(self):
+  spec=importlib.util.spec_from_file_location('parent_contact_mask',ROOT/'sso-service/provider/rpc-acceptance/run-acceptance.py');parent=importlib.util.module_from_spec(spec);spec.loader.exec_module(parent)
+  for mask in range(8):
+   frame=('FAIL 86 2 %d 200\n'%(300+mask)).encode();self.assertLessEqual(len(frame),64)
+   value=parent.parse_duplex_failure(frame)
+   self.assertEqual(value['child_checkpoint'],'HISTORICAL_CONTACT_CHANGE')
+   self.assertTrue(value['child_assertion'].endswith('SMTP_FALSE' if mask==7 else 'SMTP_UNOBSERVED'))
+  self.assertIsNone(parent.parse_duplex_failure(b'FAIL 86 2 308 200\n'))
+
  def test_real_historical_witness_check_frame_is_accepted_only_by_explicit_parent_map(self):
   spec=importlib.util.spec_from_file_location('historical_check_contract',ROOT/'sso-service/provider/rpc-acceptance/historical-runtime-cases.py');h=importlib.util.module_from_spec(spec);spec.loader.exec_module(h)
   witness=h.load('real_historical_frozen','historical-login-notice-witness.py');h.checkpoint(57)

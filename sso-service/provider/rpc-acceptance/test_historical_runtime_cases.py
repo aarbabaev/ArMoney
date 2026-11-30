@@ -9,6 +9,56 @@ spec=importlib.util.spec_from_file_location('historical_live_ports',HERE/'histor
 H=importlib.util.module_from_spec(spec);spec.loader.exec_module(H)
 
 class PortTests(unittest.TestCase):
+    def contact_call(self,before,closed,smtp):
+        import ast,copy
+        path=HERE/'historical-login-notice-witness.py';tree=ast.parse(path.read_text())
+        statement=next(node for node in ast.walk(tree) if isinstance(node,ast.Expr) and node.lineno==281)
+        function=ast.FunctionDef(name='execute',args=ast.arguments(posonlyargs=[],args=[],kwonlyargs=[],kw_defaults=[],defaults=[]),body=[copy.deepcopy(statement)],decorator_list=[])
+        witness=H.load('frozen_contact_require','historical-login-notice-witness.py')
+        scope={'require':witness.require,'before':before,'closed':closed,'smtp':smtp,'accepted':5}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[function],type_ignores=[])),str(path),'exec'),scope)
+        H.checkpoint(57)
+        try:scope['execute']()
+        except RuntimeError as error:return H.failure_frame(error)
+        self.fail('Expected actual unchanged frozen assertion failure')
+    def test_actual_short_circuit_masks_never_turn_old_smtp_cache_into_current_truth(self):
+        before=dict(candidate_count=4,intent_count=4,pending_count=0,sent_count=2,excluded_count=2,session_count=4)
+        for mask in range(8):
+            closed=dict(before,intent_count=5 if mask&1 else 6,excluded_count=3 if mask&2 else 2,sent_count=2 if mask&4 else 1)
+            H.cache_historical_counts(before)
+            H.historical_count_context.update(baseline=H.historical_count_context['last'],accepted=999,baseline_accepted=5,mutation='CHANGE')
+            H.cache_historical_counts(closed);called=[]
+            frame=self.contact_call(before,closed,lambda:(called.append(True) or 6))
+            self.assertEqual(frame,('FAIL 86 2 %d 0\n'%(300+mask)).encode())
+            self.assertEqual(bool(called),mask==7)
+    def test_argument_callback_error_cannot_masquerade_as_false_smtp_comparison(self):
+        before=dict(candidate_count=4,intent_count=4,pending_count=0,sent_count=2,excluded_count=2,session_count=4)
+        closed=dict(before,intent_count=5,excluded_count=3)
+        H.cache_historical_counts(before);H.historical_count_context.update(baseline=H.historical_count_context['last'],mutation='UNVERIFY');H.cache_historical_counts(closed)
+        def unavailable():raise RuntimeError('PRIVATE_CANARY')
+        frame=self.contact_call(before,closed,unavailable)
+        self.assertEqual(frame,b'FAIL 57 2 0 0\n')
+        self.assertNotIn(b'PRIVATE',frame)
+        witness=H.load('callback_frozen_require','historical-login-notice-witness.py')
+        def nested_reject():witness.require(False)
+        self.assertEqual(self.contact_call(before,closed,nested_reject),b'FAIL 57 2 0 0\n')
+    def test_baseline_latches_last_validated_counts_and_control_kind_without_new_snapshot(self):
+        H.historical_count_context.update(last=None,baseline=None,accepted=None,baseline_accepted=None,mutation=None)
+        first=dict(candidate_count=4,intent_count=4,pending_count=0,sent_count=2,excluded_count=2,session_count=4)
+        latest=dict(first,intent_count=5,pending_count=1)
+        H.cache_historical_counts(first);H.cache_historical_counts(latest)
+        ports=self.ports();ports.sink.snapshot.return_value={'accepted':5,'failed':False}
+        ports.smtp_snapshot(ports.deadline);ports.control('smtp_block',ports.deadline)
+        self.assertEqual(H.historical_count_context['baseline'],tuple(latest[key] for key in H.HISTORICAL_CONTACT_COUNTS))
+        self.assertEqual(H.historical_count_context['baseline_accepted'],5)
+        ports.control('change_contact',ports.deadline);self.assertEqual(H.historical_count_context['mutation'],'CHANGE')
+        ports.control('unverify_contact',ports.deadline);self.assertEqual(H.historical_count_context['mutation'],'UNVERIFY')
+        ports.control('smtp_restore',ports.deadline);self.assertEqual(H.historical_count_context['mutation'],'UNVERIFY')
+        ports.control('smtp_block',ports.deadline);self.assertIsNone(H.historical_count_context['mutation'])
+        ports.sink.snapshot.assert_called_once()
+        for value in ({},dict(first,intent_count=True),dict(first,sent_count=4097),dict(first,pending_count=8),dict(first,private='PRIVATE_CANARY')):
+            H.cache_historical_counts(value);self.assertIsNone(H.historical_count_context['last'])
+
     def test_frozen_witness_hash_and_all_49_callsite_ids_match_exact_source(self):
         import ast,hashlib
         source=(HERE/'historical-login-notice-witness.py').read_bytes()
