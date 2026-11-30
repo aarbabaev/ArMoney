@@ -43,6 +43,7 @@ final class ProductionProviderAcceptanceMigration implements MigrationOperations
         @Override public Map<String,?> journal(Deadline d){return current().journal(d);}
         @Override public Map<String,?> deliveryDiagnostic(){var found=current;return found==null?emptyDiagnostic(closed?DeliveryPhase.CLOSED:DeliveryPhase.UNBOUND):found.deliveryDiagnostic();}
         @Override public void closeDelivery(){current().closeDelivery();}
+        @Override public void closeDelivery(Deadline deadline){current().closeDelivery(deadline);}
         @Override public synchronized void close(){if(closed)return;closed=true;if(current!=null)current.close();}
         @Override public String toString(){return "MigrationBinding[redacted]";}
     }
@@ -291,7 +292,21 @@ final class ProductionProviderAcceptanceMigration implements MigrationOperations
             return Map.of("stage_request",stage,"stage_ack",ack,"decision_id",row.get("decision_id",UUID.class).toString());
         }catch(Exception invalid){throw new Rejected(503);}
     });}
-    @Override public void closeDelivery(){deliveryClosed.set(true);worker.close();var thread=workerThread;if(thread!=null&&thread.isAlive())throw new Rejected(503);}
+    @Override public void closeDelivery(){closeDelivery(new Deadline());} // Finite teardown only; HTTP forwards its original deadline.
+    @Override public void closeDelivery(Deadline deadline){deliveryClosed.set(true);closeAndAwait(worker,()->workerThread,deadline);}
+    /** Executor termination signals before its Java worker Thread necessarily exits.
+     * Join only within the SAME admitted HTTP deadline, never acknowledge a mere closed flag. */
+    static void closeAndAwait(AutoCloseable worker,java.util.function.Supplier<Thread> observed,Deadline deadline){
+        deadline.remaining();
+        try{
+            worker.close();deadline.remaining();Thread thread=observed.get();
+            if(thread==Thread.currentThread())throw new Rejected(503);
+            if(thread!=null){TimeUnit.NANOSECONDS.timedJoin(thread,deadline.remaining());if(thread.isAlive())throw new Rejected(503);}
+            deadline.remaining();
+        }catch(InterruptedException interrupted){Thread.currentThread().interrupt();throw new Rejected(503);}
+        catch(Rejected rejected){throw rejected;}
+        catch(Exception unavailable){throw new Rejected(503);}
+    }
     private void closeAll(){boolean failed=false;for(int i=resources.size()-1;i>=0;i--)try{resources.get(i).close();}catch(Exception unavailable){failed=true;}if(failed)throw new Rejected(503);}
     @Override public void close(){if(!closed.compareAndSet(false,true))return;try{closeDelivery();}finally{closeAll();synchronized(captures){captures.clear();accepted.clear();}}}
     @Override public String toString(){return "ProductionProviderAcceptanceMigration[redacted]";}

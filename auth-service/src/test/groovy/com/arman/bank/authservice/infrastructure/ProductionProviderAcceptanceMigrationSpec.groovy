@@ -89,4 +89,50 @@ class ProductionProviderAcceptanceMigrationSpec extends Specification {
             [claim_count:true],[validated_count:-1],[send_count:65],[capture_count:null],[extra:'PRIVATE_SENTINEL']]
     }
 
+    /** A real pool whose wrapper stays alive AFTER ThreadPoolExecutor signals TERMINATED. */
+    static class PostTerminationThread implements AutoCloseable {
+        final java.util.concurrent.CountDownLatch terminated=new java.util.concurrent.CountDownLatch(1)
+        final java.util.concurrent.CountDownLatch release=new java.util.concurrent.CountDownLatch(1)
+        final java.util.concurrent.atomic.AtomicReference<Thread> physical=new java.util.concurrent.atomic.AtomicReference<>()
+        final java.util.concurrent.ScheduledThreadPoolExecutor pool
+        PostTerminationThread(){
+            pool=new java.util.concurrent.ScheduledThreadPoolExecutor(1,{Runnable command->
+                def thread=new Thread({->command.run();Thread.interrupted();terminated.countDown();release.await(10,java.util.concurrent.TimeUnit.SECONDS)} as Runnable,'fixture-post-termination-worker')
+                thread.daemon=true;physical.set(thread);thread
+            } as java.util.concurrent.ThreadFactory)
+            pool.submit({->} as Runnable).get(1,java.util.concurrent.TimeUnit.SECONDS)
+        }
+        void close(){pool.shutdownNow();if(!pool.awaitTermination(1,java.util.concurrent.TimeUnit.SECONDS))throw new IllegalStateException('Owned pool termination failed')}
+        void finish(){release.countDown();pool.shutdownNow();physical.get()?.join(1000);assert !physical.get().alive}
+    }
+    def 'closed acknowledgement waits for actual worker thread exit after real executor termination'(){
+        given:def worker=new PostTerminationThread();def executor=java.util.concurrent.Executors.newSingleThreadExecutor()
+        def deadline=new ProductionProviderAcceptanceController.Deadline()
+        when:def stopped=executor.submit({->ProductionProviderAcceptanceMigration.closeAndAwait(worker,{worker.physical.get()},deadline);true} as java.util.concurrent.Callable<Boolean>)
+        assert worker.terminated.await(1,java.util.concurrent.TimeUnit.SECONDS)
+        then:worker.pool.terminated;worker.physical.get().alive;!stopped.done
+        when:worker.release.countDown()
+        then:stopped.get(2,java.util.concurrent.TimeUnit.SECONDS);!worker.physical.get().alive
+        cleanup:worker?.finish();executor?.shutdownNow();executor?.awaitTermination(2,java.util.concurrent.TimeUnit.SECONDS)
+    }
+    def 'original four second close deadline rejects a still alive post termination worker without invented acknowledgement'(){
+        given:def worker=new PostTerminationThread();def deadline=new ProductionProviderAcceptanceController.Deadline()
+        when:ProductionProviderAcceptanceMigration.closeAndAwait(worker,{worker.physical.get()},deadline)
+        then:def rejected=thrown(ProductionProviderAcceptanceController.Rejected);rejected.status==503
+        worker.pool.terminated;worker.physical.get().alive
+        cleanup:worker?.finish()
+    }
+    def 'interruption during bounded physical join preserves interruption and cannot acknowledge closed'(){
+        given:def worker=new PostTerminationThread();def executor=java.util.concurrent.Executors.newSingleThreadExecutor()
+        def caller=new java.util.concurrent.atomic.AtomicReference<Thread>();def interrupted=new java.util.concurrent.atomic.AtomicBoolean()
+        when:def stopped=executor.submit({->
+            caller.set(Thread.currentThread())
+            try{ProductionProviderAcceptanceMigration.closeAndAwait(worker,{worker.physical.get()},new ProductionProviderAcceptanceController.Deadline());return 200}
+            catch(ProductionProviderAcceptanceController.Rejected rejection){interrupted.set(Thread.currentThread().isInterrupted());return rejection.status}
+        } as java.util.concurrent.Callable<Integer>)
+        assert worker.terminated.await(1,java.util.concurrent.TimeUnit.SECONDS);caller.get().interrupt()
+        then:stopped.get(2,java.util.concurrent.TimeUnit.SECONDS)==503;interrupted.get();worker.physical.get().alive
+        cleanup:worker?.finish();executor?.shutdownNow();executor?.awaitTermination(2,java.util.concurrent.TimeUnit.SECONDS)
+    }
+
 }

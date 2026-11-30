@@ -37,6 +37,7 @@ public final class ProductionProviderAcceptanceController implements AutoCloseab
         Map<String,?> journal(Deadline deadline) throws Exception;
         default Map<String,?> deliveryDiagnostic(){return null;}
         void closeDelivery();
+        default void closeDelivery(Deadline deadline){deadline.remaining();closeDelivery();deadline.remaining();}
     }
     interface HistoricalOperations {
         Map<String,?> bind(Map<String,String> context,Deadline deadline);
@@ -119,7 +120,7 @@ public final class ProductionProviderAcceptanceController implements AutoCloseab
                         case "bind_migration_context"->migration.bind(Collections.unmodifiableMap(context),deadline);
                         case "migration_read_delivery"->migration.delivery(purpose,issue,deadline);
                         case "migration_journal"->migration.journal(deadline);
-                        case "close_migration_delivery"->{migration.closeDelivery();yield Map.of("state","closed");}
+                        case "close_migration_delivery"->{migration.closeDelivery(deadline);yield Map.of("state","closed");}
                         case "outcomes"->outcomes(selected.outcomes(deadline));
                         case "notice_outcomes"->noticeOutcomes(selected.notices(deadline));
                         case "historical_bind"->historical.bind(Collections.unmodifiableMap(context),deadline);
