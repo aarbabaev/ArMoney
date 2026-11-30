@@ -202,6 +202,11 @@ canonical session/user IDs after checking the actual provider session. The
 fresh-realm provisioner's transport retains its narrower method policy. Fixed
 internal paths, existing admin authorization and absence readbacks remain
 mandatory; this helper is not a persistent-realm administration interface.
+Shutdown checks retain the IPv4 of the live, exactly admitted SSO actor in RAM.
+After verifying that same actor exited and its owned network did not reassign
+the address, the fixture probes only that address on port 9090. Only connection
+refusal proves closure; DNS loss, timeouts and other errors cannot pass. Live
+observations and the original shared stop deadline remain unchanged.
 
 `-Mode Historical` is a separate disposable proof for historical login notices.
 It requires ten explicit outcomes, including real stock provider verification,

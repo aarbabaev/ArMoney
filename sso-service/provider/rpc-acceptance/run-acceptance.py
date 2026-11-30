@@ -737,12 +737,19 @@ class CommandFailure(Exception):
 
 
 PACKAGED_REMOTE=r'''
-import importlib.util,json,socket,sys,time,urllib.request,urllib.error,re,uuid,http.client,threading
+import importlib.util,json,socket,sys,time,urllib.request,urllib.error,re,uuid,http.client,threading,ipaddress,errno
 from pathlib import Path
 def need(value):
  if not value:raise ValueError('packaged_hook_rejected')
 def load(name,file):
  s=importlib.util.spec_from_file_location(name,'/run/armoney-rpc/'+file);m=importlib.util.module_from_spec(s);s.loader.exec_module(m);return m
+def stopped_socket(address,deadline):
+ need(type(address) is str and str(ipaddress.IPv4Address(address))==address)
+ remaining=deadline-time.monotonic();need(remaining>0)
+ s=socket.socket(socket.AF_INET,socket.SOCK_STREAM);s.settimeout(min(1,remaining))
+ try:return {'refused':s.connect_ex((address,9090))==errno.ECONNREFUSED}
+ finally:s.close()
+
 def closed_socket(deadline):
  remaining=deadline-time.monotonic()
  if remaining<=0:
@@ -795,6 +802,8 @@ try:
  def bounded():need(time.monotonic()<deadline)
  if op=='socket':
   result={'listening':closed_socket(deadline)}
+ elif op=='stopped_socket':
+  result=stopped_socket(data['closure_ip'],deadline)
  elif op=='ready':
   result={'ready':fixed_ready(deadline)}
  elif op in ('arm','observe','positive','health','peer_ready'):
@@ -1564,11 +1573,15 @@ class PackagedAdapter:
         verify_source(self.runner.data)
         return self.runner.call(self.runner.compose+args,timeout=timeout)
 
-    def remote(self,operation,timeout,binding=None,cleanup=False,actor='victim'):
+    def remote(self,operation,timeout,binding=None,cleanup=False,actor='victim',closure_ip=None,closure_deadline=None):
         deadline=time.monotonic()+min(30,timeout) if cleanup else min(self.deadline,time.monotonic()+self.budget(timeout))
+        if closure_deadline is not None:
+            require(operation=='stopped_socket');deadline=min(deadline,closure_deadline)
         require(actor in ('victim','control'));data={'operation':operation,'deadline':deadline,'actor':actor}
         if binding is not None:data['binding']=binding
-        raw=self.runner.call(['docker','exec','-i',self.runner.cid('packaged-tools'),'python','-B','-c',PACKAGED_REMOTE],
+        if closure_ip is not None:
+            require(operation=='stopped_socket');data['closure_ip']=closure_ip
+        raw=self.runner.call(['docker','exec','-i',(self.runner.cid('packaged-tools',deadline=deadline) if operation=='stopped_socket' else self.runner.cid('packaged-tools')),'python','-B','-c',PACKAGED_REMOTE],
             timeout=max(.001,deadline-time.monotonic()),payload=json.dumps(data,separators=(',',':')).encode('ascii'))
         require(len(raw)<=16384)
         return json.loads(raw)
@@ -1662,19 +1675,84 @@ class PackagedAdapter:
             require(owner==self.runner.project)
             self.runner.call(['docker','rm','-f',identifier],timeout=15)
 
+    def closure_inspect(self,kind,identifier,end):
+        remaining=end-time.monotonic();require(remaining>0)
+        arguments=['docker','inspect',identifier] if kind=='container' else ['docker','network','inspect',identifier]
+        raw=self.runner.call(arguments,timeout=min(3,remaining));require(len(raw)<=32768)
+        rows=json.loads(raw);require(type(rows) is list and len(rows)==1 and type(rows[0]) is dict)
+        return rows[0]
+
+    def closure_actor(self,identifier,end):
+        row=self.closure_inspect('container',identifier,end)
+        require(row.get('Id')==identifier and re.fullmatch('[a-f0-9]{64}',identifier))
+        require(row.get('Image')==self.runner.data['images']['SSO'])
+        labels=row.get('Config',{}).get('Labels',{})
+        require(labels.get('com.docker.compose.project')==self.runner.project and labels.get('com.docker.compose.service')=='sso-service')
+        return row
+
+    def closure_network(self,identifier,end):
+        row=self.closure_inspect('network',identifier,end)
+        require(row.get('Id')==identifier and re.fullmatch('[a-f0-9]{64}',identifier))
+        labels=row.get('Labels',{})
+        require(labels.get('com.docker.compose.project')==self.runner.project and labels.get('com.docker.compose.network')=='rpc-acceptance' and row.get('Internal') is True)
+        return row
+
+    def live_closure_binding(self,identifier,end):
+        import ipaddress
+        row=self.closure_actor(identifier,end);state=row.get('State',{})
+        require(state.get('Running') is True and type(state.get('Pid')) is int and state['Pid']>0 and state.get('OOMKilled') is False)
+        endpoints=row.get('NetworkSettings',{}).get('Networks',{});require(type(endpoints) is dict and len(endpoints)==1)
+        network_name,endpoint=next(iter(endpoints.items()));network=endpoint.get('NetworkID');address=endpoint.get('IPAddress')
+        require(type(address) is str and str(ipaddress.IPv4Address(address))==address)
+        admitted=self.closure_network(network,end)
+        subnets=[ipaddress.ip_network(entry['Subnet'],strict=True) for entry in admitted.get('IPAM',{}).get('Config',[]) if type(entry) is dict and type(entry.get('Subnet')) is str and ':' not in entry['Subnet']]
+        require(len(subnets)==1 and ipaddress.IPv4Address(address) in subnets[0])
+        own=admitted.get('Containers',{}).get(identifier);require(type(own) is dict and str(ipaddress.IPv4Interface(own.get('IPv4Address','')).ip)==address)
+        from types import MappingProxyType
+        return MappingProxyType({'container':identifier,'image':row['Image'],'network':network,'network_name':network_name,'address':address,'subnet':str(subnets[0])})
+
+    def stopped_closure_binding(self,identifier,end):
+        import ipaddress
+        cache=getattr(self.runner,'closure_bindings',{});require(identifier in cache)
+        binding=cache[identifier];require(binding['container']==identifier and binding['image']==self.runner.data['images']['SSO'])
+        row=self.closure_actor(identifier,end);state=row.get('State',{})
+        require(state.get('Running') is False and type(state.get('Pid')) is int and state['Pid']==0 and state.get('OOMKilled') is False and type(state.get('ExitCode')) is int and state['ExitCode'] in (0,143))
+        actor_networks=row.get('NetworkSettings',{}).get('Networks',{});require(type(actor_networks) is dict and set(actor_networks)=={binding['network_name']})
+        endpoint=actor_networks[binding['network_name']];require(endpoint.get('NetworkID') in ('',binding['network']) and endpoint.get('IPAddress') in ('',binding['address']))
+        network=self.closure_network(binding['network'],end)
+        subnets=[entry.get('Subnet') for entry in network.get('IPAM',{}).get('Config',[]) if type(entry) is dict and type(entry.get('Subnet')) is str and ':' not in entry['Subnet']]
+        require(subnets==[binding['subnet']] and str(ipaddress.IPv4Address(binding['address']))==binding['address'] and ipaddress.IPv4Address(binding['address']) in ipaddress.ip_network(binding['subnet'],strict=True))
+        endpoints=network.get('Containers');require(type(endpoints) is dict)
+        for endpoint in endpoints.values():
+            require(type(endpoint) is dict and type(endpoint.get('IPv4Address')) is str)
+            value=endpoint['IPv4Address']
+            if value:require(str(ipaddress.IPv4Interface(value).ip)!=binding['address'])
+        return binding
+
     def stop(self,timeout):
-        self.stopped_id=self.runner.cid('sso-service')
-        self.mutate(['stop','--timeout',str(max(1,min(20,int(timeout)-1))),'sso-service'],timeout)
+        end=time.monotonic()+timeout;self.stop_deadline=end
+        identifier=self.runner.cid('sso-service',deadline=end)
+        row=self.closure_actor(identifier,end)
+        if row.get('State',{}).get('Running') is True:
+            binding=self.live_closure_binding(identifier,end)
+            if not hasattr(self.runner,'closure_bindings'):self.runner.closure_bindings={}
+            self.runner.closure_bindings[identifier]=binding
+        else:self.stopped_closure_binding(identifier,end)
+        self.stopped_id=identifier
+        remaining=end-time.monotonic();require(remaining>0)
+        self.mutate(['stop','--timeout',str(max(1,min(20,int(remaining)-1))),'sso-service'],remaining)
 
     def stopped(self,timeout):
-        require(self.stopped_id is not None and self.runner.cid('sso-service')==self.stopped_id)
+        require(hasattr(self,'stop_deadline'))
+        end=min(self.stop_deadline,time.monotonic()+timeout)
+        require(self.stopped_id is not None and self.runner.cid('sso-service',deadline=end)==self.stopped_id)
         self.substep='CLOSED_STATE'
-        state=json.loads(self.runner.call(['docker','inspect','--format','{{json .State}}',self.stopped_id],timeout=timeout))
+        binding=self.stopped_closure_binding(self.stopped_id,end)
         self.substep='CLOSED_SOCKET'
-        socket=self.remote('socket',timeout,cleanup=True)
-        require(type(socket) is dict and set(socket)=={'listening'} and type(socket['listening']) is bool)
-        return {'process_exited':state.get('Running') is False and state.get('OOMKilled') is False
-            and type(state.get('ExitCode')) is int and state['ExitCode'] in (0,143),'rpc_closed':not socket['listening']}
+        remaining=end-time.monotonic();require(remaining>0)
+        result=self.remote('stopped_socket',remaining,cleanup=True,closure_ip=binding['address'],closure_deadline=end)
+        require(type(result) is dict and set(result)=={'refused'} and result['refused'] is True)
+        return {'process_exited':True,'rpc_closed':True}
 
     def start(self,mode,timeout):
         end=time.monotonic()+self.budget(timeout)

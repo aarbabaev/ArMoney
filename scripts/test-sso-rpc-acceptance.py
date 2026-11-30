@@ -21,6 +21,62 @@ R = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(R)
 
 
+class PackagedOwnedClosureTests(unittest.TestCase):
+    def fixture(self):
+        cid='a'*64;network='b'*64;image='sha256:'+'c'*64
+        actor={'Id':cid,'Image':image,'Config':{'Labels':{'com.docker.compose.project':'owned','com.docker.compose.service':'sso-service'}},'State':{'Running':True,'Pid':10,'OOMKilled':False,'ExitCode':0},'NetworkSettings':{'Networks':{'owned_rpc-acceptance':{'NetworkID':network,'IPAddress':'172.22.0.5'}}}}
+        net={'Id':network,'Internal':True,'Labels':{'com.docker.compose.project':'owned','com.docker.compose.network':'rpc-acceptance'},'IPAM':{'Config':[{'Subnet':'172.22.0.0/24'}]},'Containers':{cid:{'IPv4Address':'172.22.0.5/24'}}}
+        adapter=R.PackagedAdapter.__new__(R.PackagedAdapter);adapter.runner=Mock();adapter.runner.data={'images':{'SSO':image}};adapter.runner.project='owned';adapter.runner.closure_bindings={};adapter.runner.cid.return_value=cid
+        adapter.closure_inspect=lambda kind,identifier,end:actor if kind=='container' else net
+        def stop(*args):actor['State'].update(Running=False,Pid=0,ExitCode=143);net['Containers']={}
+        adapter.mutate=Mock(side_effect=stop);adapter.remote=Mock(return_value={'refused':True})
+        return adapter,actor,net
+    def test_live_admission_repeat_stop_and_only_owned_saved_numeric_probe(self):
+        adapter,actor,net=self.fixture();adapter.stop(5);adapter.stop(5)
+        self.assertEqual({'process_exited':True,'rpc_closed':True},adapter.stopped(5))
+        args=adapter.remote.call_args;self.assertEqual('stopped_socket',args.args[0]);self.assertEqual('172.22.0.5',args.kwargs['closure_ip']);self.assertIn('closure_deadline',args.kwargs)
+        self.assertNotIn('address',repr(R.closed_packaged_failure({'packaged_states':{}})))
+    def test_wrong_live_identity_image_role_network_subnet_and_pid_never_stop(self):
+        mutations=[lambda a,n:a.update(Image='foreign'),lambda a,n:a['Config']['Labels'].update({'com.docker.compose.service':'other'}),lambda a,n:a['State'].update(Pid=0),lambda a,n:n.update(Internal=False),lambda a,n:n['Labels'].update({'com.docker.compose.project':'foreign'}),lambda a,n:n['IPAM']['Config'][0].update(Subnet='192.168.0.0/24'),lambda a,n:a['NetworkSettings']['Networks']['owned_rpc-acceptance'].update(IPAddress='172.22.0.5?private')]
+        for mutate in mutations:
+            adapter,actor,net=self.fixture();mutate(actor,net)
+            with self.assertRaises(Exception):adapter.stop(5)
+            adapter.mutate.assert_not_called();adapter.remote.assert_not_called()
+    def test_stopped_identity_reallocation_pid_and_missing_cache_fail_without_probe(self):
+        for mutate in (lambda a,n:a['State'].update(Pid=1),lambda a,n:a['State'].update(ExitCode=137),lambda a,n:a.update(Image='foreign'),lambda a,n:n['Containers'].update({'d'*64:{'IPv4Address':'172.22.0.5/24'}}),lambda a,n:n.update(Id='e'*64)):
+            adapter,actor,net=self.fixture();adapter.stop(5);mutate(actor,net)
+            with self.assertRaises(Exception):adapter.stopped(5)
+            adapter.remote.assert_not_called()
+        adapter,actor,net=self.fixture();actor['State'].update(Running=False,Pid=0)
+        with self.assertRaises(Exception):adapter.stop(5)
+        adapter.mutate.assert_not_called()
+    def test_cached_binding_is_immutable_and_new_stopped_actor_cannot_adopt_old_ip(self):
+        adapter,actor,net=self.fixture();adapter.stop(5)
+        binding=adapter.runner.closure_bindings['a'*64]
+        with self.assertRaises(TypeError):binding['address']='172.22.0.6'
+        adapter.runner.cid.return_value='e'*64;actor['Id']='e'*64
+        with self.assertRaises(Exception):adapter.stop(5)
+        adapter.remote.assert_not_called()
+
+    def test_deadline_expiry_does_not_probe(self):
+        adapter,actor,net=self.fixture();adapter.stop(5)
+        with self.assertRaises(Exception):adapter.stopped(0)
+        adapter.remote.assert_not_called()
+    def test_numeric_socket_accepts_only_refused_and_always_fixed_port(self):
+        import socket,ipaddress,errno,time
+        node=next(n for n in ast.parse(R.PACKAGED_REMOTE).body if isinstance(n,ast.FunctionDef) and n.name=='stopped_socket')
+        def need(value):
+            if not value:raise ValueError('rejected')
+        scope={'socket':socket,'ipaddress':ipaddress,'errno':errno,'time':time,'need':need};exec(compile(ast.Module(body=[node],type_ignores=[]),'<stopped_socket>','exec'),scope)
+        for result in (0,errno.ECONNREFUSED,errno.ETIMEDOUT,errno.EHOSTUNREACH,errno.ENETUNREACH):
+            connection=Mock();connection.connect_ex.return_value=result
+            with patch.object(socket,'socket',return_value=connection):self.assertEqual({'refused':result==errno.ECONNREFUSED},scope['stopped_socket']('172.22.0.5',time.monotonic()+2))
+            connection.connect_ex.assert_called_once_with(('172.22.0.5',9090));connection.close.assert_called_once()
+        for address in ('sso-service','127.0.0.1:9090','172.22.0.5?x','::1'):
+            with patch.object(socket,'socket') as create:
+                with self.assertRaises(Exception):scope['stopped_socket'](address,time.monotonic()+2)
+                create.assert_not_called()
+
 class PackagedFixedDeleteTests(unittest.TestCase):
     def helper(self):
         import http.client,threading,uuid,time
@@ -860,7 +916,9 @@ class PackagedHookGuards(unittest.TestCase):
         adapter.runner.cid.return_value=adapter.stopped_id
         adapter.runner.call.return_value=json.dumps({'Running':False,'OOMKilled':False,'ExitCode':137}).encode()
         adapter.remote=Mock(return_value={'listening':False})
-        self.assertEqual(adapter.stopped(10),{'process_exited':False,'rpc_closed':True})
+        adapter.runner.closure_bindings={}
+        with self.assertRaises(Exception):adapter.stopped(10)
+        adapter.remote.assert_not_called()
     def test_baseline_failure_prevents_any_packaged_resource_or_identity_setup(self):
         runner=Mock();runner.cases=[]
         with self.assertRaises(R.Refused):R.PackagedAdapter(runner,900)
