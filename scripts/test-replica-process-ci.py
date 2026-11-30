@@ -1130,6 +1130,16 @@ class ReplicaBuilder(unittest.TestCase):
             self.assertEqual(acl.name,'quota-proof.acl')
             self.assertIn('user replica-proof-observer on #',acl.read_text())
             self.assertIn('user replica-proof-admin on #',acl.read_text())
+            capacity_line=next(line for line in acl.read_text().splitlines() if line.startswith('user replica-proof-capacity '))
+            words=capacity_line.split();self.assertEqual(words[:3],['user','replica-proof-capacity','on']);self.assertRegex(words[3],r'^#[a-f0-9]{64}$')
+            self.assertEqual(words[4:],['~armoney:quota:v1:meta','~armoney:quota:v1:state','~armoney:quota:v1:owners','-@all','+auth','+time','+hget','+hmget','+hlen','+pttl','+type','+evalsha','+script|exists','+hset','+hincrby','+del'])
+            self.assertNotIn((directory/'capacity/password').read_text(),acl.read_text())
+            self.assertEqual(len({(directory/role/'password').read_text() for role in ('observer','admin','capacity')}),3)
+            observer_line=next(line for line in acl.read_text().splitlines() if line.startswith('user replica-proof-observer '))
+            self.assertNotIn('+hset',observer_line);self.assertNotIn('+hincrby',observer_line);self.assertNotIn('+del',observer_line)
+            for name in ('certificate.crt','key.pem','ca.crt'):
+                self.assertEqual((directory/'capacity'/name).read_bytes(),(directory/'quota/observer'/name).read_bytes())
+
             self.assertNotIn((observer/'password').read_text(),acl.read_text())
             self.assertNotIn((directory/'admin/password').read_text(),acl.read_text())
             self.assertTrue(all(call.args[1:]==(999,999) for call in chown.call_args_list))

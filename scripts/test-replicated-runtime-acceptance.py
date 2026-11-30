@@ -496,6 +496,40 @@ class ColdWalletMetrics(unittest.TestCase):
         invalid=dict(stage='FETCH',service='wallet-b',http_status=503,exception_type='HTTPError',transport_reason='ConnectionRefusedError')
         self.assertIsNone(runner.validated_metrics_witness(invalid))
 
+class CapacityPrincipalIsolation(unittest.TestCase):
+    def test_role_selection_is_exact_boolean_and_cross_use_fails_before_files_or_connection(self):
+        config=dict(host='redis-quota',port=6379,ca='private',cert='private',key='private',username='replica-proof-capacity',password_file='private')
+        marker=RuntimeError('synthetic file boundary')
+        for username,admin,capacity,allowed in (
+                ('replica-proof-capacity',False,True,True),('replica-proof-observer',False,False,True),('replica-proof-admin',True,False,True),
+                ('replica-proof-capacity',False,False,False),('replica-proof-observer',False,True,False),('replica-proof-admin',False,True,False),
+                ('replica-proof-capacity',True,True,False),('replica-proof-capacity',False,1,False),('replica-proof-admin',1,False,False)):
+            with patch.object(runner,'private_file',side_effect=marker)as private,patch.object(runner.socket,'create_connection')as connect:
+                if allowed:
+                    with self.assertRaises(RuntimeError)as error:runner.Quota(dict(config,username=username),admin=admin,capacity=capacity)
+                    self.assertIs(error.exception,marker);private.assert_called_once()
+                else:
+                    with self.assertRaises(runner.Failed):runner.Quota(dict(config,username=username),admin=admin,capacity=capacity)
+                    private.assert_not_called()
+                connect.assert_not_called()
+    def test_capacity_selects_only_capacity_role_and_preserves_4097_and_retained_assertions(self):
+        run=object.__new__(runner.Run);run.inventory=lambda:None
+        calls=[];count=[0]
+        class FakeQuota:
+            def command(self,*args):
+                calls.append(args)
+                if args[0]=='TIME':return ['120','0']
+                if args[0]=='HLEN':return 4096
+                index=count[0];count[0]+=1
+                return [0 if index==4096 else 1,180000000,3]
+            def close(self):calls.append(('CLOSE',))
+        from unittest.mock import Mock
+        run.quota=Mock(return_value=FakeQuota())
+        with patch.object(runner.time,'sleep'):value=run.capacity({'private':'synthetic config'})
+        run.quota.assert_called_once_with({'private':'synthetic config'},capacity=True)
+        self.assertEqual(count[0],4098);self.assertEqual(value['new_owner_allows'],4096);self.assertEqual(value['new_owner_exhausted'],1)
+        self.assertEqual(calls[-1],('CLOSE',));self.assertTrue(value['existing_owner_retained'])
+
 class FinancialIOWitness(unittest.TestCase):
     def fixture(self):
         run=object.__new__(runner.Run);run.edge_context=object();run.samples=[];runner.qa_checkpoint('FINANCIAL');return run

@@ -198,6 +198,13 @@ Even a successful Full receipt verifies the runtime contract only: whole-issue
 completion stays false until independent review, CI, merge and deployment gates
 have passed.
 
+The disposable capacity probe has its own Redis AUTH principal, separate private
+configuration and read-only probe mount. It can execute the unchanged gate on
+its exact three literal keys; ordinary observation retains the read-only
+observer role. This technical writer can mutate those keys directly and is not
+an authenticated customer authority. Production ACLs, the gate bytes and the
+4096/4097-owner assertions remain unchanged. See [ADR 0069](adr/0069-disposable-quota-capacity-principal.md).
+
 The probe verifies the public edge identity at
 `https://replica.fixture.local:8443` while connecting privately to `edge:443`,
 using only the admitted edge's public root certificate. Actual result-event

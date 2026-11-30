@@ -703,8 +703,10 @@ def quota_extension(directory):
     source_acl = (directory/'quota/users.acl').read_text()
     digest = hashlib.sha256(password.encode()).hexdigest()
     admin_password=secrets.token_hex(32);admin_hash=hashlib.sha256(admin_password.encode()).hexdigest()
+    capacity_password=secrets.token_hex(32);capacity_hash=hashlib.sha256(capacity_password.encode()).hexdigest()
     extension=('user replica-proof-observer on #'+digest+' ~armoney:quota:v1:* -@all +auth +time +hmget +hget +hvals +hlen +pttl +type +evalsha +script|exists\n'
                +'user replica-proof-admin on #'+admin_hash+' ~armoney:quota:v1:* -@all +auth +config|get +config|set +script|flush +script|load +script|exists +evalsha +set +del +hset +hget +hlen +hmget +time +dbsize +exists +type +pttl\n')
+    extension+='user replica-proof-capacity on #'+capacity_hash+' ~armoney:quota:v1:meta ~armoney:quota:v1:state ~armoney:quota:v1:owners -@all +auth +time +hget +hmget +hlen +pttl +type +evalsha +script|exists +hset +hincrby +del\n'
     path = private(directory/'quota-proof.acl',source_acl+extension)
     os.chown(path,999,999)
     # Only the Redis process reads these server files; preserve private 0600 mode.
@@ -717,6 +719,10 @@ def quota_extension(directory):
     for name in ('certificate.crt','key.pem','ca.crt'):
         shutil.copyfile(directory/'quota/initializer'/name,admin/name);(admin/name).chmod(0o600)
     private(admin/'password',admin_password)
+    capacity=directory/'capacity';capacity.mkdir(mode=0o700)
+    for name in ('certificate.crt','key.pem','ca.crt'):
+        shutil.copyfile(directory/'quota/observer'/name,capacity/name);(capacity/name).chmod(0o600)
+    private(capacity/'password',capacity_password)
     return path, copied
 
 def full_migration_readmission_config(text):
@@ -1580,6 +1586,8 @@ def main():
         sessions=private(directory/'sessions.json',{})
         quota_json=private(directory/'quota.json',{'host':'redis-quota','port':6379,'ca':str(observer/'ca.crt'),'cert':str(observer/'certificate.crt'),'key':str(observer/'key.pem'),
                                                'username':'replica-proof-observer','password_file':str(observer/'password')})
+        capacity=directory/'capacity'
+        capacity_json=private(directory/'capacity.json',{'host':'redis-quota','port':6379,'ca':str(capacity/'ca.crt'),'cert':str(capacity/'certificate.crt'),'key':str(capacity/'key.pem'),'username':'replica-proof-capacity','password_file':str(capacity/'password')})
         metrics_json=private(directory/'metrics.json',{'key':env['INTERNAL_METRICS_KEY']})
         edge_ca=private(directory/'edge-root.crt','')
         edge_json=private(directory/'edge.json',edge_contract(edge_ca))
@@ -1597,11 +1605,12 @@ def main():
         helper_env=private(directory/'helper.env',''.join(key+'='+value+'\n' for key,value in probe_env.items()))
         probe={'image':images['probe'],'user':'0:0','working_dir':str(ROOT),'read_only':True,'cap_drop':['ALL'],'security_opt':['no-new-privileges:true'],'tmpfs':['/tmp'],
                'entrypoint':['python3','-B',str(ROOT/'scripts/replicated-runtime-acceptance.py')],
-               'command':['--marker',str(marker_path),'--model',str(project_path),'--sessions',str(sessions),'--quota',str(quota_json),'--metrics',str(metrics_json),'--faults',str(faults_json),'--edge',str(edge_json),'--output',str(output/'qa.json'),'--mode',mode],
+               'command':['--marker',str(marker_path),'--model',str(project_path),'--sessions',str(sessions),'--quota',str(quota_json),'--capacity-quota',str(capacity_json),'--metrics',str(metrics_json),'--faults',str(faults_json),'--edge',str(edge_json),'--output',str(output/'qa.json'),'--mode',mode],
                'environment':probe_env,'networks':{'bank':None,'quota-admission':None},'labels':{LABEL:nonce},
-               'volumes':[bind(ROOT,str(ROOT)),bind(marker_path,str(marker_path)),bind(project_path,str(project_path)),bind(sessions,str(sessions)),bind(quota_json,str(quota_json)),bind(metrics_json,str(metrics_json)),bind(faults_json,str(faults_json)),bind(edge_json,str(edge_json)),bind(edge_ca,str(edge_ca)),
+               'volumes':[bind(ROOT,str(ROOT)),bind(marker_path,str(marker_path)),bind(project_path,str(project_path)),bind(sessions,str(sessions)),bind(quota_json,str(quota_json)),bind(capacity_json,str(capacity_json)),bind(metrics_json,str(metrics_json)),bind(faults_json,str(faults_json)),bind(edge_json,str(edge_json)),bind(edge_ca,str(edge_ca)),
                           bind(output,str(output),False),bind(Path('/run/inner-docker/docker.sock'),HOST.removeprefix('unix://'),False)]+
                          [bind(observer/file,str(observer/file)) for file in ('ca.crt','certificate.crt','key.pem','password')]+
+                         [bind(capacity/file,str(capacity/file)) for file in ('ca.crt','certificate.crt','key.pem','password')]+
                          [bind(admin/file,str(admin/file)) for file in ('ca.crt','certificate.crt','key.pem','password')]}
         if profile is not None:
             probe['command']+=['--managed',str(managed_json)]

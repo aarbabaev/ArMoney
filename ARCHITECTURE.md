@@ -75,6 +75,10 @@ evidence and delivery gates remain required. Normal production edge
 and PKI selection are unchanged.
 See [ADR 0066](docs/adr/0066-replicated-gateway-admission-and-readiness.md) and the
 [replicated runtime guide](docs/replicated-runtime.md).
+Only the disposable capacity probe receives the separate technical Redis writer
+described in [ADR 0069](docs/adr/0069-disposable-quota-capacity-principal.md).
+Production ACLs and the ordinary read-only fixture observer are unchanged;
+actual isolated ACL and complete Full acceptance remain required.
 
 ```mermaid
 flowchart LR

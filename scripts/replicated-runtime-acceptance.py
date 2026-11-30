@@ -309,10 +309,11 @@ def marker_contract(marker, env):
 
 class Quota:
     """Actual bounded RESP2 over verified TLS; no retries after uncertain commands."""
-    def __init__(self, config, admin=False):
+    def __init__(self, config, admin=False, capacity=False):
         need(set(config) == {'host', 'port', 'ca', 'cert', 'key', 'username', 'password_file'})
         need(config['host'] == 'redis-quota' and config['port'] == 6379)
-        need(config['username'] == ('replica-proof-admin' if admin else 'replica-proof-observer'))
+        need(type(admin)is bool and type(capacity)is bool and not(admin and capacity))
+        need(config['username'] == ('replica-proof-admin' if admin else 'replica-proof-capacity' if capacity else 'replica-proof-observer'))
         files = {key: private_file(config[key]) for key in ('ca', 'cert', 'key', 'password_file')}
         context = ssl.create_default_context(cafile=str(files['ca']))
         context.minimum_version = ssl.TLSVersion.TLSv1_3
@@ -821,7 +822,7 @@ class Run:
 
     def capacity(self, config):
         self.inventory()
-        quota = self.quota(config)
+        quota = self.quota(config,capacity=True)
         try:
             # Wait for a real Redis window boundary; never rewrite/reset counters.
             seconds, micros = map(int, quota.command('TIME'))
@@ -893,8 +894,8 @@ class Run:
         finally:
             quota.close()
 
-    def quota(self, config):
-        quota = Quota(config)
+    def quota(self, config, capacity=False):
+        quota = Quota(config,capacity=True) if capacity else Quota(config)
         try:
             bootstrap = self.active_bootstrap
             need(quota.command('HGET', 'armoney:quota:v1:meta', 'boot_id') == bootstrap['boot_id'])
@@ -1328,6 +1329,7 @@ def main():
     parser.add_argument('--sessions', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--quota', type=Path)
+    parser.add_argument('--capacity-quota', type=Path)
     parser.add_argument('--metrics', type=Path)
     parser.add_argument('--faults', type=Path)
     parser.add_argument('--edge', type=Path)
@@ -1415,7 +1417,8 @@ def main():
         if args.phase in ('redis-capacity', 'legacy-complete', 'full'):
             need(args.quota is not None)
             qa_checkpoint('REDIS_CAPACITY')
-            result['capacity_witnesses'] = run.capacity(load(args.quota))
+            need(args.capacity_quota is not None)
+            result['capacity_witnesses'] = run.capacity(load(args.capacity_quota))
             result['cases']['redis-owner-capacity'] = passed
         # Managed purpose isolation remains separate from every available scoped case.
         result['requested_phase'] = args.phase
