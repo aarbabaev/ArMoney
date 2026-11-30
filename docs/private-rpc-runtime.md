@@ -193,6 +193,10 @@ and acknowledgment attest completed victim enrollment. Setup cannot pass
 without that evidence, and no later controller recreation bypasses freshness.
 The subsequent natural-expiry phase still waits against the real provider
 session policy; the native controller does not need to survive that wait.
+Packaged startup probes the fixed internal readiness URL directly with proxies
+and redirects disabled, accepting HTTP 200 without reading a response body.
+The public browser Wire retains its HTTPS origin allowlist. This availability
+probe grants no authority and remains within the original phase deadline.
 
 `-Mode Historical` is a separate disposable proof for historical login notices.
 It requires ten explicit outcomes, including real stock provider verification,

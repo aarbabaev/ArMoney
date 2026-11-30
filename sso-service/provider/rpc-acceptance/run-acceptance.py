@@ -741,6 +741,18 @@ def need(value):
  if not value:raise ValueError('packaged_hook_rejected')
 def load(name,file):
  s=importlib.util.spec_from_file_location(name,'/run/armoney-rpc/'+file);m=importlib.util.module_from_spec(s);s.loader.exec_module(m);return m
+def fixed_ready(deadline):
+ remaining=deadline-time.monotonic()
+ if remaining<=0:return False
+ try:
+  opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),C.NoRedirect())
+  remaining=deadline-time.monotonic()
+  if remaining<=0:return False
+  with opener.open('http://sso-service:8080/sso/realms/armoney/armoney-status/rpc-ready',timeout=min(3,remaining)) as response:
+   return response.status==200
+ except urllib.error.HTTPError as error:
+  error.close();return False
+ except Exception:return False
 try:
  raw=sys.stdin.buffer.read(16385);need(len(raw)<=16384)
  data=json.loads(raw);op=data['operation'];deadline=data['deadline'];need(time.monotonic()<deadline and deadline-time.monotonic()<=2100)
@@ -755,8 +767,7 @@ try:
   finally:s.close()
   result={'listening':listening}
  elif op=='ready':
-  try:result={'ready':wire.request('http://sso-service:8080/sso/realms/armoney/armoney-status/rpc-ready')[0]==200}
-  except Exception:result={'ready':False}
+  result={'ready':fixed_ready(deadline)}
  elif op in ('arm','observe','positive','health','peer_ready'):
   paths={'arm':'packaged-arm-session','observe':'packaged-observe-session','positive':'packaged-positive-control','health':'packaged-health','peer_ready':'state'}
   key=C.read_private('/run/armoney-rpc/control.key').decode('ascii').strip()

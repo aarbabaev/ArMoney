@@ -21,6 +21,41 @@ R = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(R)
 
 
+class PackagedFixedReadinessTests(unittest.TestCase):
+    def helper(self):
+        import urllib.request,urllib.error,time
+        node=next(node for node in ast.parse(R.PACKAGED_REMOTE).body if isinstance(node,ast.FunctionDef) and node.name=='fixed_ready')
+        scope={'urllib':__import__('urllib'),'time':time,'C':type('Core',(),{'NoRedirect':type('NoRedirect',(urllib.request.HTTPRedirectHandler,),{'redirect_request':lambda *args:None})})}
+        exec(compile(ast.Module(body=[node],type_ignores=[]),'<fixed_ready>','exec'),scope)
+        return scope['fixed_ready']
+    def test_exact_fixed_probe_uses_no_proxy_no_redirect_status_only_and_remaining_cap(self):
+        import urllib.request,time
+        function=self.helper()
+        for status in (200,201,302,400,503):
+            response=Mock();response.status=status;response.__enter__=Mock(return_value=response);response.__exit__=Mock(return_value=False)
+            opener=Mock();opener.open.return_value=response
+            with patch.object(urllib.request,'build_opener',return_value=opener) as build:
+                self.assertEqual(status==200,function(time.monotonic()+2))
+            handlers=build.call_args.args;self.assertEqual({},handlers[0].proxies);self.assertIsNone(handlers[1].redirect_request(None,None,None,None,None,None))
+            self.assertEqual(('http://sso-service:8080/sso/realms/armoney/armoney-status/rpc-ready',),opener.open.call_args.args)
+            self.assertGreater(opener.open.call_args.kwargs['timeout'],0);self.assertLessEqual(opener.open.call_args.kwargs['timeout'],2)
+            response.read.assert_not_called();response.__exit__.assert_called_once();opener.open.assert_called_once()
+        self.assertNotIn('wire.request',ast.get_source_segment(R.PACKAGED_REMOTE,next(n for n in ast.parse(R.PACKAGED_REMOTE).body if isinstance(n,ast.FunctionDef) and n.name=='fixed_ready')))
+    def test_actual_frozen_core_rejects_probe_origin_before_http(self):
+        spec=importlib.util.spec_from_file_location('frozen_ready_origin',ROOT/'sso-service/provider/acceptance-fixture/test_production_provider_acceptance.py')
+        core=importlib.util.module_from_spec(spec);spec.loader.exec_module(core)
+        wire=core.Wire.__new__(core.Wire);wire.data={key:'https://fixture.local:8443' for key in ('origin','gateway_origin','controller_origin')};wire.opener=Mock()
+        with self.assertRaises(core.Rejected):wire.request('http://sso-service:8080/sso/realms/armoney/armoney-status/rpc-ready')
+        wire.opener.open.assert_not_called()
+
+    def test_expiry_and_transport_exception_are_false_without_retry(self):
+        import urllib.request,time
+        function=self.helper()
+        with patch.object(urllib.request,'build_opener') as build:self.assertFalse(function(time.monotonic()-1));build.assert_not_called()
+        opener=Mock();opener.open.side_effect=TimeoutError('PRIVATE_CANARY')
+        with patch.object(urllib.request,'build_opener',return_value=opener):self.assertFalse(function(time.monotonic()+5))
+        opener.open.assert_called_once();self.assertLessEqual(opener.open.call_args.kwargs['timeout'],3)
+
 class PackagedFailureFactsTests(unittest.TestCase):
     def runner(self):
         runner=R.Runner.__new__(R.Runner);runner.data={'packaged_victim':{},'packaged_tls_modes':{},'built_sources':{},'images':{},'source_revision':'a'*40,'source_archive_sha256':'b'*64};runner.cases=list(R.RUNTIME_CASES);runner.execution_kind='manual-owned-dind';runner.victim_enrolled=True
