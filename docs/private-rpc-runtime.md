@@ -235,8 +235,9 @@ probe is supplemental: a successful connection vetoes closure; a TCP reset is
 not required after Docker withdraws the endpoint. `WOULD_BLOCK` records EAGAIN
 without calling it a timeout. Unknown inspection, control or socket results fail
 closed. Listener-enabled startup retains real positive listener/health checks;
-client-only startup keeps its distinct live-process/no-listener check. Repeated
-stops reuse only the exact prior admission and original stop deadline.
+client-only startup keeps its distinct live-process/no-listener check. Each stop
+and its stopped verification share one deadline. Repeated stops reuse only the
+exact prior actor admission.
 
 `-Mode Historical` is a separate disposable proof for historical login notices.
 It requires ten explicit outcomes, including real stock provider verification,
