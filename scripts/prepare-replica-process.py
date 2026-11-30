@@ -8,6 +8,7 @@ import ast
 import hashlib
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -939,8 +940,16 @@ def preserve_barrier_failure(child,deadline,error):
     error.proof_barrier_failure={'reason':reason,'child_exit_code':code if type(code) is int and -2147483648<=code<=2147483647 else None}
 
 
-def tool(runtime, image_id, args, mounts, networks=('bank',), environment=None, timeout=180, allow_failure=False, barrier=None):
+def phase_remaining(deadline,cap):
+    need(type(deadline) in (int,float) and math.isfinite(deadline))
+    need(type(cap) in (int,float) and math.isfinite(cap) and cap>0)
+    remaining=deadline-time.monotonic();need(remaining>0)
+    return min(cap,remaining)
+
+
+def tool(runtime, image_id, args, mounts, networks=('bank',), environment=None, timeout=180, allow_failure=False, barrier=None,deadline=None):
     """Create, inspect and only then start a bounded one-shot owned helper."""
+    if deadline is not None:timeout=phase_remaining(deadline,timeout)
     runtime.inventory()
     runtime_checkpoint('TOOL_ADMIT')
     caps=tool_capabilities(image_id,args)
@@ -969,6 +978,7 @@ def tool(runtime, image_id, args, mounts, networks=('bank',), environment=None, 
         for mount in actual: need(mount['Type']=='bind' and (Path(mount['Source']),mount['Destination'],not mount['RW']) in [(Path(a),b,c) for a,b,c in mounts])
         # Docker wait/start can return a nonzero child code; keep raw diagnostics private.
         runtime_checkpoint('TOOL_START')
+        if deadline is not None:timeout=phase_remaining(deadline,timeout)
         if barrier is None:
             result=subprocess.run(['docker','--host',HOST,'start','-a',identity],capture_output=True,text=True,timeout=timeout)
         else:
@@ -976,7 +986,9 @@ def tool(runtime, image_id, args, mounts, networks=('bank',), environment=None, 
             with subprocess.Popen(['docker','--host',HOST,'start','-a',identity],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True) as child:
                 try:
                     barrier(child,began+timeout)
-                    stdout,stderr=child.communicate(timeout=max(.1,timeout-(time.monotonic()-began)))
+                    remaining=timeout-(time.monotonic()-began)
+                    if deadline is not None:remaining=phase_remaining(deadline,remaining);need(remaining>0)
+                    stdout,stderr=child.communicate(timeout=remaining if deadline is not None else max(.1,remaining))
                     result=subprocess.CompletedProcess(child.args,child.returncode,stdout,stderr)
                 except BaseException as error:
                     try:preserve_barrier_failure(child,began+timeout,error)
@@ -1036,7 +1048,7 @@ def managed_mounts(profile):
     paths=[*inputs['acceptance'].values(),inputs['provision'],inputs['control_key'],inputs['ca_file'],inputs['provider_email'],str(Path(inputs['provision']).parent/'profile.json')]
     return [(ROOT,str(ROOT),True)]+[(Path(path),str(path),True) for path in dict.fromkeys(paths)]
 
-def managed_ready(runtime,probe,role,environment,mounts):
+def managed_ready(runtime,probe,role,environment,mounts,deadline=None):
     global managed_readiness_role
     managed_readiness_role=role
     need(role in ('auth-service','auth-b','production-controller','sso-service','sso-auth-peer','sms-sandbox'))
@@ -1057,9 +1069,12 @@ def managed_ready(runtime,probe,role,environment,mounts):
     script=script.replace('except Exception:pass',"except Exception as failure:\n  last_exception=type(failure).__name__ if type(failure).__name__ in ('HTTPError','URLError','TimeoutError','ConnectionError','OSError') else 'OTHER'\n  last_status=failure.code if isinstance(failure,urllib.error.HTTPError) else None")
     script=script.replace('except OSError:',"except OSError as failure:\n  last_exception=type(failure).__name__ if type(failure).__name__ in ('TimeoutError','ConnectionRefusedError','OSError') else 'OTHER'\n ")
     script=prefix+script
+    if deadline is not None:script=script.replace('time.monotonic()+150','time.monotonic()+'+repr(phase_remaining(deadline,150)))
     runtime_checkpoint('MANAGED_READINESS',role)
     try:
-        tool(runtime,probe,('python3','-B','-c',script),mounts,environment=environment,timeout=170)
+        options={} if deadline is None else {'deadline':deadline}
+        tool(runtime,probe,('python3','-B','-c',script),mounts,environment=environment,timeout=170 if deadline is None else phase_remaining(deadline,170),**options)
+        if deadline is not None:phase_remaining(deadline,170)
     except BaseException as error:
         error.proof_readiness_state={'available':False}
         try:
@@ -1075,9 +1090,50 @@ def managed_ready(runtime,probe,role,environment,mounts):
         raise
     managed_readiness_role=None
 
+
+def managed_sso_readmitted(runtime,probe,phase,environment,mounts,deadline):
+    """Technical readiness of SSO's retained outbound channel, never a business retry."""
+    global managed_readiness_role
+    need(phase in ('managed_sender','managed_recipient','migration_delivery','decision_primary'))
+    values=runtime.model['services']['sso-service']['environment']
+    need(values.get('INTERNAL_RPC_TRANSPORT') in (None,'http','grpc'))
+    if values.get('INTERNAL_RPC_TRANSPORT')!='grpc':return False
+    budget=phase_remaining(deadline,360);managed_readiness_role='sso-service'
+    script=r"""import time,urllib.request,urllib.error,json,sys,re
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+ def redirect_request(self,*args,**kwargs):return None
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+end=time.monotonic()+BUDGET
+last_status=None;last_exception='NONE'
+while True:
+ remaining=end-time.monotonic()
+ if remaining<=0:break
+ try:
+  with opener.open('http://sso-service:8080/sso/realms/armoney/armoney-status/rpc-ready',timeout=min(2,remaining)) as response:
+   last_status=response.status;last_exception='NONE'
+   types=response.headers.get_all('Content-Type',[])
+   valid_type=len(types)==1 and re.fullmatch(r'(?i)application/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?',types[0]) is not None
+   empty=response.read(1)==b''
+   if last_status==200 and valid_type and empty and time.monotonic()<end:raise SystemExit(0)
+ except urllib.error.HTTPError as error:
+  last_status=error.code;last_exception='HTTPError';error.close()
+ except Exception as error:
+  last_status=None;last_exception=type(error).__name__ if type(error).__name__ in ('URLError','TimeoutError','ConnectionError','OSError') else 'OTHER'
+ remaining=end-time.monotonic()
+ if remaining<=0:break
+ time.sleep(min(.5,remaining))
+print(json.dumps({'readiness_failure':{'role':'sso-service','gate':'HTTP','http_status':last_status,'exception_type':last_exception}},separators=(',',':')),file=sys.stderr)
+raise SystemExit(1)
+""".replace('BUDGET',repr(budget))
+    runtime_checkpoint('MANAGED_READINESS','sso-service')
+    tool(runtime,probe,('python3','-B','-c',script),mounts,environment=environment,timeout=budget,deadline=deadline)
+    phase_remaining(deadline,360);managed_readiness_role=None
+    return True
+
 def prepare_managed_authority(runtime,profile,images,directory,helper_env):
     """Same DBs, real historical APIs/registration OTPs/DECISION; no funding."""
     global managed_subphase
+    phase_end=None
     mounts=managed_mounts(profile);profile_path=Path(profile.inputs['provision']).parent/'profile.json'
     def phase(name,original=None,barrier=None):
         global managed_subphase
@@ -1094,9 +1150,16 @@ def prepare_managed_authority(runtime,profile,images,directory,helper_env):
                     need(child.poll() is None and time.monotonic()<deadline);time.sleep(.1)
                 need(json.loads(private_input(request).read_text())=={'phase':'decision_primary','delivery':'closed'})
                 runtime.transition_managed_phase('decision_primary')
-                managed_ready(runtime,images['probe'],'auth-service',helper_env,mounts)
+                remaining_end=min(deadline,phase_end)
+                managed_ready(runtime,images['probe'],'auth-service',helper_env,mounts,remaining_end)
+                managed_sso_readmitted(runtime,images['probe'],'decision_primary',helper_env,mounts,remaining_end)
                 private(barrier/'ack.json',{'phase':'decision_primary','ready':True})
-        _,raw=tool(runtime,images['probe'],args,current,environment=helper_env,timeout=180 if name=='provision' else 360,barrier=callback)
+        timeout=180 if name=='provision' else 360
+        options={}
+        if phase_end is not None and name in ('enroll_sender','enroll_recipient','migration'):
+            timeout=phase_remaining(phase_end,timeout);options['deadline']=phase_end
+        _,raw=tool(runtime,images['probe'],args,current,environment=helper_env,timeout=timeout,barrier=callback,**options)
+        if options:phase_remaining(phase_end,360)
         need(len(raw)<=131072);return json.loads(raw)
     # Provider realm provisioning creates no banking grants or bank sessions.
     # The actual provisioner runs inside the admitted network helper.
@@ -1112,24 +1175,30 @@ def prepare_managed_authority(runtime,profile,images,directory,helper_env):
     historical=private(directory/'historical-context.json',phase('historical'))
     need('original_session' not in json.loads(historical.read_text()))
     managed_subphase='managed_sender'
+    phase_end=time.monotonic()+360
     runtime.transition_managed_phase('managed_sender')
     need(runtime.ids['production-controller']==cohort_id and runtime.model['services']['production-controller']['environment']==cohort_environment)
-    for role in ('auth-service','auth-b'):managed_ready(runtime,images['probe'],role,helper_env,mounts)
+    for role in ('auth-service','auth-b'):managed_ready(runtime,images['probe'],role,helper_env,mounts,phase_end)
+    managed_sso_readmitted(runtime,images['probe'],'managed_sender',helper_env,mounts,phase_end)
     managed_subphase='probe'
-    runtime.dc('start','rpc-probe')
+    runtime.dc('start','rpc-probe',timeout=phase_remaining(phase_end,180))
     runtime.inventory()
-    code=docker('wait',runtime.ids['rpc-probe'],timeout=60).strip();need(code=='0')
+    code=docker('wait',runtime.ids['rpc-probe'],timeout=phase_remaining(phase_end,60)).strip();need(code=='0')
     state=json.loads(docker('inspect',runtime.ids['rpc-probe']))[0]['State']
     need(not state['Running'] and state['ExitCode']==0)
     need(phase('enroll_sender')=={'state':'genuine_registration_complete'})
     managed_subphase='managed_recipient'
+    phase_end=time.monotonic()+360
     runtime.transition_managed_phase('managed_recipient')
     need(runtime.ids['production-controller']==cohort_id and runtime.model['services']['production-controller']['environment']==cohort_environment)
-    for role in ('auth-service','auth-b'):managed_ready(runtime,images['probe'],role,helper_env,mounts)
+    for role in ('auth-service','auth-b'):managed_ready(runtime,images['probe'],role,helper_env,mounts,phase_end)
+    managed_sso_readmitted(runtime,images['probe'],'managed_recipient',helper_env,mounts,phase_end)
     need(phase('enroll_recipient')=={'state':'genuine_registration_complete'})
     managed_subphase='migration_delivery'
+    phase_end=time.monotonic()+360
     runtime.transition_managed_phase('migration_delivery')
-    for role in ('auth-service','auth-b','production-controller'):managed_ready(runtime,images['probe'],role,helper_env,mounts)
+    for role in ('auth-service','auth-b','production-controller'):managed_ready(runtime,images['probe'],role,helper_env,mounts,phase_end)
+    managed_sso_readmitted(runtime,images['probe'],'migration_delivery',helper_env,mounts,phase_end)
     barrier=directory/'decision-barrier';barrier.mkdir(mode=0o700)
     purpose=directory/'purpose-context.json';private_input(purpose)
     purpose.write_text(json.dumps(phase('migration',historical,barrier)))

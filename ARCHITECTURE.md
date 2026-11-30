@@ -248,6 +248,16 @@ remaining acceptance gates are mapped in [ADR 0062](docs/adr/0062-private-grpc-c
 and [the wire-contract guide](rpc-contracts/README.md). Public client and OIDC
 protocols remain unchanged.
 
+The opt-in SSO provider's private RPC readiness requires its retained outbound
+Auth channel to report transport `READY` when that channel is configured. It
+requests connection establishment without a business or health RPC. This covers
+TLS/HTTP2 connectivity only; purpose authorization, Auth storage availability
+and business success remain separate checks. Listener-only/default-disabled
+profiles keep their separate behavior. The SSO owner maintains this predicate;
+independent QA verifies same-channel mTLS outage/recovery and Full acceptance.
+See [ADR 0068](docs/adr/0068-sso-outbound-transport-readiness.md). This is a source
+candidate, not a deployed-readiness claim.
+
 ### Kafka and Saga implementation candidate
 
 [ADR 0022](docs/adr/0022-kafka-payment-saga.md), [ADR 0061](docs/adr/0061-durable-kafka-payment-saga.md)

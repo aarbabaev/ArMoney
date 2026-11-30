@@ -187,7 +187,12 @@ final class SsoRpcResources implements AutoCloseable {
     AuthSsoRpcClient client(){if(closed||client==null)throw new IllegalStateException("Auth SSO RPC unavailable");return client;}
     Bridge bridge(){return new Bridge(URI.create(settings.outbound().get("ARMONEY_AUTH_BRIDGE_URL")),settings.outbound().get("SSO_VERIFICATION_BRIDGE_KEY"),client()::enrollment);}
     private static boolean modelReady(KeycloakSessionFactory factory,String issuer){try{KeycloakModelUtils.runJobInTransaction(factory,session->SsoObservationRpc.prepare(session,issuer));return true;}catch(RuntimeException unavailable){return false;}}
-    private static boolean channelReady(RpcChannels channel){return channel==null||!channel.channel().isShutdown()&&!channel.channel().isTerminated();}
+    private static boolean channelReady(RpcChannels channel){return transportReady(channel==null?null:channel.channel());}
+    static boolean transportReady(io.grpc.ManagedChannel channel){
+        if(channel==null)return true;
+        try{return !channel.isShutdown()&&!channel.isTerminated()&&channel.getState(true)==io.grpc.ConnectivityState.READY;}
+        catch(RuntimeException unavailable){return false;}
+    }
     boolean ready(){return !closed&&channelReady(channel)&&(server==null||!workers.isShutdown()&&server.isReady());}
     @Override public void close(){closed=true;try{if(noticeClient!=null)noticeClient.close();if(client!=null)client.close();if(server!=null)server.close();}finally{
         if(workers!=null){workers.shutdownNow();try{workers.awaitTermination(5,TimeUnit.SECONDS);}catch(InterruptedException interrupted){Thread.currentThread().interrupt();}}

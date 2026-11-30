@@ -139,6 +139,32 @@ protocol. Preserve the previous private tree for a controlled rollback until
 acceptance, then remove it through an owner-approved retention process. Never
 delete banking volumes or infer that a timed-out mutation rolled back.
 
+## SSO outbound transport readiness
+
+When an SSO profile configures an outbound Auth channel, its private
+`/armoney-status/rpc-ready` response and owner gRPC health readiness require that
+same channel to report gRPC `READY`. The nonblocking state read requests connection
+establishment without sending a business or health RPC. Closed channels, other
+connectivity states and state-observation failures are not ready. Profiles without
+an outbound channel retain their existing checks; ordinary OIDC health remains a
+separate endpoint.
+
+This proves TLS/HTTP2 connectivity only. It does not authorize a purpose credential,
+verify Auth storage or guarantee the next request: the connection can fail after
+observation. Existing request deadlines and fail-closed business responses remain
+unchanged. The disposable Full harness waits for this existing private readiness
+endpoint after Auth replacement within its original phase deadline, before making
+the first business attempt. It does not retry that business attempt or reset the
+phase budget. See [ADR 0068](adr/0068-sso-outbound-transport-readiness.md).
+
+Full acceptance anchors the existing 360-second outer tool cap once, before each
+managed Auth replacement. Replacement readiness, private SSO readmission and the
+following child share its remaining time. The child's internal 300-second timer
+is unchanged; the parent hard bound limits effective runtime to the smaller of
+that timer and the remaining phase time. This is stricter than separate
+readiness and tool windows.
+Scoped/default modes retain their existing deadlines.
+
 ## Evidence required before deployment is Done
 
 Run the cheap offline guard/configuration checks:

@@ -18,6 +18,67 @@ spec=importlib.util.spec_from_file_location('replica_builder',ROOT/'scripts/prep
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 
 class ReplicaBuilder(unittest.TestCase):
+    def sso_readmission_runtime(self,transport='grpc'):
+        return SimpleNamespace(model={'services':{'sso-service':{'environment':{'INTERNAL_RPC_TRANSPORT':transport}}}})
+    def test_retained_channel_gate_uses_original_remaining_deadline_fixed_private_route_and_no_default_mode_work(self):
+        runtime=self.sso_readmission_runtime();captured={}
+        def admitted(runtime,image,args,mounts,**kwargs):captured.update(args=args,**kwargs);return 0,''
+        with patch.object(m.time,'monotonic',return_value=100),patch.object(m,'tool',side_effect=admitted):
+            self.assertTrue(m.managed_sso_readmitted(runtime,'probe','managed_recipient','private',[],112))
+        self.assertEqual(captured['deadline'],112);self.assertEqual(captured['timeout'],12)
+        self.assertIn('time.monotonic()+12',captured['args'][-1]);self.assertIn('/sso/realms/armoney/armoney-status/rpc-ready',captured['args'][-1])
+        self.assertNotIn('/token',captured['args'][-1]);self.assertNotIn('HealthGrpc',captured['args'][-1]);self.assertNotIn('Authorization',captured['args'][-1])
+        for transport in (None,'http'):
+            with patch.object(m,'tool') as tool:self.assertFalse(m.managed_sso_readmitted(self.sso_readmission_runtime(transport),'probe','managed_sender','private',[],0))
+            tool.assert_not_called()
+        for phase in ('historical','provision','OTHER','auth-service',None):
+            with patch.object(m,'tool') as tool,self.assertRaises(RuntimeError):m.managed_sso_readmitted(runtime,'probe',phase,'private',[],112)
+            tool.assert_not_called()
+        for deadline in (99,100,True,float('nan'),float('inf')):
+            with patch.object(m.time,'monotonic',return_value=100),patch.object(m,'tool') as tool,self.assertRaises(RuntimeError):m.managed_sso_readmitted(runtime,'probe','managed_sender','private',[],deadline)
+            tool.assert_not_called()
+    def test_generated_readmission_polls_only_technical_endpoint_until_typed_empty200_and_never_redirects(self):
+        from email.message import Message
+        import contextlib,io,urllib.error,urllib.request
+        runtime=self.sso_readmission_runtime();captured={}
+        with patch.object(m.time,'monotonic',return_value=0),patch.object(m,'tool',side_effect=lambda runtime,image,args,mounts,**kwargs:captured.update(script=args[-1])):
+            m.managed_sso_readmitted(runtime,'probe','managed_sender','private',[],2)
+        class Response:
+            status=200
+            def __init__(self,media,body):self.headers=Message();self.headers['Content-Type']=media;self.body=body;self.sizes=[]
+            def read(self,size):self.sizes.append(size);return self.body[:size]
+            def __enter__(self):return self
+            def __exit__(self,*args):pass
+        for media in ('application/json','application/json;charset=UTF-8','APPLICATION/JSON; charset="utf-8"'):
+            clock=[0.0];response=Response(media,b'');failure=urllib.error.HTTPError('private',503,'PRIVATE_CANARY',{},io.BytesIO(b'PRIVATE_CANARY'));opener=SimpleNamespace(open=unittest.mock.Mock(side_effect=[failure,response]))
+            with patch('time.monotonic',side_effect=lambda:clock[0]),patch('time.sleep',side_effect=lambda pause:clock.__setitem__(0,clock[0]+pause)),patch('urllib.request.build_opener',return_value=opener) as build,contextlib.redirect_stderr(io.StringIO()) as stderr:
+                with self.assertRaises(SystemExit) as done:exec(captured['script'],{})
+            self.assertEqual(done.exception.code,0);self.assertEqual(stderr.getvalue(),'');self.assertEqual(opener.open.call_count,2);self.assertEqual(response.sizes,[1])
+            self.assertTrue(all(call.args[0]=='http://sso-service:8080/sso/realms/armoney/armoney-status/rpc-ready' and 0<call.kwargs['timeout']<=2 for call in opener.open.call_args_list))
+            self.assertIsNone(build.call_args.args[1].redirect_request(None,None,None,None,None,None))
+        for media,body in (('text/html',b''),('application/json',b'PRIVATE_CANARY')):
+            clock=[0.0];response=Response(media,body);opener=SimpleNamespace(open=unittest.mock.Mock(return_value=response))
+            with patch('time.monotonic',side_effect=lambda:clock[0]),patch('time.sleep',side_effect=lambda pause:clock.__setitem__(0,clock[0]+pause)),patch('urllib.request.build_opener',return_value=opener),contextlib.redirect_stderr(io.StringIO()) as stderr:
+                with self.assertRaises(SystemExit) as done:exec(captured['script'],{})
+            self.assertEqual(done.exception.code,1);self.assertNotIn('PRIVATE',stderr.getvalue());self.assertEqual(clock[0],2)
+            self.assertEqual(json.loads(stderr.getvalue())['readiness_failure']['role'],'sso-service')
+    def test_tool_admission_delay_is_charged_to_same_phaseend_and_expiry_prevents_child_start(self):
+        identity='sha256:'+'a'*64;args=('python3','-B','-c','pass')
+        for after_create,permitted in ((108,True),(111,False)):
+            runtime,calls,base,result=self.tool_harness(identity,args);clock=[100]
+            def docker(*values):
+                response=base(*values)
+                if values[0]=='create':clock[0]=after_create
+                return response
+            with patch.object(m.time,'monotonic',side_effect=lambda:clock[0]),patch.object(m,'docker',side_effect=docker,create=True),patch.object(m.subprocess,'run',return_value=result) as start:
+                if permitted:
+                    m.tool(runtime,identity,args,[],timeout=360,deadline=110);self.assertEqual(start.call_args.kwargs['timeout'],2)
+                else:
+                    with self.assertRaises(RuntimeError):m.tool(runtime,identity,args,[],timeout=360,deadline=110)
+                    start.assert_not_called()
+            self.assertFalse(runtime.jobs);self.assertTrue(any(row[:2]==('rm','-f') for row in calls))
+        with patch.object(m.time,'monotonic',return_value=100),patch.object(m.subprocess,'run') as start,patch.object(m,'docker',create=True) as docker,self.assertRaises(RuntimeError):m.tool(SimpleNamespace(),'unused',args,[],deadline=99)
+        start.assert_not_called();docker.assert_not_called()
     def test_initial_migration503_shape_is_closed_scoped_and_not_provenance_authority(self):
         base={'phase':'migration','exception_type':'OTHER','http_status':503,'trace':[],'migration_response_provenance':'UNKNOWN',
               'migration_response_shape':{'content_type_shape':'MISSING','body_shape':'EMPTY','body_length_bucket':'ZERO'}}
@@ -228,13 +289,16 @@ class ReplicaBuilder(unittest.TestCase):
                     return None,'{}'
                 self.assertEqual(phase,'provision');return None,json.dumps({'state':'provider_configured'})
             def docker(*args,**kwargs):return '0' if args[0]=='wait' else json.dumps([{'State':{'Running':False,'ExitCode':0}}])
-            with patch.object(m,'managed_mounts',return_value=[]),patch.object(m,'managed_ready',side_effect=lambda runtime,image,role,*a:events.append('ready-'+role)),patch.object(m,'private_input',side_effect=lambda p:Path(p)),patch.object(m,'tool',side_effect=tool),patch.object(m,'docker',side_effect=docker,create=True):
+            with patch.object(m,'managed_mounts',return_value=[]),patch.object(m,'managed_ready',side_effect=lambda runtime,image,role,*a:events.append('ready-'+role)),patch.object(m,'managed_sso_readmitted',side_effect=lambda runtime,image,phase,*a:events.append('readmitted-'+phase)),patch.object(m,'private_input',side_effect=lambda p:Path(p)),patch.object(m,'tool',side_effect=tool),patch.object(m,'docker',side_effect=docker,create=True):
                 m.prepare_managed_authority(runtime,profile,{'probe':'immutable-image'},directory,'private-env')
             self.assertLess(events.index('provision'),events.index('sso_ready'))
             self.assertLess(events.index('ready-production-controller'),events.index('historical'))
             self.assertLess(events.index('historical'),events.index('managed_sender'))
             self.assertLess(events.index('enroll_sender'),events.index('managed_recipient'))
             self.assertLess(events.index('enroll_recipient'),events.index('migration_delivery'))
+            for phase,business in (('managed_sender','enroll_sender'),('managed_recipient','enroll_recipient'),('migration_delivery','migration')):
+                self.assertLess(events.index(phase),events.index('readmitted-'+phase));self.assertLess(events.index('readmitted-'+phase),events.index(business))
+            self.assertLess(events.index('decision_primary'),events.index('readmitted-decision_primary'))
             self.assertEqual(events.count('controller_ready'),1);self.assertEqual(events[-1],'seal')
 
     def test_cleanup_requires_full_ids_and_exact_owned_actor_set_before_removal(self):
