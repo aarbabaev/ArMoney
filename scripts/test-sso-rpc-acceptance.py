@@ -21,6 +21,45 @@ R = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(R)
 
 
+class PackagedFixedDeleteTests(unittest.TestCase):
+    def helper(self):
+        import http.client,threading,uuid,time
+        node=next(node for node in ast.parse(R.PACKAGED_REMOTE).body if isinstance(node,ast.FunctionDef) and node.name=='delete_victim')
+        def need(value):
+            if not value:raise ValueError('rejected')
+        scope={'http':__import__('http'),'threading':threading,'uuid':uuid,'time':time,'need':need}
+        exec(compile(ast.Module(body=[node],type_ignores=[]),'<fixed_delete>','exec'),scope)
+        return scope['delete_victim']
+    def binding(self):return {'iss':'https://fixture.local:8443/sso/realms/armoney','sub':'11111111-1111-4111-8111-111111111111','sid':'22222222-2222-4222-8222-222222222222'}
+    def test_fixed_delete_once_without_body_only_bound_victim_paths(self):
+        import http.client,time
+        for operation,kind,field in (('remove_session','sessions','sid'),('remove_user','users','sub')):
+            connection=Mock();connection.getresponse.return_value.status=204
+            with patch.object(http.client,'HTTPConnection',return_value=connection) as create:
+                self.helper()(operation,self.binding(),'synthetic-admin-token',time.monotonic()+2)
+            self.assertEqual(('sso-service',8080),create.call_args.args);self.assertLessEqual(create.call_args.kwargs['timeout'],2)
+            connection.request.assert_called_once_with('DELETE','/sso/admin/realms/armoney/'+kind+'/'+self.binding()[field],headers={'Authorization':'Bearer synthetic-admin-token','Connection':'close'})
+            connection.getresponse.return_value.read.assert_not_called();connection.close.assert_called()
+    def test_wrong_operation_realm_uuid_expiry_and_redirect_fail_closed(self):
+        import http.client,time
+        for operation,binding,deadline in (('DELETE',self.binding(),time.monotonic()+5),('remove_user',dict(self.binding(),iss='https://other.invalid'),time.monotonic()+5),('remove_user',dict(self.binding(),sub='../master'),time.monotonic()+5),('remove_session',dict(self.binding(),sid=self.binding()['sid']+'?x=1'),time.monotonic()+5),('remove_user',self.binding(),time.monotonic()-1)):
+            with patch.object(http.client,'HTTPConnection') as create:
+                with self.assertRaises(Exception):self.helper()(operation,binding,'synthetic-token',deadline)
+                create.assert_not_called()
+        for status in (200,301,302,307,401,404,503):
+            connection=Mock();connection.getresponse.return_value.status=status
+            with patch.object(http.client,'HTTPConnection',return_value=connection):
+                with self.assertRaises(ValueError):self.helper()('remove_user',self.binding(),'synthetic-token',time.monotonic()+5)
+            connection.request.assert_called_once();connection.close.assert_called()
+    def test_frozen_provisioner_still_rejects_delete_before_connection(self):
+        import http.client
+        spec=importlib.util.spec_from_file_location('unchanged_provisioner_delete',ROOT/'scripts/provision-production-provider-fixture.py');p=importlib.util.module_from_spec(spec);spec.loader.exec_module(p)
+        with patch.object(http.client,'HTTPConnection') as connection:
+            with self.assertRaises(Exception):p.Transport().request('DELETE','/sso/admin/realms/armoney/users/invalid')
+            connection.assert_not_called()
+        self.assertIn("if op!='policy':need(actor=='victim')",R.PACKAGED_REMOTE)
+        self.assertIn("matched[0].get('userId')==binding['sub'] and matched[0].get('username')==target['username']",R.PACKAGED_REMOTE)
+
 class PackagedFixedReadinessTests(unittest.TestCase):
     def helper(self):
         import urllib.request,urllib.error,time
@@ -773,7 +812,8 @@ class PackagedHookGuards(unittest.TestCase):
         self.assertIn("result={key:claims[key] for key in ('iss','sub','sid')}",R.PACKAGED_REMOTE)
         self.assertNotIn("claims['exp']",R.PACKAGED_REMOTE)
         self.assertIn("realm.get(key,0)",R.PACKAGED_REMOTE)
-        self.assertIn("admin.call('DELETE',P.REALM+'/sessions/'",R.PACKAGED_REMOTE)
+        self.assertIn("delete_victim(op,binding,token,deadline)",R.PACKAGED_REMOTE)
+        self.assertIn("need(all(row.get('id')!=binding['sid'] for row in admin.call('GET',user+'/sessions',200,token=token)))",R.PACKAGED_REMOTE)
         self.assertEqual(len(R.RUNTIME_CASES),16)
     def test_malformed_socket_result_cannot_pass_client_only_closed_listener(self):
         adapter=self.adapter();adapter.runner=Mock();adapter.runner.cid.return_value='a'*64;adapter.runner.call.return_value=b'true'

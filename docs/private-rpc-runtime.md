@@ -197,6 +197,11 @@ Packaged startup probes the fixed internal readiness URL directly with proxies
 and redirects disabled, accepting HTTP 200 without reading a response body.
 The public browser Wire retains its HTTPS origin allowlist. This availability
 probe grants no authority and remains within the original phase deadline.
+Removal uses a Packaged-only DELETE operation on the bound disposable victim's
+canonical session/user IDs after checking the actual provider session. The
+fresh-realm provisioner's transport retains its narrower method policy. Fixed
+internal paths, existing admin authorization and absence readbacks remain
+mandatory; this helper is not a persistent-realm administration interface.
 
 `-Mode Historical` is a separate disposable proof for historical login notices.
 It requires ten explicit outcomes, including real stock provider verification,

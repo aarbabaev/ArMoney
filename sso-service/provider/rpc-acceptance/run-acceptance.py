@@ -735,12 +735,28 @@ class CommandFailure(Exception):
 
 
 PACKAGED_REMOTE=r'''
-import importlib.util,json,socket,sys,time,urllib.request,urllib.error,re
+import importlib.util,json,socket,sys,time,urllib.request,urllib.error,re,uuid,http.client,threading
 from pathlib import Path
 def need(value):
  if not value:raise ValueError('packaged_hook_rejected')
 def load(name,file):
  s=importlib.util.spec_from_file_location(name,'/run/armoney-rpc/'+file);m=importlib.util.module_from_spec(s);s.loader.exec_module(m);return m
+def delete_victim(operation,binding,token,deadline):
+ need(operation in ('remove_session','remove_user') and type(binding) is dict and set(binding)=={'iss','sub','sid'})
+ need(binding['iss']=='https://fixture.local:8443/sso/realms/armoney')
+ for field in ('sub','sid'):
+  value=binding[field];need(type(value) is str and str(uuid.UUID(value))==value and uuid.UUID(value).int!=0)
+ need(type(token) is str and 1<=len(token)<=32768 and all(33<=ord(c)<=126 for c in token))
+ remaining=deadline-time.monotonic();need(remaining>0)
+ path='/sso/admin/realms/armoney/'+('sessions/'+binding['sid'] if operation=='remove_session' else 'users/'+binding['sub'])
+ connection=http.client.HTTPConnection('sso-service',8080,timeout=min(4,remaining))
+ timer=threading.Timer(min(4,remaining),connection.close);timer.daemon=True;timer.start()
+ try:
+  need(time.monotonic()<deadline)
+  connection.request('DELETE',path,headers={'Authorization':'Bearer '+token,'Connection':'close'})
+  response=connection.getresponse();need(response.status==204 and time.monotonic()<deadline)
+ finally:timer.cancel();connection.close()
+
 def fixed_ready(deadline):
  remaining=deadline-time.monotonic()
  if remaining<=0:return False
@@ -787,6 +803,7 @@ try:
   need(all(type(claims.get(k)) is str and re.fullmatch('[A-Za-z0-9_-]{1,255}',claims[k]) for k in ('sub','sid')))
   result={key:claims[key] for key in ('iss','sub','sid')}
  elif op in ('policy','remove_session','remove_user'):
+  if op!='policy':need(actor=='victim')
   P=load('packaged_provision','provision.py');config=P.configuration(C.read_private('/run/armoney-rpc/provision.json'));admin=P.Provisioner(P.Transport())
   token=admin.call('POST',P.BASE+'/realms/master/protocol/openid-connect/token',200,{'client_id':'admin-cli','grant_type':'password','username':config['admin_username'],'password':config['admin_password']},form=True)['access_token']
   if op=='policy':
@@ -796,12 +813,13 @@ try:
    binding=data['binding'];need(set(binding)=={'iss','sub','sid'} and binding['iss']==target['origin']+'/sso/realms/armoney')
    need(all(re.fullmatch('[A-Za-z0-9_-]{1,255}',binding[key]) for key in ('sub','sid')))
    user=P.REALM+'/users/'+binding['sub'];sessions=admin.call('GET',user+'/sessions',200,token=token)
-   need(any(row.get('id')==binding['sid'] for row in sessions))
+   matched=[row for row in sessions if row.get('id')==binding['sid']]
+   need(len(matched)==1 and matched[0].get('userId')==binding['sub'] and matched[0].get('username')==target['username'])
    if op=='remove_session':
-    admin.call('DELETE',P.REALM+'/sessions/'+binding['sid'],204,token=token,document=False)
+    delete_victim(op,binding,token,deadline)
     need(all(row.get('id')!=binding['sid'] for row in admin.call('GET',user+'/sessions',200,token=token)))
    else:
-    admin.call('DELETE',user,204,token=token,document=False);admin.call('GET',user,404,token=token,document=False)
+    delete_victim(op,binding,token,deadline);admin.call('GET',user,404,token=token,document=False)
    result={'removed':True}
  else:raise ValueError('packaged_hook_rejected')
  bounded();sys.stdout.write(json.dumps(result,separators=(',',':')))
