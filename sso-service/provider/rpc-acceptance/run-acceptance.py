@@ -873,6 +873,7 @@ class Runner:
                  'PURPOSE_READS_READY','PRIMARY_RESTORED','CUTOVER_COMPLETE',
                  'MIGRATION_DELIVERY_READY','PRIMARY_STOPPED','COMPLETE'}
         historical='historical' in self.data
+        if 'packaged_victim' in self.data:allowed.update(('VICTIM_ENROLLED','VICTIM_ACK'))
         if historical:allowed.update(('HISTORICAL_AUTH_RESTART','HISTORICAL_AUTH_READY','HISTORICAL_CASES_PASSED','HISTORICAL_ACK'))
         require(type(timeout) in (int,float) and 0<timeout<=(1200 if historical else 900))
         require(all(expected in allowed and answer in allowed for expected,_,answer in exchanges))
@@ -1161,6 +1162,7 @@ class Runner:
     def source(self, source, destination):
         items={'provision.py':'provisioner','test_production_provider_acceptance.py':'production_core',
             'test_production_provider_concurrency.py':'concurrency','runtime-cases.py':'runtime_cases',
+            'replica-managed-witness.py':'runtime_cases',
             'test_production_provider_prefinal_migration.py':'migration_prefinal','test_production_provider_complete_migration.py':'migration_complete',
     'migration-witness.py':'migration_witness','login-notice-witness.py':'login_notice_witness','provider-email-witness.py':'provider_email_witness',
     'historical-runtime-cases.py':'historical_runtime','historical-login-notice-witness.py':'historical_witness','active-smtp-sink.py':'historical_smtp'}
@@ -1309,6 +1311,7 @@ class Runner:
         self.source(fixture / 'test_production_provider_acceptance.py', 'test_production_provider_acceptance.py')
         self.source(fixture / 'test_production_provider_concurrency.py', 'test_production_provider_concurrency.py')
         self.source(ROOT / 'sso-service/provider/rpc-acceptance/runtime-cases.py', 'runtime-cases.py')
+        if 'packaged_victim' in self.data:self.source(ROOT/'scripts/replica-managed-witness.py','replica-managed-witness.py')
         for module in ('test_production_provider_prefinal_migration.py','test_production_provider_complete_migration.py'):
             self.source(fixture/module,module)
         self.source(ROOT/'sso-service/provider/rpc-acceptance/migration-witness.py','migration-witness.py')
@@ -1344,6 +1347,7 @@ class Runner:
         self.ready('http://user-service:8080/health/ready')
         self.ready('http://sso-service:8080/sso/realms/armoney/armoney-status/rpc-ready')
         self.cases.append('fresh_realm_runtime_listener_ready')
+        if 'packaged_victim' in self.data:self.native_controller_deadline=min(self.peer_deadline,time.monotonic()+600)
         self.release('production-controller')
         if 'historical' in self.data:
             self.ready('http://auth-secondary:8080/health/ready')
@@ -1362,10 +1366,15 @@ class Runner:
             ('BASELINE_COMPLETE',lambda deadline:self.restart_phase('migration_delivery',('auth-backend','auth-secondary','production-controller'),deadline),'MIGRATION_DELIVERY_READY'),
             ('DELIVERY_CLOSED',lambda deadline:self.restart_phase('decision_primary',('auth-backend',),deadline),'PRIMARY_RESTORED'),
             ('PURPOSE_READS_READY',lambda deadline:self.call(self.compose+['stop','--timeout','20','auth-backend'],timeout=min(40,max(1,deadline-time.monotonic()))),'PRIMARY_STOPPED')]
+        if 'packaged_victim' in self.data:
+            def victim_enrolled(deadline):
+                require(not getattr(self,'victim_enrolled',False) and time.monotonic()<self.native_controller_deadline)
+                self.victim_enrolled=True
+            exchanges.insert(1,('VICTIM_ENROLLED',victim_enrolled,'VICTIM_ACK'))
         duplex_failure=None
         try:
             self.duplex(['docker','exec','-i',self.cid('tools'),'python','-B','/run/armoney-rpc/runtime-cases.py',
-                '--input','/run/armoney-rpc/acceptance.json','--control-key','/run/armoney-rpc/control.key','--phased','--deadline',str(self.peer_deadline)],exchanges,timeout=min(900,self.peer_deadline-time.monotonic()))
+                '--input','/run/armoney-rpc/acceptance.json','--control-key','/run/armoney-rpc/control.key','--phased','--deadline',str(self.peer_deadline)]+(['--victim-deadline',str(self.native_controller_deadline)] if 'packaged_victim' in self.data else []),exchanges,timeout=min(900,self.peer_deadline-time.monotonic()))
         except BaseException as error:
             duplex_failure=error;raise
         finally:
@@ -1414,7 +1423,7 @@ class Runner:
                 adapter.setup()
                 if name=='setup':
                     adapter.start(assertions.Mode.BOTH,adapter.budget(120))
-                    adapter.enroll_victim()
+                    require(getattr(self,'victim_enrolled',False))
                     cases=('genuine_packaged_victim_registration',)
                 else:
                     if name!='lifecycle':adapter.start(assertions.Mode.BOTH,adapter.budget(120))
@@ -1506,26 +1515,6 @@ class PackagedAdapter:
                 require(self.remote('peer_ready',min(9,end-time.monotonic()))=={'peer_ready':True});break
             except CommandFailure:
                 time.sleep(min(.1,max(0,end-time.monotonic())))
-
-    def enroll_victim(self):
-        selected=self.runner.directory/self.runner.data['packaged_victim']['controller_environment']
-        self.mutate(['stop','--timeout','10','production-controller'],self.budget(20))
-        self.mutate(['rm','-f','production-controller'],self.budget(15))
-        path=self.runner.directory/('packaged-controller-'+secrets.token_hex(8)+'.json')
-        descriptor=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
-        with os.fdopen(descriptor,'w') as stream:
-            json.dump({'services':{'production-controller':{'env_file':[str(selected)],
-                'environment':{'AUTH_PRODUCTION_ACCEPTANCE_MIGRATION_ENABLED':'false'}}}},stream,separators=(',',':'))
-        self.runner.compose+=['--file',str(path)]
-        self.mutate(['--profile','controller','up','--no-build','--no-deps','-d','production-controller'],self.budget(30))
-        self.runner.inject('production-controller',self.runner.data['inject']['production-controller']);self.runner.release('production-controller')
-        end=time.monotonic()+self.budget(120)
-        while True:
-            require(time.monotonic()<end)
-            try:
-                require(self.remote('controller_ready',min(9,end-time.monotonic()))=={'controller_ready':True});break
-            except CommandFailure:time.sleep(min(.1,max(0,end-time.monotonic())))
-        require(self.remote('enroll',self.budget(300))=={'state':'genuine_registration_complete'})
 
     def augment_enabled_without_network(self,timeout):
         verify_source(self.runner.data)

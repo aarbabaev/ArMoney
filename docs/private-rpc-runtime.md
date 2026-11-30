@@ -184,6 +184,16 @@ It cannot turn a nonzero child exit, incomplete phase or unverified cleanup into
 success. Source tests and driver compilation do not establish that these runtime
 cases passed; packaged execution and deployment remain separate gates.
 
+Packaged declares exactly two immutable native contacts while Auth and the SMS
+inbox are fresh. It genuinely enrolls the expiry victim after the original
+Baseline notice/session checks and before migration replaces the controller.
+Both enrollments share the original controller and its 600-second lifetime;
+the outer Baseline budget cannot extend that lifetime. A fixed ordered signal
+and acknowledgment attest completed victim enrollment. Setup cannot pass
+without that evidence, and no later controller recreation bypasses freshness.
+The subsequent natural-expiry phase still waits against the real provider
+session policy; the native controller does not need to survive that wait.
+
 `-Mode Historical` is a separate disposable proof for historical login notices.
 It requires ten explicit outcomes, including real stock provider verification,
 Auth session/intent activation and verified SMTP, recovery after an observed

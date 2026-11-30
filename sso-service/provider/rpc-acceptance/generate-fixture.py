@@ -208,6 +208,9 @@ def material(receipt, *, packaged_tls=False, historical=False):
         require(victim['username'] not in (target['username'],strict(base['acceptance.json'])['username'])
             and victim['email'] not in (target['email'],strict(base['acceptance.json'])['email']))
         output['packaged-victim.json']=json.dumps(victim,separators=(',',':')).encode('ascii')
+        cohort=dict(controller,AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_ENABLED='true',
+            AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_TARGETS=json.dumps([{'username':controller['AUTH_PRODUCTION_ACCEPTANCE_USERNAME'],'email':controller['AUTH_PRODUCTION_ACCEPTANCE_EMAIL']},{'username':victim['username'],'email':victim['email']}],separators=(',',':')))
+        output['controller.env']=B.env_bytes(cohort)
         victim_controller=dict(controller,AUTH_PRODUCTION_ACCEPTANCE_USERNAME=victim['username'],
             AUTH_PRODUCTION_ACCEPTANCE_EMAIL=victim['email'])
         output['controller-packaged.env']=B.env_bytes(victim_controller)

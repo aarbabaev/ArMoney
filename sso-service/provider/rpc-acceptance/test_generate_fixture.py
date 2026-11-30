@@ -99,7 +99,12 @@ class BundleTests(unittest.TestCase):
             if key not in ('username','email','password','first_name','last_name'):self.assertEqual(victim[key],baseline[key])
         original=G.environment(output['controller.env']);selected=G.environment(output['controller-packaged.env'])
         differences={key for key in set(original)|set(selected) if original.get(key)!=selected.get(key)}
-        self.assertEqual(differences,{'AUTH_PRODUCTION_ACCEPTANCE_USERNAME','AUTH_PRODUCTION_ACCEPTANCE_EMAIL'})
+        self.assertEqual(differences,{'AUTH_PRODUCTION_ACCEPTANCE_USERNAME','AUTH_PRODUCTION_ACCEPTANCE_EMAIL','AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_ENABLED','AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_TARGETS'})
+        self.assertEqual(original['AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_ENABLED'],'true')
+        self.assertEqual(json.loads(original['AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_TARGETS']),[{'username':baseline['username'],'email':baseline['email']},{'username':victim['username'],'email':victim['email']}])
+        for filename in ('controller-migration.env',):
+            self.assertNotIn('AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_TARGETS',G.environment(output[filename]))
+        self.assertNotIn('AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_TARGETS',G.environment(G.material(self.receipts())['controller.env']))
         self.assertEqual(selected['AUTH_PRODUCTION_ACCEPTANCE_USERNAME'],victim['username'])
         self.assertEqual(selected['AUTH_PRODUCTION_ACCEPTANCE_EMAIL'],victim['email'])
         manifest=G.strict(output['manifest.json'])

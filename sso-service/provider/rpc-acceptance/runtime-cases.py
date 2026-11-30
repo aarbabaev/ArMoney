@@ -204,7 +204,7 @@ class MigrationPorts:
     def exchange_signal(self,signal,expected,deadline):
         import sys
         self.require_custody(deadline)
-        C.require((signal,expected) in (('HISTORICAL_READY','CUTOVER_COMPLETE'),
+        C.require((signal,expected) in (('HISTORICAL_READY','CUTOVER_COMPLETE'),('VICTIM_ENROLLED','VICTIM_ACK'),
             ('BASELINE_COMPLETE','MIGRATION_DELIVERY_READY'),('DELIVERY_CLOSED','PRIMARY_RESTORED'),
             ('PURPOSE_READS_READY','PRIMARY_STOPPED')),'migration_signal')
         print(signal,flush=True)
@@ -363,7 +363,7 @@ class NoticePorts:
         return C.parse_json(raw)
 
 
-def execute_phased(data,key,original_deadline):
+def execute_phased(data,key,original_deadline,victim_deadline=None):
     global notice_rejection_type
     checkpoint(2)
     deadline=min(time.monotonic()+900,original_deadline)
@@ -380,10 +380,10 @@ def execute_phased(data,key,original_deadline):
     with notice.SmtpSink('/run/armoney-rpc/smtp-sink.crt','/run/armoney-rpc/smtp-sink.key',
             credentials['smtp_username'],credentials['smtp_password'],data['email'],deadline,
             provider_recipient=target['email'],provider_mailbox=mailbox.accept) as sink:
-        _execute_phased(data,key,deadline,notice,sink,provider_email,mailbox,credentials)
+        _execute_phased(data,key,deadline,notice,sink,provider_email,mailbox,credentials,victim_deadline)
 
 
-def _execute_phased(data,key,original_deadline,notice,sink,provider_email,mailbox,smtp):
+def _execute_phased(data,key,original_deadline,notice,sink,provider_email,mailbox,smtp,victim_deadline=None):
     deadline=min(time.monotonic()+900,original_deadline)
     C.require(time.monotonic()<deadline,'original_fixture_deadline')
     target=C.configuration(C.read_private('/run/armoney-rpc/migration.json'))
@@ -411,6 +411,16 @@ def _execute_phased(data,key,original_deadline,notice,sink,provider_email,mailbo
     C.proof(C.introspect(ordinary,tokens['access_token']),True)
     C.require(peer_document(key,'retain-ordinary-session',{'provider_token':tokens['access_token']},deadline)=={'state':'ordinary_session_retained'},'ordinary_retention')
     del tokens
+    if victim_deadline is not None:
+        C.require(time.monotonic()<victim_deadline<=deadline,'victim_original_deadline')
+        victim=C.configuration(C.read_private('/run/armoney-rpc/packaged-victim.json'))
+        C.require(victim['username']!=data['username'] and victim['email']!=data['email'],'victim_distinct')
+        spec=importlib.util.spec_from_file_location('packaged_registration',HERE/'replica-managed-witness.py')
+        registration=importlib.util.module_from_spec(spec);spec.loader.exec_module(registration)
+        victim_wire=C.Wire(victim);victim_wire.deadline=victim_deadline;victim_wire.control_pacer=C.ControlPacer(victim_deadline)
+        C.require(registration.enroll(C,victim_wire,victim_deadline)=={'state':'genuine_registration_complete'},'victim_registration')
+        C.require(time.monotonic()<victim_deadline,'victim_original_deadline')
+        ports.exchange_signal('VICTIM_ENROLLED','VICTIM_ACK',deadline)
     checkpoint(12)
     ports.exchange_signal('BASELINE_COMPLETE','MIGRATION_DELIVERY_READY',deadline)
     binding={'owner_id':original.fields['original_owner'],'profile_id':original.fields['original_profile'],
@@ -443,6 +453,7 @@ def main():
     parser.add_argument('--control-key', required=True)
     parser.add_argument('--phased',action='store_true')
     parser.add_argument('--deadline',type=float)
+    parser.add_argument('--victim-deadline',type=float)
     args = parser.parse_args()
     checkpoint(0)
     try:
@@ -453,7 +464,7 @@ def main():
         C.require(re.fullmatch(r'[!-~]{32,512}', key) is not None, 'rpc_control_key')
         if args.phased:
             C.require(args.deadline is not None and 0<args.deadline-time.monotonic()<=900,'original_fixture_deadline')
-            execute_phased(data,key,args.deadline)
+            execute_phased(data,key,args.deadline,args.victim_deadline)
             return 0
         cases = execute(data, key)
         print(json.dumps({'phase': 'packaged_rpc_runtime', 'status': 'scoped_passed', 'cases': cases,

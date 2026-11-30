@@ -21,6 +21,31 @@ R = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(R)
 
 
+class PackagedCohortLifecycleTests(unittest.TestCase):
+    def test_actual_duplex_rejects_missing_duplicate_out_of_order_and_wrong_mode_victim(self):
+        import sys,time
+        def run(script,packaged,expected=True):
+            runner=R.Runner.__new__(R.Runner);runner.manual=None;runner.data={'packaged_victim':{}} if packaged else {};runner.environment=dict(os.environ)
+            exchanges=[('VICTIM_ENROLLED',lambda _:None,'VICTIM_ACK')] if expected else []
+            with patch.object(R,'verify_source'),patch.object(R.Runner,'cid',return_value='a'*64),patch.object(R.Runner,'stop_duplex_tools'):
+                runner.duplex([sys.executable,'-u','-c',"import sys;sys.stdout.reconfigure(newline='\\n');"+script],exchanges,2)
+        run("print('VICTIM_ENROLLED');assert input()=='VICTIM_ACK';print('COMPLETE')",True)
+        for script,packaged in (("print('COMPLETE')",True),("print('BASELINE_COMPLETE')",True),("print('VICTIM_ENROLLED');assert input()=='VICTIM_ACK';print('VICTIM_ENROLLED');print('COMPLETE')",True),("print('VICTIM_ENROLLED');print('COMPLETE')",False)):
+            with self.assertRaises(Exception):run(script,packaged)
+    def test_postbaseline_cannot_recreate_or_register_controller(self):
+        source=Path(R.__file__).read_text().split('class PackagedAdapter:',1)[1]
+        self.assertNotIn('def enroll_victim',source)
+        self.assertNotIn('controller_environment',source)
+        source=inspect.getsource(R.Runner.execute)
+        self.assertIn("exchanges.insert(1,('VICTIM_ENROLLED'",source)
+        self.assertIn("not getattr(self,'victim_enrolled',False)",source)
+        self.assertIn('time.monotonic()<self.native_controller_deadline',source)
+    def test_victim_signals_are_not_in_default_protocol(self):
+        source=inspect.getsource(R.Runner.duplex)
+        initial=source[source.index('allowed='):source.index("historical='historical'")]
+        self.assertNotIn('VICTIM',initial)
+        self.assertIn("if 'packaged_victim' in self.data:allowed.update(('VICTIM_ENROLLED','VICTIM_ACK'))",source)
+
 class RestorationProbeTests(unittest.TestCase):
     def runner(self, wrong=False):
         runner=R.Runner.__new__(R.Runner);runner.project='owned';runner.data={'images':{'DRIVER':'sha256:'+'b'*64}}

@@ -9,6 +9,16 @@ ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('migration_runtime',ROOT/'sso-service/provider/rpc-acceptance/runtime-cases.py')
 R=importlib.util.module_from_spec(spec);spec.loader.exec_module(R)
 class PortsTests(unittest.TestCase):
+ def test_packaged_victim_enrollment_precedes_fixed_ack_and_migration_replacement(self):
+  import inspect
+  source=inspect.getsource(R._execute_phased)
+  self.assertLess(source.index("'ordinary_retention'"),source.index('registration.enroll('))
+  self.assertLess(source.index('registration.enroll('),source.index("'VICTIM_ENROLLED'"))
+  self.assertLess(source.index("'VICTIM_ENROLLED'"),source.index("'BASELINE_COMPLETE'"))
+  self.assertIn("victim_wire.deadline=victim_deadline",source)
+  self.assertIn("time.monotonic()<victim_deadline<=deadline",source)
+  self.assertNotIn('time.monotonic()+600',source)
+
  def test_contact_masks_keep_smtp_unobserved_unless_first_three_comparisons_true(self):
   spec=importlib.util.spec_from_file_location('parent_contact_mask',ROOT/'sso-service/provider/rpc-acceptance/run-acceptance.py');parent=importlib.util.module_from_spec(spec);spec.loader.exec_module(parent)
   for mask in range(8):
