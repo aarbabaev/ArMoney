@@ -258,6 +258,17 @@ guarantee admission. No rejected request is retried, and no admission credit is
 reset or increased. Concurrent financial attempts and explicit quota bursts
 retain their original concurrency and request counts.
 
+The managed Full shared-owner Assistant quota probe spaces its eleven actual
+request starts at least 2.2 seconds apart, including an initial wait after
+acquiring the same held lease. Each successful policy turn performs four managed
+Auth validations against the shared admission budget. This scheduled probe tests
+the owner quota within one authoritative Redis minute, not maximum throughput.
+It retains both tokens and gateways, ten exact successes followed by 429,
+`Retry-After: 60`, one owner slot and ten recorded turns. Lease expiry, the
+original Full deadline or minute rollover fails the attempt without renewal,
+retry or restarting the experiment. The margin does not reserve admission
+credits or guarantee availability. Legacy probes and the Auth flood are unchanged.
+
 Pacing and each read consume the original 1200-second QA managed-proof deadline,
 anchored before QA ReplicaLive/session/wallet preparation, after the parent's
 genuine-authority seal. Read timeouts are capped by its remaining

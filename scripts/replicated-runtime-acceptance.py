@@ -144,7 +144,10 @@ def validated_quota_witness(value):
     rows=value['observations']
     if type(rows)is not list or len(rows)>11:return None
     for index,row in enumerate(rows):
-        if type(row)is not dict or set(row)!={'gateway','slot','status','error_code'}:return None
+        if type(row)is not dict or set(row)not in ({'gateway','slot','status','error_code'},{'gateway','slot','status','error_code','retry_after','start_ms','end_ms'}):return None
+        if 'retry_after'in row:
+            if row['retry_after']is not None and (type(row['retry_after'])is not int or not 0<=row['retry_after']<=3600):return None
+            if any(type(row[k])is not int or not 0<=row[k]<=1200000 for k in ('start_ms','end_ms')) or row['end_ms']<row['start_ms']:return None
         if row['gateway']!=('G1','G2')[index%2] or type(row['slot'])is not int or row['slot']!=index%2:return None
         if type(row['status'])is not int or not 100<=row['status']<=599:return None
         if type(row['error_code'])is not str or row['error_code']not in QUOTA_RESPONSE_CODES:return None
@@ -517,7 +520,7 @@ class Run:
                            'psql', '-X', '-qAt', '-U', 'bank', '-d', 'bank', '-v', 'ON_ERROR_STOP=1',
                            data=statement).strip()
 
-    def http(self, gateway, method, path, token, body=None, key=None, deadline=None, financial_io=None, replay_wait=False):
+    def http(self, gateway, method, path, token, body=None, key=None, deadline=None, financial_io=None, replay_wait=False, quota_observation=None):
         need(gateway in ('gateway-g1', 'gateway-g2', 'edge'))
         timeout=20
         if (replay_wait is True and gateway=='edge' and method=='POST' and path=='/v1/payments'
@@ -573,6 +576,10 @@ class Run:
         except urllib.error.HTTPError as error:
             response = error
         with response:
+            if (type(quota_observation)is dict and not quota_observation and gateway in ('gateway-g1','gateway-g2')
+                    and method=='POST' and path=='/v1/assistant/messages' and getattr(_QA_CONTEXT,'phase','OTHER')=='ASSISTANT_QUOTA'):
+                header=response.headers.get('Retry-After')
+                quota_observation['retry_after']=int(header) if type(header)is str and re.fullmatch('[0-9]{1,4}',header) and int(header)<=3600 else None
             raw = response.read(65537)
             need(len(raw) <= 65536)
             result = response.status, http_body(response.status, raw)
@@ -584,7 +591,7 @@ class Run:
         if leases is None:return None
         return leases.acquire(role,deadline,scope,minimum) if fresh else leases.lease(role,deadline,scope,minimum)
 
-    def owner_http(self, gateway, method, path, role='sender', slot=0, body=None, key=None, deadline=None, lease=None, pace=False, io_attempt=None):
+    def owner_http(self, gateway, method, path, role='sender', slot=0, body=None, key=None, deadline=None, lease=None, pace=False, io_attempt=None, quota_observation=None):
         leases=getattr(self,'owner_leases',None)
         if leases is None:
             options={}
@@ -602,6 +609,11 @@ class Run:
             if context is not None:
                 options['financial_io']=context
                 if role=='sender':options['replay_wait']=True
+        if (type(quota_observation)is dict and not quota_observation and role=='sender'
+                and getattr(self,'marker',{}).get('capabilities',{}).get('managed_sso') is True
+                and gateway in ('gateway-g1','gateway-g2') and method=='POST' and path=='/v1/assistant/messages'
+                and getattr(_QA_CONTEXT,'phase','OTHER')=='ASSISTANT_QUOTA'):
+            options['quota_observation']=quota_observation
         result=self.http(gateway,method,path,token,body,key,deadline=end,**options)
         if method=='GET' and result[0]==200:leases.observe(role,path,result[1])
         return result
@@ -900,15 +912,36 @@ class Run:
             try:
                 assistant_lease=self.owner_pair('sender',minimum=32)
                 tokens = self.credentials['sender']['tokens']
+                managed=(getattr(self,'owner_leases',None) is not None and getattr(self,'marker',{}).get('capabilities',{}).get('managed_sso') is True)
+                anchor=time.monotonic();previous_start=anchor
+                if managed:
+                    end=min(self.owner_leases.end(),assistant_lease['expires_at'])
+                    def redis_minute():
+                        remaining=end-time.monotonic();need(remaining>0)
+                        quota.socket.settimeout(min(2,remaining))
+                        seconds,_=map(int,quota.command('TIME'));return seconds//60
+                    minute=redis_minute()
                 replies = []
                 for index in range(11):
+                    options={};header_observation={}
+                    if managed:
+                        now=time.monotonic();due=previous_start+2.2;need(now<end and due<end)
+                        if now<due:time.sleep(due-now)
+                        now=time.monotonic();need(now<end);previous_start=now
+                        options={'deadline':end,'quota_observation':header_observation}
+                    started=time.monotonic()
                     code, body = self.owner_http(('gateway-g1', 'gateway-g2')[index % 2], 'POST', '/v1/assistant/messages',
-                                        slot=index % 2, body={'message': 'Explain the AED minor-unit policy without account details.'}, lease=assistant_lease)
+                                        slot=index % 2, body={'message': 'Explain the AED minor-unit policy without account details.'}, lease=assistant_lease,**options)
+                    finished=time.monotonic()
                     replies.append(code)
                     kind=body.get('error') if type(body)is dict and 'error' in body else None
                     category='ABSENT' if type(body)is not dict or 'error'not in body else kind if type(kind)is str and kind in QUOTA_RESPONSE_CODES[:-2] else 'OTHER'
-                    observations.append({'gateway':('G1','G2')[index%2],'slot':index%2,'status':code,'error_code':category})
+                    row={'gateway':('G1','G2')[index%2],'slot':index%2,'status':code,'error_code':category}
+                    if managed:row.update(retry_after=header_observation.get('retry_after'),start_ms=max(0,int((started-anchor)*1000)),end_ms=max(0,int((finished-anchor)*1000)))
+                    observations.append(row)
+                if managed:need(redis_minute()==minute)
                 need(replies[:10] == [200] * 10 and replies[10] == 429)
+                if managed:need(observations[10]['retry_after']==60)
                 need(quota.command('HLEN', 'armoney:quota:v1:owners') == 1)
                 need(quota.command('HVALS', 'armoney:quota:v1:owners') == ['10'])
             except (Exception,KeyboardInterrupt)as error:

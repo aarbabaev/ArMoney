@@ -573,6 +573,64 @@ class AssistantQuotaDiagnostics(unittest.TestCase):
         self.assertIsNone(runner.validated_quota_witness(dict(base,observations=base['observations']*12)))
         value=dict(phase='AUTH_QUOTA',service='OTHER',exception_type='Failed',trace=[],quota_witness=base);self.assertIsNone(runner.validated_failure_metadata(value))
 
+class ManagedAssistantPacing(unittest.TestCase):
+    def managed(self,duration=0,remaining=40,cross=False,header=60):
+        from unittest.mock import Mock
+        run,quota,calls=AssistantQuotaDiagnostics.fixture(self,[200]*10+[429]);clock=[100.];sleeps=[];starts=[];times=[0]
+        run.marker={'capabilities':{'managed_sso':True}}
+        run.owner_leases=SimpleNamespace(end=lambda:10000)
+        lease={'role':'sender','expires_at':0,'tokens':('fixed0','fixed1')}
+        def pair(*args,**kwargs):lease['expires_at']=clock[0]+remaining;return lease
+        run.owner_pair=Mock(side_effect=pair)
+        def command(*args):
+            if args[0]=='TIME':
+                times[0]+=1;return [str(int(clock[0])+(60 if cross and times[0]==4 else 0)),'0']
+            return '60' if args[0]=='HGET' else 1 if args[0]=='HLEN' else ['10']
+        quota.command.side_effect=command
+        def assistant(*args,**kwargs):
+            index=len(starts);starts.append(clock[0]);calls.append((args,kwargs));self.assertIs(kwargs['lease'],lease)
+            self.assertEqual(kwargs['deadline'],lease['expires_at']);self.assertEqual(kwargs['slot'],index%2)
+            self.assertGreater(kwargs['deadline'],clock[0]);kwargs['quota_observation']['retry_after']=header
+            clock[0]+=duration
+            return (429 if index==10 else 200),{}
+        run.owner_http=Mock(side_effect=assistant)
+        def sleep(delay):self.assertGreaterEqual(delay,0);sleeps.append(delay);clock[0]+=delay
+        return run,quota,clock,sleep,starts,sleeps,times
+    def test_managed_initial_and_actual_start_spacing_slow_calls_do_not_add_post_completion_sleep(self):
+        for duration in (0,3):
+            run,quota,clock,sleep,starts,sleeps,times=self.managed(duration)
+            with patch.object(runner.time,'monotonic',side_effect=lambda:clock[0]),patch.object(runner.time,'sleep',side_effect=sleep):result=run.public_quotas({})
+            self.assertEqual(len(starts),11);self.assertTrue(all(b-a>=2.2-1e-9 for a,b in zip(starts,starts[1:])))
+            self.assertAlmostEqual(sleeps[2],2.2);self.assertEqual(len(sleeps),3 if duration==3 else 13)
+            self.assertEqual(times[0],4);self.assertEqual(result[1]['shared_exhausted'],1);run.owner_pair.assert_called_once_with('sender',minimum=32)
+    def test_expired_or_insufficient_lease_global_and_cross_window_never_restart(self):
+        for remaining,global_limit in ((1,10000),(40,0)):
+            run,quota,clock,sleep,starts,sleeps,times=self.managed(remaining=remaining)
+            run.owner_leases.end=lambda:global_limit
+            with patch.object(runner.time,'monotonic',side_effect=lambda:clock[0]),patch.object(runner.time,'sleep',side_effect=sleep),self.assertRaises(runner.Failed):run.public_quotas({})
+            self.assertEqual(starts,[]);run.owner_pair.assert_called_once()
+        run,quota,clock,sleep,starts,sleeps,times=self.managed(remaining=10)
+        with patch.object(runner.time,'monotonic',side_effect=lambda:clock[0]),patch.object(runner.time,'sleep',side_effect=sleep),self.assertRaises(runner.Failed):run.public_quotas({})
+        self.assertEqual(len(starts),4)
+        run,quota,clock,sleep,starts,sleeps,times=self.managed(cross=True)
+        with patch.object(runner.time,'monotonic',side_effect=lambda:clock[0]),patch.object(runner.time,'sleep',side_effect=sleep),self.assertRaises(runner.Failed)as error:run.public_quotas({})
+        self.assertEqual(len(starts),11);self.assertEqual(times[0],4);self.assertEqual(len(runner.failure_metadata(error.exception)['quota_witness']['observations']),11)
+    def test_managed_retry_after_must_be_actual_sixty_and_new_fields_strict(self):
+        for header in (None,1,61):
+            run,quota,clock,sleep,starts,sleeps,times=self.managed(header=header)
+            with patch.object(runner.time,'monotonic',side_effect=lambda:clock[0]),patch.object(runner.time,'sleep',side_effect=sleep),self.assertRaises(runner.Failed)as error:run.public_quotas({})
+            rows=runner.failure_metadata(error.exception)['quota_witness']['observations'];self.assertEqual(rows[-1]['retry_after'],header);self.assertEqual(len(starts),11)
+            self.assertGreaterEqual(rows[0]['start_ms'],2199)
+            for field,value in (('retry_after',True),('retry_after',3601),('start_ms',True),('end_ms',-1)):
+                witness={'scope':'ASSISTANT_OWNER_BURST','observations':copy.deepcopy(rows)};witness['observations'][0][field]=value;self.assertIsNone(runner.validated_quota_witness(witness))
+    def test_existing_http_header_capture_is_explicit_bounded_and_defaults_unchanged(self):
+        from unittest.mock import Mock,MagicMock
+        for header,expected in (('60',60),('PRIVATE_CANARY',None),('99999',None),('60 PRIVATE_CANARY',None)):
+            run=object.__new__(runner.Run);run.samples=[];response=MagicMock(status=429);response.__enter__.return_value=response;response.read.return_value=b'{"error":"server_busy"}';response.headers={'Retry-After':header}
+            opener=Mock();opener.open.return_value=response;observed={};runner.qa_checkpoint('ASSISTANT_QUOTA')
+            with patch.object(runner.urllib.request,'build_opener',return_value=opener):result=run.http('gateway-g1','POST','/v1/assistant/messages','held',{},quota_observation=observed)
+            self.assertEqual(result,(429,{'error':'server_busy'}));self.assertEqual(observed,{'retry_after':expected});self.assertNotIn('PRIVATE',json.dumps(observed));opener.open.assert_called_once();self.assertEqual(opener.open.call_args.kwargs['timeout'],20)
+
 class FinancialIOWitness(unittest.TestCase):
     def fixture(self):
         run=object.__new__(runner.Run);run.edge_context=object();run.samples=[];runner.qa_checkpoint('FINANCIAL');return run
