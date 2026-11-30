@@ -40,6 +40,7 @@ class LoginProofIntegrationSpec extends Specification {
     byte[] retentionKey = new byte[32]
     Map preserved
     List history
+    int historicalRank
 
     def setup() {
         postgres = new PostgreSQLContainer('postgres:17.6-alpine')
@@ -68,7 +69,8 @@ class LoginProofIntegrationSpec extends Specification {
             sql.execute('''insert into verification_commands(requester_digest,command_id,hash_key_id,payload_hash,result,created_at,expires_at)
                 values (?,?,'test',?,'synthetic-historical-result',statement_timestamp(),statement_timestamp()+interval '1 hour')''', new byte[32], UUID.randomUUID(), new byte[32])
             preserved = snapshots(sql)
-            history = sql.fetch('select version,script,checksum from flyway_schema_history order by installed_rank').intoMaps()
+            history = sql.fetch('select * from flyway_schema_history order by installed_rank').intoMaps()
+            historicalRank=history.collect{(it.installed_rank as Number).intValue()}.max()
         } finally { connection.close() }
         database = new Database(postgres.jdbcUrl, postgres.username, postgres.password)
         Arrays.fill(retentionKey, (byte) 31)
@@ -85,12 +87,17 @@ class LoginProofIntegrationSpec extends Specification {
     def 'populated published V6 migrates through V7 and V8 to V9 without modifying old rows or checksums'() {
         expect:
         database.transaction { sql ->
+            assert getClass().getResource('/db/migration/V25__historical_login_notice_intents.sql')!=null
+            def latest=sql.fetchOne('select version,success,installed_rank from flyway_schema_history order by installed_rank desc limit 1')
+            assert latest.get('version',String)=='25'
+            assert latest.get('success',Boolean)
+            assert latest.get('installed_rank',Integer)>historicalRank
             assert snapshots(sql) == preserved
             ['legacy_migration_managed_attempts','legacy_migration_managed_claims','legacy_migration_managed_receipts','legacy_migration_managed_targets','legacy_migration_managed_completions','legacy_migration_managed_observations','legacy_migration_account_attempts','legacy_migration_account_claims','legacy_migration_account_receipts','legacy_migration_account_completions','legacy_migration_browser_forms','legacy_migration_browser_accounts','legacy_migration_browser_consumptions'].each { table -> assert sql.fetchOne('select count(*) from '+table).get(0,Long)==0L }
             ['legacy_migration_otp_stages','legacy_migration_otp_stage_acks','legacy_migration_otp_candidates','legacy_migration_otp_challenges','legacy_migration_otp_receipts','legacy_migration_otp_outbox','legacy_migration_otp_commands','auth_otp_issuance_reservations'].each { table -> assert sql.fetchOne('select count(*) from '+table).get(0,Long)==0L }
             assert sql.fetchOne('select count(*) from legacy_migration_intents').get(0,Long)==0L
-            assert sql.fetch('select version,script,checksum from flyway_schema_history where cast(version as integer) <= ? order by installed_rank', 6).intoMaps() == history
-            assert sql.fetchOne('select version from flyway_schema_history order by installed_rank desc limit 1').get('version') == '24'
+            assert sql.fetch('select * from flyway_schema_history where installed_rank<=? order by installed_rank',historicalRank).intoMaps()==history
+
             ['verification_authorities','verification_candidates','verification_authority_phone_claims','verification_flow_barriers','verification_flows','verification_authority_admission','verification_authority_commands'].each { table ->
                 assert sql.fetchOne('select count(*) as n from ' + table).get('n', Long) == 0
             }
@@ -98,7 +105,7 @@ class LoginProofIntegrationSpec extends Specification {
             ['verification_challenges','verification_receipts'].each { table ->
                 assert sql.fetchOne('select count(*) as n from ' + table + ' where candidate_id is not null').get('n', Long) == 0
             }
-            assert sql.fetch('select version from flyway_schema_history order by installed_rank').getValues('version', String) == ['1','2','3','4','5','6','7','8','9','10','11','12','13','14','15','16','17','18','19','20','21','22','23','24']
+            assert sql.fetch('select version from flyway_schema_history order by installed_rank').getValues('version', String) == (1..25).collect{it.toString()}
             ['sso_login_proofs','sso_login_events','sso_login_proof_commands','sso_login_proof_admission',
              'auth_verification_projection_commands','auth_verification_projection_tombstones','auth_verification_projection_admission'].each { table ->
                 assert sql.fetchOne('select count(*) as n from ' + table).get('n', Long) == 0
