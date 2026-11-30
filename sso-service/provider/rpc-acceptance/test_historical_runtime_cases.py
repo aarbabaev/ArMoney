@@ -9,6 +9,33 @@ spec=importlib.util.spec_from_file_location('historical_live_ports',HERE/'histor
 H=importlib.util.module_from_spec(spec);spec.loader.exec_module(H)
 
 class PortTests(unittest.TestCase):
+    def test_frozen_witness_hash_and_all_49_callsite_ids_match_exact_source(self):
+        import ast,hashlib
+        source=(HERE/'historical-login-notice-witness.py').read_bytes()
+        self.assertEqual(hashlib.sha256(source).hexdigest(),H.HISTORICAL_WITNESS_SOURCE_SHA256)
+        checks=[]
+        def visit(node,owner=''):
+            if isinstance(node,ast.FunctionDef):owner=node.name
+            if isinstance(node,ast.Call) and isinstance(node.func,ast.Name) and node.func.id=='require':checks.append((owner,node.lineno))
+            for child in ast.iter_child_nodes(node):visit(child,owner)
+        visit(ast.parse(source))
+        self.assertEqual(len(checks),49);self.assertEqual(H.HISTORICAL_WITNESS_CHECKS,{value:200+index for index,value in enumerate(checks)})
+    def test_real_frozen_witness_rejection_maps_innermost_known_check_without_private_values(self):
+        witness=H.load('actual_frozen_failure','historical-login-notice-witness.py');H.checkpoint(57)
+        try:witness.evidence({'PRIVATE_CANARY':'private'})
+        except RuntimeError as error:frame=H.failure_frame(error)
+        self.assertEqual(frame,b'FAIL 57 2 200 0\n');self.assertLessEqual(len(frame),64);self.assertNotIn(b'PRIVATE',frame)
+    def test_foreign_same_basename_or_unknown_line_does_not_gain_check_authority(self):
+        import tempfile
+        for known in (False,True):
+            with tempfile.TemporaryDirectory() as directory:
+                path=HERE/'historical-login-notice-witness.py' if known else Path(directory)/'historical-login-notice-witness.py'
+                scope={};exec(compile('def evidence():\n raise RuntimeError("PRIVATE_CANARY")',str(path),'exec'),scope)
+                H.checkpoint(57)
+                try:scope['evidence']()
+                except RuntimeError as error:frame=H.failure_frame(error)
+                self.assertEqual(frame,b'FAIL 57 2 0 0\n')
+
     def test_mixed_controller_posts_share_one_original_phase_pacer_before_four_second_cap(self):
         clock=[100.0];pauses=[];calls=[];phase=1300.0;wire=Mock()
         wire.data={'origin':H.ORIGIN,'controller_key':'synthetic-control'};wire.deadline=360.0

@@ -31,6 +31,8 @@ HISTORICAL_CORE_LABELS={'http_status':42,'token_schema':43,'inactive_token':44,'
     'proof_event':47,'proof_value':48,'jwt':49,'id_nonce':50,'id_binding':51,'id_proof':52,'missing_form':9,
     'form_override':53,'redirect_origin':54,'redirect_bound':55,'callback_target':56,'callback_fields':57,
     'callback_state':58,'callback_code':59,'callback_issuer':60,'body_bound':61,'json':62,'duplicate_field':63}
+HISTORICAL_WITNESS_SOURCE_SHA256='600587a5e3391002e06e19c9201f9b2d7b98071f6b5455d5df81feb389359cd7'
+HISTORICAL_WITNESS_CHECKS={('evidence', 36): 200, ('evidence', 37): 201, ('evidence', 38): 202, ('token_failure', 51): 203, ('token_failure', 53): 204, ('token_failure', 55): 205, ('completed_receipt', 59): 206, ('completed_receipt', 61): 207, ('await_refusal_then_logout', 70): 208, ('await_refusal_then_logout', 71): 209, ('execute', 112): 210, ('execute', 113): 211, ('execute', 114): 212, ('execute', 115): 213, ('execute', 117): 214, ('execute', 119): 215, ('bounded', 124): 216, ('smtp', 131): 217, ('smtp', 132): 218, ('stable', 144): 219, ('inspect', 152): 220, ('inspect', 153): 221, ('inspect', 155): 222, ('inspect', 158): 223, ('exchange', 164): 224, ('exchange', 166): 225, ('control', 170): 226, ('control', 173): 227, ('sent', 178): 228, ('execute', 184): 229, ('execute', 185): 230, ('execute', 190): 231, ('execute', 194): 232, ('execute', 195): 233, ('execute', 208): 234, ('execute', 210): 235, ('execute', 211): 236, ('execute', 220): 237, ('execute', 229): 238, ('execute', 233): 239, ('execute', 244): 240, ('execute', 252): 241, ('execute', 273): 242, ('execute', 276): 243, ('execute', 281): 244, ('execute', 293): 245, ('execute', 314): 246, ('execute', 316): 247, ('execute', 331): 248}
 historical_stage=50
 historical_http_status=0
 
@@ -60,6 +62,15 @@ def failure_frame(error):
     assertion=14 if type(error) is HistoricalRejected else 0
     if type(error) is C.Rejected and len(error.args)==1 and type(error.args[0]) is str:
         assertion=HISTORICAL_CORE_LABELS.get(error.args[0],0)
+    if type(error) is RuntimeError:
+        # Exact frozen source callsites only. Never consult exception arguments or frame locals.
+        expected=(HERE/'historical-login-notice-witness.py').resolve();tb=error.__traceback__
+        while tb is not None:
+            try:known=Path(tb.tb_frame.f_code.co_filename).resolve()==expected
+            except (OSError,ValueError,RuntimeError):known=False
+            code=HISTORICAL_WITNESS_CHECKS.get((tb.tb_frame.f_code.co_name,tb.tb_lineno)) if known else None
+            if code is not None:assertion=code
+            tb=tb.tb_next
     return ('FAIL %d %d %d %d\n'%(historical_stage,kind,assertion,historical_http_status)).encode('ascii')
 
 def require(value):

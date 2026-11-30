@@ -9,6 +9,18 @@ ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('migration_runtime',ROOT/'sso-service/provider/rpc-acceptance/runtime-cases.py')
 R=importlib.util.module_from_spec(spec);spec.loader.exec_module(R)
 class PortsTests(unittest.TestCase):
+ def test_real_historical_witness_check_frame_is_accepted_only_by_explicit_parent_map(self):
+  spec=importlib.util.spec_from_file_location('historical_check_contract',ROOT/'sso-service/provider/rpc-acceptance/historical-runtime-cases.py');h=importlib.util.module_from_spec(spec);spec.loader.exec_module(h)
+  witness=h.load('real_historical_frozen','historical-login-notice-witness.py');h.checkpoint(57)
+  try:witness.evidence({'PRIVATE_CANARY':'private'})
+  except RuntimeError as error:frame=h.failure_frame(error)
+  spec=importlib.util.spec_from_file_location('parent_historical_check',ROOT/'sso-service/provider/rpc-acceptance/run-acceptance.py');parent=importlib.util.module_from_spec(spec);spec.loader.exec_module(parent)
+  value=parent.parse_duplex_failure(frame)
+  self.assertEqual(value['child_assertion'],'HISTORICAL_WITNESS_EVIDENCE_36');self.assertNotIn('PRIVATE',repr(value))
+  for (name,line),code in h.HISTORICAL_WITNESS_CHECKS.items():self.assertEqual(R.CHILD_ASSERTIONS[code],'HISTORICAL_WITNESS_'+name.upper()+'_'+str(line))
+  for raw in (b'FAIL 57 2 249 0\n',b'FAIL 57 2 999 0\n',b'FAIL 57 2 PRIVATE 0\n'):
+   self.assertIsNone(parent.parse_duplex_failure(raw))
+
  def test_actual_peer_httperror_retains_only_closed_outage_step_and_grpc_code(self):
   import io,json,urllib.error
   value={'diagnostic':'PURPOSE_OUTAGE_V1','step':'ORDINARY_BEFORE','grpc_code':'UNAVAILABLE'}
