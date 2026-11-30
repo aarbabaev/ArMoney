@@ -29,6 +29,19 @@ timer unchanged and enforce the remaining phase time through the parent hard
 bound. This tightens the earlier separate windows. Keep business calls, custody
 transitions and scoped/default mode deadlines unchanged.
 
+Also observe both gateways and the public API edge. In the Full-generated Caddy
+variant only, add an exact GET-only, query-free `/migration/_proof_ready` matcher
+that rewrites to fixed `/health/ready` inside the existing migration handler,
+before the same reverse-proxy import. Probe it with the real migration hostname
+and trusted CA within that same deadline. Normal/default/scoped configurations
+are unchanged. This makes no business request or new proxy pool.
+
+Caddy stores active health on individual upstream objects; another handler's
+health is not sufficient evidence for the migration handler. See the pinned
+[Caddy 2.11.4 upstream implementation](https://github.com/caddyserver/caddy/blob/v2.11.4/modules/caddyhttp/reverseproxy/hosts.go).
+Source checks alone do not prove routing; actual Caddy adaptation, validation and
+positive/negative routing evidence are required.
+
 ## Consequences
 
 Readiness can become unavailable during connection establishment and recovery.

@@ -170,7 +170,7 @@ def runtime_failure(error):
     probe_code=getattr(error,'proof_probe_exit_code',None)
     if type(probe_code) is int and -2**31<=probe_code<2**31:result['probe_exit_code']=probe_code
     if managed_subphase in MANAGED_SUBPHASES:result['managed_subphase']=managed_subphase
-    if managed_readiness_role in ('auth-service','auth-b','production-controller','sso-service','sms-sandbox'):result['managed_readiness_role']=managed_readiness_role
+    if managed_readiness_role in ('auth-service','auth-b','production-controller','sso-service','sms-sandbox','gateway-g1','gateway-g2','edge'):result['managed_readiness_role']=managed_readiness_role
     state=getattr(error,'proof_readiness_state',None)
     if state=={'available':False}:result['readiness_role_state']={'available':False}
     elif type(state) is dict and set(state)=={'available','status','exit_code','oom_killed'} and state['available'] is True and state['status'] in ('created','running','paused','restarting','removing','exited','dead') and type(state['exit_code']) is int and -2147483648<=state['exit_code']<=2147483647 and type(state['oom_killed']) is bool:result['readiness_role_state']=dict(state)
@@ -651,6 +651,17 @@ def quota_extension(directory):
     private(admin/'password',admin_password)
     return path, copied
 
+def full_migration_readmission_config(text):
+    """Full-only generated Caddy overlay; probe and business GET use one proxy handler."""
+    expression="""        expression `"https://" + {http.request.hostport} == "https://fixture.local:8443" && ({http.request.tls.server_name} == "" || {http.request.tls.server_name} == "fixture.local") && ({http.request.orig_uri}.matches('^/migration/(legacy|legacy/verify/status|legacy/account-oidc/callback([?].*)?|managed/callback([?].*)?)$'))`"""
+    handler="    handle @migrationGet {\n        import migrationUpstream\n    }"
+    need(type(text) is str and '_proof_ready' not in text)
+    need(text.count(expression)==1 and text.count(handler)==1)
+    # All exact-source guards complete before changing the generated private configuration.
+    return text.replace(expression,expression.replace('^/migration/(legacy|','^/migration/(_proof_ready|legacy|'),1).replace(
+        handler,"    handle @migrationGet {\n        rewrite /migration/_proof_ready /health/ready\n        import migrationUpstream\n    }",1)
+
+
 def prepare_model(directory,revision,images,pinned,nonce,kafka_network,managed_images=None,archive_sha=None):
     # Render complete selected source model privately before applying the frozen renderer.
     rpc=directory/'rpc'; quota=directory/'quota'
@@ -703,6 +714,9 @@ def prepare_model(directory,revision,images,pinned,nonce,kafka_network,managed_i
     if managed_images is not None:
         profile=module(ROOT/'sso-service/provider/rpc-acceptance/replica-managed-profile.py','replica_managed_profile').build_profile(
             model,directory,managed_images,revision,archive_sha,rpc)
+        config_path=Path(profile.edge['config'])
+        config_text=full_migration_readmission_config(config_path.read_text())
+        config_path.write_text(config_text,encoding='utf-8',newline='\n')
         model=profile.model
     base=private(directory/'base.json',model)
     rendered=directory/'replicated.json'
@@ -898,7 +912,7 @@ def readiness_failure_metadata(stderr):
     if type(outer) is not dict or set(outer)!={'readiness_failure'}:return None
     value=outer['readiness_failure']
     if type(value) is not dict or set(value)!={'role','gate','http_status','exception_type'}:return None
-    if value['role'] not in ('auth-service','auth-b','production-controller','sso-service','sms-sandbox'):return None
+    if value['role'] not in ('auth-service','auth-b','production-controller','sso-service','sms-sandbox','gateway-g1','gateway-g2','edge'):return None
     if value['gate'] not in ('HTTP','TCP'):return None
     if value['exception_type'] not in ('NONE','OTHER','HTTPError','URLError','TimeoutError','ConnectionError','ConnectionRefusedError','OSError'):return None
     if 'native_delivery_read' in value:
@@ -1132,6 +1146,57 @@ raise SystemExit(1)
     phase_remaining(deadline,360);managed_readiness_role=None
     return True
 
+def managed_edge_readmitted(runtime,probe,phase,environment,mounts,deadline,ca_file):
+    """Readmit both gateways and the public TLS edge under the original phase clock."""
+    global managed_readiness_role
+    need(phase in ('managed_sender','managed_recipient','migration_delivery','decision_primary'))
+    values=runtime.model['services']['sso-service']['environment']
+    need(values.get('INTERNAL_RPC_TRANSPORT') in (None,'http','grpc'))
+    if values.get('INTERNAL_RPC_TRANSPORT')!='grpc':return False
+    budget=phase_remaining(deadline,360)
+    script=r"""import time,urllib.request,urllib.error,json,sys,re,ssl,http.client
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+ def redirect_request(self,*args,**kwargs):return None
+class EdgeConnection(http.client.HTTPSConnection):
+ def connect(self):
+  if (self.host,self.port) not in (('replica.fixture.local',443),('fixture.local',8443)):raise ValueError('fixed_technical_endpoint')
+  self.sock=self._create_connection(('edge',self.port),self.timeout,self.source_address)
+  self.sock=self._context.wrap_socket(self.sock,server_hostname=self.host)
+class EdgeHandler(urllib.request.HTTPSHandler):
+ def https_open(self,request):return self.do_open(EdgeConnection,request,context=self._context)
+context=ssl.create_default_context(cafile=CA_FILE)
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect(),EdgeHandler(context=context))
+end=time.monotonic()+BUDGET
+for role,url in (('gateway-g1','http://gateway-g1:8080/health/ready'),('gateway-g2','http://gateway-g2:8080/health/ready'),('edge','https://replica.fixture.local/health/ready'),('edge','https://fixture.local:8443/migration/_proof_ready')):
+ last_status=None;last_exception='NONE';ready=False
+ while True:
+  remaining=end-time.monotonic()
+  if remaining<=0:break
+  try:
+   with opener.open(url,timeout=min(2,remaining)) as response:
+    last_status=response.status;last_exception='NONE'
+    types=response.headers.get_all('Content-Type',[])
+    valid_type=len(types)==1 and re.fullmatch(r'(?i)application/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?',types[0]) is not None
+    body=response.read(65)
+    valid_body=len(body)<=64 and json.loads(body)=={'status':'UP'}
+    if last_status==200 and valid_type and valid_body and time.monotonic()<end:ready=True;break
+  except urllib.error.HTTPError as error:
+   last_status=error.code;last_exception='HTTPError';error.close()
+  except Exception as error:
+   last_status=None;last_exception=type(error).__name__ if type(error).__name__ in ('URLError','TimeoutError','ConnectionError','OSError') else 'OTHER'
+  remaining=end-time.monotonic()
+  if remaining<=0:break
+  time.sleep(min(.5,remaining))
+ if not ready:
+  print(json.dumps({'readiness_failure':{'role':role,'gate':'HTTP','http_status':last_status,'exception_type':last_exception}},separators=(',',':')),file=sys.stderr)
+  raise SystemExit(1)
+raise SystemExit(0)
+""".replace('CA_FILE',repr(str(ca_file))).replace('BUDGET',repr(budget))
+    managed_readiness_role='edge';runtime_checkpoint('MANAGED_READINESS','edge')
+    tool(runtime,probe,('python3','-B','-c',script),mounts,environment=environment,timeout=budget,deadline=deadline)
+    phase_remaining(deadline,360);managed_readiness_role=None
+    return True
+
 def prepare_managed_authority(runtime,profile,images,directory,helper_env):
     """Same DBs, real historical APIs/registration OTPs/DECISION; no funding."""
     global managed_subphase
@@ -1155,6 +1220,7 @@ def prepare_managed_authority(runtime,profile,images,directory,helper_env):
                 remaining_end=min(deadline,phase_end)
                 managed_ready(runtime,images['probe'],'auth-service',helper_env,mounts,remaining_end)
                 managed_sso_readmitted(runtime,images['probe'],'decision_primary',helper_env,mounts,remaining_end)
+                managed_edge_readmitted(runtime,images['probe'],'decision_primary',helper_env,mounts,remaining_end,profile.inputs['ca_file'])
                 private(barrier/'ack.json',{'phase':'decision_primary','ready':True})
         timeout=180 if name=='provision' else 360
         options={}
@@ -1182,6 +1248,7 @@ def prepare_managed_authority(runtime,profile,images,directory,helper_env):
     need(runtime.ids['production-controller']==cohort_id and runtime.model['services']['production-controller']['environment']==cohort_environment)
     for role in ('auth-service','auth-b'):managed_ready(runtime,images['probe'],role,helper_env,mounts,phase_end)
     managed_sso_readmitted(runtime,images['probe'],'managed_sender',helper_env,mounts,phase_end)
+    managed_edge_readmitted(runtime,images['probe'],'managed_sender',helper_env,mounts,phase_end,profile.inputs['ca_file'])
     managed_subphase='probe'
     runtime.dc('start','rpc-probe',timeout=phase_remaining(phase_end,180))
     runtime.inventory()
@@ -1195,12 +1262,14 @@ def prepare_managed_authority(runtime,profile,images,directory,helper_env):
     need(runtime.ids['production-controller']==cohort_id and runtime.model['services']['production-controller']['environment']==cohort_environment)
     for role in ('auth-service','auth-b'):managed_ready(runtime,images['probe'],role,helper_env,mounts,phase_end)
     managed_sso_readmitted(runtime,images['probe'],'managed_recipient',helper_env,mounts,phase_end)
+    managed_edge_readmitted(runtime,images['probe'],'managed_recipient',helper_env,mounts,phase_end,profile.inputs['ca_file'])
     need(phase('enroll_recipient')=={'state':'genuine_registration_complete'})
     managed_subphase='migration_delivery'
     phase_end=time.monotonic()+360
     runtime.transition_managed_phase('migration_delivery')
     for role in ('auth-service','auth-b','production-controller'):managed_ready(runtime,images['probe'],role,helper_env,mounts,phase_end)
     managed_sso_readmitted(runtime,images['probe'],'migration_delivery',helper_env,mounts,phase_end)
+    managed_edge_readmitted(runtime,images['probe'],'migration_delivery',helper_env,mounts,phase_end,profile.inputs['ca_file'])
     barrier=directory/'decision-barrier';barrier.mkdir(mode=0o700)
     purpose=directory/'purpose-context.json';private_input(purpose)
     purpose.write_text(json.dumps(phase('migration',historical,barrier)))

@@ -165,6 +165,16 @@ that timer and the remaining phase time. This is stricter than separate
 readiness and tool windows.
 Scoped/default modes retain their existing deadlines.
 
+Full additionally waits for both gateway readiness endpoints and the public API
+edge. Its generated Caddy variant includes an exact GET-only, query-free
+`/migration/_proof_ready` probe, rewritten to fixed `/health/ready` inside the
+same migration handler before its existing reverse-proxy import. This observes
+that handler's own upstream selection without creating a migration form. It adds
+no proxy instance and is absent from normal, default and scoped configurations.
+The probe uses the migration hostname, the existing CA and the same phase
+deadline; redirects, unexpected health responses and unavailable pools fail
+closed. Actual Caddy validation and routing tests remain required.
+
 ## Evidence required before deployment is Done
 
 Run the cheap offline guard/configuration checks:
@@ -238,6 +248,14 @@ closed. Listener-enabled startup retains real positive listener/health checks;
 client-only startup keeps its distinct live-process/no-listener check. Each stop
 and its stopped verification share one deadline. Repeated stops reuse only the
 exact prior actor admission.
+
+After all phase, close, image and budget checks succeed, Packaged seals a RAM-only
+terminal record of that exact actor and its stopped-state fingerprint. A later
+redundant stop rechecks identity, start/finish times, restart count, exit state
+and absence of its endpoint. It does not contact the old IP, which Docker may
+have assigned to a new helper. Unknown, changed or unsealed actors cannot use
+this record. A fresh start retires it; every new live closure still requires
+the full endpoint, non-reassignment and supplemental connection checks.
 
 `-Mode Historical` is a separate disposable proof for historical login notices.
 It requires ten explicit outcomes, including real stock provider verification,

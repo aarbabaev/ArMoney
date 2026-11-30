@@ -574,8 +574,8 @@ def closed_historical_clock(value):
     return out
 
 
-PACKAGED_SUBSTEPS=frozenset(('DATABASES','BASELINE_STOP','BASELINE_REMOVE','TOOLS_START','TOOLS_FILES','TOOLS_INJECT','PEER_STOP','PEER_REMOVE','PEER_START','PEER_INJECT','PEER_RELEASE','PEER_READY','SSO_STOP','SSO_REMOVE','SSO_START','SSO_INJECT','SSO_RELEASE','SSO_READY','CLOSED_STOP','CLOSED_STATE','CLOSED_SOCKET','PACKAGED_STOP','PACKAGED_REMOVE','PACKAGED_ABSENCE','FINAL_IMAGE','RECEIPT_BUDGET','REMOTE_ADMISSION','SOCKET_RESULT'))
-PACKAGED_TRACE_FUNCTIONS=frozenset(('execute_packaged','__init__','budget','mutate','remote','setup','restart_peer','augment_enabled_without_network','stop','stopped','start','observe','tls','typed_observation','capture_genuine_session','observe_captured_session','realm_session_policy','wait_quiescent','remove','close','closure_inspect','closure_actor','closure_network','live_closure_binding','stopped_closure_binding','cid','call','require','inject','inject_bytes','release','manual_guard','verify_source'))
+PACKAGED_SUBSTEPS=frozenset(('DATABASES','BASELINE_STOP','BASELINE_REMOVE','TOOLS_START','TOOLS_FILES','TOOLS_INJECT','PEER_STOP','PEER_REMOVE','PEER_START','PEER_INJECT','PEER_RELEASE','PEER_READY','SSO_STOP','SSO_REMOVE','SSO_START','SSO_INJECT','SSO_RELEASE','SSO_READY','CLOSED_STOP','CLOSED_STATE','CLOSED_SOCKET','PACKAGED_STOP','PACKAGED_REMOVE','PACKAGED_ABSENCE','FINAL_IMAGE','RECEIPT_BUDGET','REMOTE_ADMISSION','SOCKET_RESULT','TERMINAL_SEAL'))
+PACKAGED_TRACE_FUNCTIONS=frozenset(('execute_packaged','__init__','budget','mutate','remote','setup','restart_peer','augment_enabled_without_network','stop','stopped','start','observe','tls','typed_observation','capture_genuine_session','observe_captured_session','realm_session_policy','wait_quiescent','remove','close','seal_terminal','terminal_handoff','terminal_fingerprint','daemon_identity','closure_inspect','closure_actor','closure_network','live_closure_binding','stopped_closure_binding','cid','call','require','inject','inject_bytes','release','manual_guard','verify_source'))
 def packaged_trace(error):
     frames=[];trace=error.__traceback__
     while trace is not None:
@@ -1591,6 +1591,7 @@ class Runner:
                 image_ids={role:self.call(['docker','image','inspect','--format','{{.Id}}',self.data['images'][role]]).decode('ascii').strip() for role in self.data['built_sources']}
                 require(all(image_ids[role]==self.data['images'][role] for role in image_ids))
                 adapter.substep='RECEIPT_BUDGET';adapter.budget(.001)
+                adapter.substep='TERMINAL_SEAL';adapter.seal_terminal()
             except Exception as error:
                 trace=packaged_trace(error);error.packaged_failure_facts=adapter.safe_failure_facts('after_adapter_close_failure');error.packaged_failure_facts['packaged_failure_trace']=trace;raise
             yield {'phase':phase,'status':'scoped_passed','execution_kind':self.execution_kind,'github_ci_green':False,
@@ -1766,6 +1767,7 @@ class PackagedAdapter:
 
     def live_closure_binding(self,identifier,end):
         import ipaddress
+        from types import MappingProxyType
         row=self.closure_actor(identifier,end);state=row.get('State',{})
         require(state.get('Running') is True and type(state.get('Pid')) is int and state['Pid']>0 and state.get('OOMKilled') is False)
         endpoints=row.get('NetworkSettings',{}).get('Networks',{});require(type(endpoints) is dict and len(endpoints)==1)
@@ -1779,8 +1781,10 @@ class PackagedAdapter:
         profile=profiles.get(identifier)
         if profile is None:
             require(self.mode is None and self.runner.phase=='packaged_setup' and getattr(self.runner,'baseline_sso_identity',None)==identifier and set(RUNTIME_CASES)<=set(self.runner.cases))
-            profile={'listener_expected':True,'listener_positive':True} # Actual completed baseline typed-listener case.
-        require(type(profile) is dict and set(profile)=={'listener_expected','listener_positive'} and all(type(value) is bool for value in profile.values()))
+            profile=MappingProxyType({'listener_expected':True,'listener_positive':True}) # Actual completed baseline typed-listener case.
+            if not hasattr(self.runner,'closure_profiles'):self.runner.closure_profiles={}
+            self.runner.closure_profiles[identifier]=profile
+        require(type(profile) in (dict,MappingProxyType) and set(profile)=={'listener_expected','listener_positive'} and all(type(value) is bool for value in profile.values()))
         require(profile['listener_positive']==profile['listener_expected'])
         if self.mode is not None:require(self.mode.value[1]==profile['listener_expected'])
         from types import MappingProxyType
@@ -1806,16 +1810,74 @@ class PackagedAdapter:
             if value:require(str(ipaddress.IPv4Interface(value).ip)!=binding['address'])
         return binding
 
+    def daemon_identity(self,end):
+        manual=getattr(self.runner,'manual',None)
+        if manual is not None:return manual['inner_daemon_id']
+        remaining=end-time.monotonic();require(remaining>0)
+        value=self.runner.call(['docker','info','--format','{{.ID}}'],timeout=min(3,remaining)).decode('ascii').strip()
+        require(re.fullmatch('[A-Za-z0-9:._-]{1,128}',value));return value
+
+    def terminal_fingerprint(self,row):
+        state=row.get('State',{})
+        require(state.get('Running') is False and type(state.get('Pid')) is int and state['Pid']==0 and state.get('OOMKilled') is False and type(state.get('ExitCode')) is int and state['ExitCode'] in (0,143))
+        require(type(row.get('RestartCount')) is int and 0<=row['RestartCount']<=1000000)
+        for field in ('StartedAt','FinishedAt'):
+            require(type(state.get(field)) is str and re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z',state[field]) and not state[field].startswith('0001-'))
+        endpoints=row.get('NetworkSettings',{}).get('Networks');require(type(endpoints) is dict and len(endpoints)==1)
+        endpoint=next(iter(endpoints.values()));require(type(endpoint) is dict)
+        values=tuple(endpoint.get(key) for key in ('NetworkID','IPAddress','EndpointID'))
+        require(all(type(value) is str for value in values))
+        return (state['StartedAt'],state['FinishedAt'],row['RestartCount'],state['ExitCode'],next(iter(endpoints)),values)
+
+    def seal_terminal(self):
+        from types import MappingProxyType
+        end=self.deadline;require(time.monotonic()<end and self.closure_proof=='process_and_endpoint_removed')
+        identifier=self.stopped_id;require(self.runner.cid('sso-service',deadline=end)==identifier)
+        binding=self.stopped_closure_binding(identifier,end)
+        row=self.closure_actor(identifier,end);fingerprint=self.terminal_fingerprint(row)
+        network=self.closure_network(binding['network'],end)
+        require(type(network.get('Containers')) is dict and identifier not in network['Containers'])
+        require(self.runner.phase in ('packaged_setup','packaged_lifecycle','packaged_natural_expiry','packaged_removal'))
+        record=MappingProxyType({'container':identifier,'image':binding['image'],'project':self.runner.project,
+            'daemon':self.daemon_identity(end),'source':tuple(self.runner.source_identity),'binding':binding,
+            'fingerprint':fingerprint,'phase':self.runner.phase,'proof':'process_and_endpoint_removed'})
+        require(time.monotonic()<end)
+        if not hasattr(self.runner,'terminal_closures'):self.runner.terminal_closures={}
+        self.runner.terminal_closures[identifier]=record
+
+    def terminal_handoff(self,identifier,end):
+        from types import MappingProxyType
+        require(time.monotonic()<end)
+        records=getattr(self.runner,'terminal_closures',{})
+        if identifier not in records:return False
+        record=records[identifier]
+        require(record['container']==identifier and record['image']==self.runner.data['images']['SSO'] and record['project']==self.runner.project and record['proof']=='process_and_endpoint_removed')
+        require(record['source']==tuple(self.runner.source_identity) and record['daemon']==self.daemon_identity(end))
+        binding=record['binding'];require(getattr(self.runner,'closure_bindings',{}).get(identifier) is binding)
+        profile=getattr(self.runner,'closure_profiles',{}).get(identifier)
+        require(type(profile) in (dict,MappingProxyType) and profile=={'listener_expected':binding['listener_expected'],'listener_positive':binding['listener_positive']})
+        if self.mode is not None:require(self.mode.value[1]==binding['listener_expected'])
+        row=self.closure_actor(identifier,end);require(self.terminal_fingerprint(row)==record['fingerprint'])
+        require(record['fingerprint'][4]==binding['network_name'])
+        network=self.closure_network(binding['network'],end)
+        subnets=[entry.get('Subnet') for entry in network.get('IPAM',{}).get('Config',[]) if type(entry) is dict and type(entry.get('Subnet')) is str and ':' not in entry['Subnet']]
+        require(subnets==[binding['subnet']] and type(network.get('Containers')) is dict and identifier not in network['Containers'])
+        require(time.monotonic()<end);return True
+
     def stop(self,timeout):
-        self.socket_result=None;self.closure_proof=None
+        self.socket_result=None;self.closure_proof=None;self.handoff_id=None
         end=time.monotonic()+timeout;self.stop_deadline=end
         identifier=self.runner.cid('sso-service',deadline=end)
         row=self.closure_actor(identifier,end)
+        if identifier in getattr(self.runner,'terminal_closures',{}):require(row.get('State',{}).get('Running') is False)
         if row.get('State',{}).get('Running') is True:
             binding=self.live_closure_binding(identifier,end)
             if not hasattr(self.runner,'closure_bindings'):self.runner.closure_bindings={}
             self.runner.closure_bindings[identifier]=binding
-        else:self.stopped_closure_binding(identifier,end)
+        else:
+            if self.terminal_handoff(identifier,end):
+                self.stopped_id=identifier;self.handoff_id=identifier;return
+            self.stopped_closure_binding(identifier,end)
         self.stopped_id=identifier
         remaining=end-time.monotonic();require(remaining>0)
         self.mutate(['stop','--timeout',str(max(1,min(20,int(remaining)-1))),'sso-service'],remaining)
@@ -1826,6 +1888,9 @@ class PackagedAdapter:
         end=min(self.stop_deadline,time.monotonic()+timeout)
         require(self.stopped_id is not None and self.runner.cid('sso-service',deadline=end)==self.stopped_id)
         self.substep='CLOSED_STATE'
+        if getattr(self,'handoff_id',None)==self.stopped_id:
+            require(self.terminal_handoff(self.stopped_id,end));self.closure_proof='process_and_endpoint_removed'
+            return {'process_exited':True,'rpc_closed':True}
         binding=self.stopped_closure_binding(self.stopped_id,end)
         self.closure_proof='process_and_endpoint_removed'
         self.substep='REMOTE_ADMISSION';self.socket_result=None
@@ -1849,6 +1914,8 @@ class PackagedAdapter:
         require(type(mode.value) is tuple and mode.value in ((True,False),(False,True),(True,True)))
         self.substep='SSO_STOP'
         self.stop(min(25,end-time.monotonic()))
+        getattr(self.runner,'terminal_closures',{}).pop(self.stopped_id,None)
+        self.handoff_id=None
         self.substep='SSO_REMOVE'
         self.mutate(['rm','-f','sso-service'],min(15,end-time.monotonic()))
         path=self.runner.directory/('packaged-mode-'+secrets.token_hex(8)+'.json')

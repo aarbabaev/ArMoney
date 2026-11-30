@@ -35,6 +35,108 @@ class ReplicaBuilder(unittest.TestCase):
             else:self.fail('Nonzero actual probe must fail')
         self.assertEqual(value['step'],'PROBE_EXIT');self.assertEqual(value['service'],'replica-proof-probe');self.assertEqual(value['probe_exit_code'],1);self.assertEqual(runtime.probe_exit_code,1)
 
+    def test_full_migration_probe_is_inside_same_exact_get_handler_and_default_source_unchanged(self):
+        source=(ROOT/'infra/replicated-runtime/Caddyfile.acceptance-managed').read_text()
+        actual=m.full_migration_readmission_config(source)
+        self.assertNotIn('_proof_ready',source)
+        self.assertEqual(actual.count('rewrite /migration/_proof_ready /health/ready'),1)
+        self.assertIn('handle @migrationGet {\n        rewrite /migration/_proof_ready /health/ready\n        import migrationUpstream\n    }',actual)
+        self.assertEqual(actual.count('reverse_proxy '),source.count('reverse_proxy '))
+        self.assertEqual(actual.count('import migrationUpstream'),source.count('import migrationUpstream'))
+        self.assertIn('^/migration/(_proof_ready|legacy|',actual)
+        self.assertNotIn('_proof_ready',(ROOT/'infra/replicated-runtime/Caddyfile').read_text())
+        for malformed in (source+'\n'+source,source.replace('    handle @migrationGet {','    handle @unknown {'),source.replace('legacy|legacy/verify/status','legacy|unknown'),actual):
+            with self.assertRaises(RuntimeError):m.full_migration_readmission_config(malformed)
+        function=__import__('inspect').getsource(m.prepare_model)
+        self.assertIn("if managed_images is not None:",function)
+        self.assertLess(function.index('full_migration_readmission_config'),function.index('config_path.write_text'))
+        main=__import__('inspect').getsource(m.main)
+        self.assertIn("if mode=='full' else None",main)
+
+    def edge_script(self,deadline=102):
+        captured={}
+        with patch.object(m.time,'monotonic',return_value=100),patch.object(m,'tool',side_effect=lambda runtime,image,args,mounts,**kw:captured.update(script=args[-1],**kw)):
+            self.assertTrue(m.managed_edge_readmitted(self.sso_readmission_runtime(),'probe','migration_delivery','private',[],deadline,'/private/ca.crt'))
+        return captured
+
+    def test_edge_gate_budget_noop_invalid_phase_and_expired_no_actor(self):
+        captured=self.edge_script();self.assertEqual(captured['timeout'],2);self.assertEqual(captured['deadline'],102)
+        for role in ('gateway-g1','gateway-g2','edge'):
+            value={'role':role,'gate':'HTTP','http_status':503,'exception_type':'HTTPError'}
+            self.assertEqual(m.readiness_failure_metadata(json.dumps({'readiness_failure':value})),value)
+        self.assertIn("('edge',self.port)",captured['script']);self.assertIn("server_hostname=self.host",captured['script'])
+        self.assertIn('https://fixture.local:8443/migration/_proof_ready',captured['script']);self.assertNotIn('/migration/legacy',captured['script']);self.assertNotIn('Authorization',captured['script'])
+        for mode in (None,'http'):
+            with patch.object(m,'tool') as tool:
+                self.assertFalse(m.managed_edge_readmitted(self.sso_readmission_runtime(mode),'probe','managed_sender','private',[],0,'private'))
+                tool.assert_not_called()
+        for phase,deadline in (('foreign',102),('managed_sender',100)):
+            with patch.object(m.time,'monotonic',return_value=100),patch.object(m,'tool') as tool,self.assertRaises(RuntimeError):
+                m.managed_edge_readmitted(self.sso_readmission_runtime(),'probe',phase,'private',[],deadline,'private')
+            tool.assert_not_called()
+
+    def test_edge_generated_gate_actual_tls_hostname_ca_shapes_redirect_and_private_canary(self):
+        import contextlib,io,ssl,socket,threading,urllib.request
+        from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+        from email.message import Message
+        # Public synthetic test-only TLS identity; never a deployment credential.
+        certificate='-----BEGIN CERTIFICATE-----\nMIIDADCCAeigAwIBAgICBA4wDQYJKoZIhvcNAQELBQAwIDEeMBwGA1UEAwwVcmVw\nbGljYS5maXh0dXJlLmxvY2FsMB4XDTIwMDEwMTAwMDAwMFoXDTQwMDEwMTAwMDAw\nMFowIDEeMBwGA1UEAwwVcmVwbGljYS5maXh0dXJlLmxvY2FsMIIBIjANBgkqhkiG\n9w0BAQEFAAOCAQ8AMIIBCgKCAQEAk8s4iPQO8Xbws7RdOFOepn89RwDmXRE//I19\nRnBNYXWoG9SJTc44WFjt3kiEpQoQ8jJTcxZwsxzJ3ZYW7wUyo7OqcN3CzB+PShfy\njR1WQ6Ek5hHZEV5uqKophMIzFYQzP/04OIkCk5CGXiUs8hFn7cGKOQsy3XiXtvRI\nmG1qJ2u7HKB2zcSPwmIIla+mUTKNCKMWqEyxNOKcorEVqD8tzAibNJsyoBnGGe7n\nMfJ6BZyNTQLPTXoZOFg02b5tlHYgAUlMff3U4D0lUcnwE+vzbKCqH0+HPhiQfQQq\nRZrXkiLQ+AqczKsIXE+/eJFLU/QwDvqpeAzk9zHmTJWiL2+8IQIDAQABo0QwQjAv\nBgNVHREEKDAmghVyZXBsaWNhLmZpeHR1cmUubG9jYWyCDWZpeHR1cmUubG9jYWww\nDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAQEAEtIA2haetTKZyQ7p\n0tg1rmt/syms10Rt0oTosOrdWBfab0f5uTlZv3VZsG7hSNIVOb34u8tXFizlwlKo\n42hfgqfi1zWaZdwCAaiScC9HQzFbJooXYDMYcVjgDJjFwsBiNkVUbZAEhNzVd8wM\n6Q+1AX0s+dXRPP0NV11Kppt6kh9PUBjxAl8KqsywZe/jMhpgfdK4Ui9BSx0qhtue\nxeveVlb/6Flvw8IWVWHIyPGGraye+NyRayoTQNrTk7mM8UFBTT2dX3gSmNue17Ab\nkHUo+n9SM43FolDXGZLTAgKy8EAk0SOA4PeYEMf7to1PtwAMeCzqYLjbNebbk7H5\nSM/iWw==\n-----END CERTIFICATE-----\n'
+        private_key='-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQCTyziI9A7xdvCz\ntF04U56mfz1HAOZdET/8jX1GcE1hdagb1IlNzjhYWO3eSISlChDyMlNzFnCzHMnd\nlhbvBTKjs6pw3cLMH49KF/KNHVZDoSTmEdkRXm6oqimEwjMVhDM//Tg4iQKTkIZe\nJSzyEWftwYo5CzLdeJe29EiYbWona7scoHbNxI/CYgiVr6ZRMo0IoxaoTLE04pyi\nsRWoPy3MCJs0mzKgGcYZ7ucx8noFnI1NAs9Nehk4WDTZvm2UdiABSUx9/dTgPSVR\nyfAT6/NsoKofT4c+GJB9BCpFmteSItD4CpzMqwhcT794kUtT9DAO+ql4DOT3MeZM\nlaIvb7whAgMBAAECggEADFoTaUTGe/FGGCrGkLbSX1VqhGTjm9sddyjHE8w+d1r7\nOAo5CHbn+CBEjwuOBHIVLPy+QzPYquuIxnttAsBzNUHGiKTMCz3G/rkGJTuSslfF\nKvJKazxycKe6DRWi6dUw6FPsLzNqMvWE+VjPixKf1jvS5sYUE/Tobxq294BLeyxR\n+5DucvvSe/d3kLTFWG8k0IsKmQ5TwqNoGdJiUNcgt5iIYoyyirbdrmrwKcRmj+X0\n3emNJ3z2l1TcboI7CbIw9DuaQuscXKfM+qa2cdlYo+tgb6gEMA9yAvgrRpTl6D1k\nePqNQnAAe2ttygYclrQwG2Tjrh1Qwi/NNHnZO6COcQKBgQDMMSnWu6nSeN5wSFyh\nPaJrTN/OhA+m/K5J/FWI+sjKC/v+JR/Go5B78edhLuoKDcTWZuJ9O2JKQT3OzWkr\nlNLTUw8i4YAqG10rG5P8cMQFr5MnguJdpjSAJGwZC2GzP317aA04b4mExvmwNFnr\nNeZjTOMWI3dWUBxvYhED1Woh2QKBgQC5StZ/W4ezYHESvOW9/SP9bpqT0ZuW4avh\nk/pxehBqJJiY2aKbpwgwupi8ssSOqVsMuqm6wIRDGOu9s3+W2zS7X40uvWmjWTdZ\naMLvTKb6E6iwkL5y0VabBiZpFapVAasnq8Zejpd5icXBbNw9wuZ9W1lGa+szRztC\nBKd51o43iQKBgGLR5EK0/cILlvNWQeYS8xjk0meayAxzu1G5Ghg57pTB6gmcI925\naQJjFyyUTNXixgFRN4mOBMqU+nmsNZrO4p09VFT4N1OpfJSROzRvyp5J03jKwgy6\nlCvz9JDGTlk2f98Kg2Ntr2sf9NUO8PmBU2d5XWlobqfKC4joN/3X+g45AoGADRlO\nSpiU4khqFfIGp8Sye6MLCHIj9qmjdgH5DXacnHRT2VJhXXGUcaVvUL+uh4tPZXn4\nr7wWXYvwdmuvFGIQu0JI/8niIusWr5ppVXNsxncHUNwaqpFD9xebNYiTjwjcKaTK\nFDsuWCg2M7NXaoJRuwDvMbxFV02s0cD0efeB/EkCgYBuvu4THmPDt01COfejwYR3\nWlOmYURj29BAlm6265kdIPPeMdk9zCjiJFp35eEiNRc1xx3k9y2vgoLbDU5YrcsJ\n//E9DS9te3WHyIzySImQT93YMZc6RbORwMydd1pMTBZd1Kn+WNzrmqEBdF1ov+MC\n+MJJkOtfbAYlb3jg/TYLyw==\n-----END PRIVATE KEY-----\n'
+        class Reply:
+            status=200
+            def __init__(self):self.headers=Message();self.headers['Content-Type']='application/json; charset=UTF-8'
+            def read(self,size):return b'{"status":"UP"}'
+            def __enter__(self):return self
+            def __exit__(self,*args):pass
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self,*args):pass
+            def do_GET(self):
+                self.server.paths.append(self.path)
+                self.send_response(200 if self.server.migration_only and self.path=='/health/ready' else self.server.code)
+                self.send_header('Content-Type',self.server.media)
+                if self.server.code==302:self.send_header('Location','https://PRIVATE_CANARY.invalid/')
+                self.end_headers();self.wfile.write(self.server.payload)
+        with tempfile.TemporaryDirectory() as temp:
+            ca=Path(temp)/'ca.crt';ca.write_text(certificate);key=Path(temp)/'key.pem';key.write_text(private_key)
+            server=ThreadingHTTPServer(('127.0.0.1',0),Handler)
+            tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);tls.load_cert_chain(ca,key)
+            server.socket=tls.wrap_socket(server.socket,server_side=True)
+            worker=threading.Thread(target=server.serve_forever,daemon=True);worker.start()
+            original_build=urllib.request.build_opener;original_connect=socket.create_connection
+            try:
+                for code,media,payload,expected,migration_only in ((200,'Application/JSON; charset="utf-8"',b'{"status":"UP"}',0,False),(302,'application/json',b'PRIVATE_CANARY',1,False),(200,'application/json',b'PRIVATE_CANARY',1,False),(200,'text/plain',b'{"status":"UP"}',1,False),(503,'application/json',b'{"status":"UP"}',1,True)):
+                    server.code=code;server.media=media;server.payload=payload;server.migration_only=migration_only;server.paths=[];calls=[]
+                    script=self.edge_script()['script'].replace(repr('/private/ca.crt'),repr(str(ca)))
+                    def build(*handlers):
+                        actual=original_build(*handlers)
+                        class Routed:
+                            def open(self,url,**kwargs):
+                                calls.append(url)
+                                if url.startswith('http://gateway-'):return Reply()
+                                return actual.open(url,**kwargs)
+                        return Routed()
+                    def connect(address,*args,**kw):
+                        self.assertIn(address,(('edge',443),('edge',8443)));return original_connect(('127.0.0.1',server.server_port),*args,**kw)
+                    stderr=io.StringIO()
+                    with patch.object(urllib.request,'build_opener',side_effect=build),patch.object(socket,'create_connection',side_effect=connect),contextlib.redirect_stderr(stderr):
+                        with self.assertRaises(SystemExit) as result:exec(compile(script,'technical-gate','exec'),{})
+                    self.assertEqual(result.exception.code,expected)
+                    self.assertEqual(calls[:2],['http://gateway-g1:8080/health/ready','http://gateway-g2:8080/health/ready'])
+                    self.assertTrue(all(path in ('/health/ready','/migration/_proof_ready') for path in server.paths))
+                    if expected==0:self.assertEqual(server.paths,['/health/ready','/migration/_proof_ready'])
+                    if migration_only:
+                        self.assertEqual(server.paths[0],'/health/ready');self.assertTrue('/migration/_proof_ready' in server.paths)
+                        self.assertEqual(json.loads(stderr.getvalue())['readiness_failure']['http_status'],503)
+                    self.assertNotIn('PRIVATE_CANARY',stderr.getvalue())
+                    if expected:self.assertEqual(json.loads(stderr.getvalue())['readiness_failure']['role'],'edge')
+                server.code=200;server.media='application/json';server.payload=b'{"status":"UP"}';server.migration_only=False
+                script=self.edge_script()['script'].replace(repr('/private/ca.crt'),repr(str(ca)))
+                system_context=ssl.create_default_context();stderr=io.StringIO()
+                with patch.object(urllib.request,'build_opener',side_effect=build),patch.object(socket,'create_connection',side_effect=connect),patch.object(ssl,'create_default_context',return_value=system_context),contextlib.redirect_stderr(stderr):
+                    with self.assertRaises(SystemExit) as result:exec(compile(script,'untrusted-technical-gate','exec'),{})
+                self.assertEqual(result.exception.code,1);self.assertNotIn('PRIVATE_CANARY',stderr.getvalue())
+            finally:server.shutdown();server.server_close();worker.join(2)
+
     def sso_readmission_runtime(self,transport='grpc'):
         return SimpleNamespace(model={'services':{'sso-service':{'environment':{'INTERNAL_RPC_TRANSPORT':transport}}}})
     def test_retained_channel_gate_uses_original_remaining_deadline_fixed_private_route_and_no_default_mode_work(self):
@@ -283,7 +385,7 @@ class ReplicaBuilder(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             directory=Path(temporary);provision=directory/'provision.json';provision.write_text('{}')
             (directory/'purpose-context.json').write_text('{}')
-            profile=SimpleNamespace(inputs={'provision':str(provision)})
+            profile=SimpleNamespace(inputs={'provision':str(provision),'ca_file':str(directory/'synthetic-ca.crt')})
             events=[];runtime=SimpleNamespace(ids={'production-controller':'initial','rpc-probe':'probe'},
                 model={'services':{'production-controller':{'environment':{'cohort':'immutable'}}}},inventory=lambda:None)
             def transition(name):
@@ -306,7 +408,7 @@ class ReplicaBuilder(unittest.TestCase):
                     return None,'{}'
                 self.assertEqual(phase,'provision');return None,json.dumps({'state':'provider_configured'})
             def docker(*args,**kwargs):return '0' if args[0]=='wait' else json.dumps([{'State':{'Running':False,'ExitCode':0}}])
-            with patch.object(m,'managed_mounts',return_value=[]),patch.object(m,'managed_ready',side_effect=lambda runtime,image,role,*a:events.append('ready-'+role)),patch.object(m,'managed_sso_readmitted',side_effect=lambda runtime,image,phase,*a:events.append('readmitted-'+phase)),patch.object(m,'private_input',side_effect=lambda p:Path(p)),patch.object(m,'tool',side_effect=tool),patch.object(m,'docker',side_effect=docker,create=True):
+            with patch.object(m,'managed_mounts',return_value=[]),patch.object(m,'managed_ready',side_effect=lambda runtime,image,role,*a:events.append('ready-'+role)),patch.object(m,'managed_sso_readmitted',side_effect=lambda runtime,image,phase,*a:events.append('readmitted-'+phase)),patch.object(m,'managed_edge_readmitted',side_effect=lambda runtime,image,phase,*a:events.append('edge-'+phase)),patch.object(m,'private_input',side_effect=lambda p:Path(p)),patch.object(m,'tool',side_effect=tool),patch.object(m,'docker',side_effect=docker,create=True):
                 m.prepare_managed_authority(runtime,profile,{'probe':'immutable-image'},directory,'private-env')
             self.assertLess(events.index('provision'),events.index('sso_ready'))
             self.assertLess(events.index('ready-production-controller'),events.index('historical'))
@@ -314,7 +416,7 @@ class ReplicaBuilder(unittest.TestCase):
             self.assertLess(events.index('enroll_sender'),events.index('managed_recipient'))
             self.assertLess(events.index('enroll_recipient'),events.index('migration_delivery'))
             for phase,business in (('managed_sender','enroll_sender'),('managed_recipient','enroll_recipient'),('migration_delivery','migration')):
-                self.assertLess(events.index(phase),events.index('readmitted-'+phase));self.assertLess(events.index('readmitted-'+phase),events.index(business))
+                self.assertLess(events.index(phase),events.index('readmitted-'+phase));self.assertLess(events.index('readmitted-'+phase),events.index('edge-'+phase));self.assertLess(events.index('edge-'+phase),events.index(business))
             self.assertLess(events.index('decision_primary'),events.index('readmitted-decision_primary'))
             self.assertEqual(events.count('controller_ready'),1);self.assertEqual(events[-1],'seal')
 

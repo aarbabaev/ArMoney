@@ -24,13 +24,68 @@ SPEC.loader.exec_module(R)
 class PackagedOwnedClosureTests(unittest.TestCase):
     def fixture(self):
         cid='a'*64;network='b'*64;image='sha256:'+'c'*64
-        actor={'Id':cid,'Image':image,'Config':{'Labels':{'com.docker.compose.project':'owned','com.docker.compose.service':'sso-service'}},'State':{'Running':True,'Pid':10,'OOMKilled':False,'ExitCode':0},'NetworkSettings':{'Networks':{'owned_rpc-acceptance':{'NetworkID':network,'IPAddress':'172.22.0.5'}}}}
+        actor={'Id':cid,'Image':image,'Config':{'Labels':{'com.docker.compose.project':'owned','com.docker.compose.service':'sso-service'}},'RestartCount':0,'State':{'Running':True,'Pid':10,'OOMKilled':False,'ExitCode':0,'StartedAt':'2026-11-30T01:00:00.000000000Z','FinishedAt':'2026-11-30T01:01:00.000000000Z'},'NetworkSettings':{'Networks':{'owned_rpc-acceptance':{'NetworkID':network,'IPAddress':'172.22.0.5','EndpointID':'d'*64}}}}
         net={'Id':network,'Internal':True,'Labels':{'com.docker.compose.project':'owned','com.docker.compose.network':'rpc-acceptance'},'IPAM':{'Config':[{'Subnet':'172.22.0.0/24'}]},'Containers':{cid:{'IPv4Address':'172.22.0.5/24'}}}
-        adapter=R.PackagedAdapter.__new__(R.PackagedAdapter);adapter.runner=Mock();adapter.runner.data={'images':{'SSO':image}};adapter.runner.project='owned';adapter.runner.closure_bindings={};adapter.runner.closure_profiles={};adapter.mode=None;adapter.runner.phase='packaged_setup';adapter.runner.cases=list(R.RUNTIME_CASES);adapter.runner.baseline_sso_identity=cid;adapter.runner.cid.return_value=cid
+        adapter=R.PackagedAdapter.__new__(R.PackagedAdapter);adapter.runner=Mock();adapter.runner.data={'images':{'SSO':image}};adapter.runner.project='owned';adapter.runner.closure_bindings={};adapter.runner.closure_profiles={};adapter.runner.terminal_closures={};adapter.runner.source_identity=('s'*40,'h'*64);adapter.mode=None;adapter.runner.phase='packaged_setup';adapter.runner.cases=list(R.RUNTIME_CASES);adapter.runner.baseline_sso_identity=cid;adapter.runner.cid.return_value=cid
         adapter.closure_inspect=lambda kind,identifier,end:actor if kind=='container' else net
+        adapter.daemon_identity=lambda end:'owned-daemon'
+        adapter.deadline=R.time.monotonic()+900
         def stop(*args):actor['State'].update(Running=False,Pid=0,ExitCode=143);net['Containers']={}
         adapter.mutate=Mock(side_effect=stop);adapter.remote=Mock(return_value={'result':'REFUSED'})
         return adapter,actor,net
+    def sealed(self):
+        adapter,actor,net=self.fixture();adapter.runner.closure_profiles['a'*64]={'listener_expected':True,'listener_positive':True}
+        adapter.stop(5);adapter.stopped(5);adapter.seal_terminal()
+        return adapter,actor,net
+    def test_baseline_without_profile_persists_only_live_admitted_immutable_profile_for_handoff(self):
+        previous,actor,net=self.fixture();self.assertEqual({},previous.runner.closure_profiles)
+        previous.stop(5);previous.stopped(5);previous.seal_terminal()
+        profile=previous.runner.closure_profiles['a'*64]
+        with self.assertRaises(TypeError):profile['listener_positive']=False
+        net['Containers']={'d'*64:{'IPv4Address':'172.22.0.5/24'}}
+        successor=R.PackagedAdapter.__new__(R.PackagedAdapter);successor.runner=previous.runner;successor.mode=None;successor.deadline=R.time.monotonic()+900;successor.closure_inspect=previous.closure_inspect;successor.daemon_identity=previous.daemon_identity;successor.remote=Mock();successor.mutate=Mock()
+        successor.stop(5);self.assertEqual({'process_exited':True,'rpc_closed':True},successor.stopped(5));successor.remote.assert_not_called();successor.mutate.assert_not_called()
+        for change in (lambda a:a['State'].update(FinishedAt='2026-11-30T01:02:00.000000000Z'),lambda a:a.update(Id='e'*64)):
+            baseline,actor,network=self.fixture();baseline.stop(5);baseline.stopped(5);baseline.seal_terminal();change(actor)
+            with self.assertRaises(Exception):baseline.terminal_handoff('a'*64,R.time.monotonic()+5)
+        for missing_case in (True,False):
+            baseline,actor,network=self.fixture()
+            if missing_case:baseline.runner.cases=[]
+            else:actor['State'].update(Running=False,Pid=0)
+            with self.assertRaises(Exception):baseline.stop(5)
+            self.assertEqual({},baseline.runner.closure_profiles)
+
+    def test_two_phase_terminal_handoff_allows_old_ip_reuse_without_foreign_socket(self):
+        previous,actor,net=self.sealed();record=previous.runner.terminal_closures['a'*64]
+        with self.assertRaises(TypeError):record['project']='foreign'
+        net['Containers']={'d'*64:{'IPv4Address':'172.22.0.5/24'}}
+        successor=R.PackagedAdapter.__new__(R.PackagedAdapter);successor.runner=previous.runner;successor.mode=None;successor.deadline=R.time.monotonic()+900;successor.closure_inspect=previous.closure_inspect;successor.daemon_identity=previous.daemon_identity;successor.remote=Mock();successor.mutate=Mock()
+        successor.stop(5);self.assertEqual({'process_exited':True,'rpc_closed':True},successor.stopped(5))
+        successor.remote.assert_not_called();successor.mutate.assert_not_called()
+    def test_new_start_retires_terminal_token_before_recreation_attempt(self):
+        from types import SimpleNamespace
+        adapter,actor,net=self.sealed();adapter.mutate=Mock(side_effect=R.CommandFailure(7))
+        with self.assertRaises(R.CommandFailure):adapter.start(SimpleNamespace(value=(True,True)),30)
+        self.assertNotIn('a'*64,adapter.runner.terminal_closures)
+        adapter.remote.reset_mock();actor['Id']='e'*64;adapter.runner.cid.return_value='e'*64
+        with self.assertRaises(Exception):adapter.stop(5)
+        adapter.remote.assert_not_called()
+
+    def test_terminal_fingerprint_source_daemon_profile_and_endpoint_tamper_reject(self):
+        changes=(lambda a,r,n:a['State'].update(StartedAt='2026-11-30T01:00:01.000000000Z'),lambda a,r,n:a['State'].update(FinishedAt='2026-11-30T01:02:00.000000000Z'),lambda a,r,n:a.update(RestartCount=1),lambda a,r,n:a['State'].update(Running=True,Pid=10),lambda a,r,n:n['Containers'].update({'a'*64:{'IPv4Address':'172.22.0.8/24'}}),lambda a,r,n:setattr(r,'source_identity',('changed','changed')),lambda a,r,n:r.closure_profiles['a'*64].update(listener_expected=False))
+        for change in changes:
+            adapter,actor,net=self.sealed();change(actor,adapter.runner,net)
+            with self.assertRaises(Exception):adapter.terminal_handoff('a'*64,R.time.monotonic()+5)
+        adapter,actor,net=self.sealed();adapter.daemon_identity=lambda end:'foreign-daemon'
+        with self.assertRaises(Exception):adapter.terminal_handoff('a'*64,R.time.monotonic()+5)
+    def test_unsealed_actor_reallocation_still_rejects_and_expired_handoff_never_probes(self):
+        adapter,actor,net=self.fixture();adapter.stop(5);adapter.stopped(5);net['Containers']={'d'*64:{'IPv4Address':'172.22.0.5/24'}}
+        adapter.remote.reset_mock()
+        with self.assertRaises(Exception):adapter.stop(5)
+        adapter.remote.assert_not_called();self.assertEqual({},adapter.runner.terminal_closures)
+        adapter,actor,net=self.sealed()
+        with self.assertRaises(Exception):adapter.terminal_handoff('a'*64,R.time.monotonic()-1)
+
     def test_live_admission_repeat_stop_and_only_owned_saved_numeric_probe(self):
         adapter,actor,net=self.fixture();adapter.stop(5);adapter.stop(5)
         self.assertEqual({'process_exited':True,'rpc_closed':True},adapter.stopped(5))
@@ -291,6 +346,25 @@ class PackagedFailureFactsTests(unittest.TestCase):
             create.assert_not_called()
         self.assertEqual('packaged_socket_deadline',R.command_stderr_category((b'',stream.getvalue().encode())))
 
+    def test_failed_body_close_final_image_or_budget_never_seals_terminal_handoff(self):
+        for stage in ('body','close','image','budget'):
+            sealed=Mock();runner=self.runner()
+            class Adapter:
+                def __init__(self,*args):self.seal_terminal=sealed
+                def setup(self):
+                    if stage=='body':raise R.Refused()
+                def start(self,*args):pass
+                def budget(self,cap):
+                    if stage=='budget' and cap==.001:raise R.Refused()
+                    return 1
+                def close(self):
+                    if stage=='close':raise R.Refused()
+                def failure_facts(self):return {}
+                def safe_failure_facts(self,*args):return {}
+            if stage=='image':runner.data['built_sources']={'SSO':'expected'};runner.data['images']={'SSO':'expected'};runner.call=Mock(return_value=b'wrong')
+            with patch.object(R,'PackagedAdapter',Adapter),patch.object(R,'verify_source'),self.assertRaises(R.Refused):list(runner.execute_packaged())
+            sealed.assert_not_called()
+
     def test_actual_setup_latches_before_each_baseline_mutation(self):
         for failure_index,expected in ((1,'BASELINE_STOP'),(2,'BASELINE_REMOVE'),(3,'TOOLS_START')):
             runner=self.runner();runner.directory=Path('.')
@@ -316,10 +390,11 @@ class PackagedFailureFactsTests(unittest.TestCase):
             def start(self,*args):pass
             def budget(self,*args):return 1
             def close(self):events.append('close')
+            def seal_terminal(self):events.append('seal')
             def failure_facts(self):raise AssertionError('Success must not inspect')
         with patch.object(R,'PackagedAdapter',Adapter),patch.object(R,'verify_source'):
             result=next(self.runner().execute_packaged())
-        self.assertEqual(result['status'],'scoped_passed');self.assertEqual(events,['close'])
+        self.assertEqual(result['status'],'scoped_passed');self.assertEqual(events,['close','seal'])
 
 class PackagedCohortLifecycleTests(unittest.TestCase):
     def test_actual_duplex_rejects_missing_duplicate_out_of_order_and_wrong_mode_victim(self):

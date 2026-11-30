@@ -258,6 +258,11 @@ independent QA verifies same-channel mTLS outage/recovery and Full acceptance.
 See [ADR 0068](docs/adr/0068-sso-outbound-transport-readiness.md). This is a source
 candidate, not a deployed-readiness claim.
 
+Disposable Full acceptance also readmits the public migration handler through a
+fixed health rewrite within that same Caddy reverse-proxy instance. This technical
+probe consumes the existing phase budget and creates no migration form. It is
+generated only for Full proof; normal/default/scoped ingress remains unchanged.
+
 ### Kafka and Saga implementation candidate
 
 [ADR 0022](docs/adr/0022-kafka-payment-saga.md), [ADR 0061](docs/adr/0061-durable-kafka-payment-saga.md)
