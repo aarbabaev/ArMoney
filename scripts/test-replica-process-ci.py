@@ -18,6 +18,57 @@ spec=importlib.util.spec_from_file_location('replica_builder',ROOT/'scripts/prep
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 
 class ReplicaBuilder(unittest.TestCase):
+    def test_actual_tool_barrier_exception_branch_rethrows_original_after_child_drain(self):
+        import sys,time
+        source=(ROOT/'scripts/prepare-replica-process.py').read_text();tree=ast.parse(source)
+        tool=next(node for node in tree.body if isinstance(node,ast.FunctionDef) and node.name=='tool')
+        block=next(node for node in ast.walk(tool) if isinstance(node,ast.With) and any(isinstance(item.context_expr,ast.Call) and isinstance(item.context_expr.func,ast.Attribute) and item.context_expr.func.attr=='Popen' for item in node.items))
+        value={'phase':'migration','exception_type':'RuntimeError','http_status':None,'trace':[]}
+        stderr=json.dumps({'managed_failure':value})+'\nManaged replica preparation non-PASS; private diagnostics withheld\n'
+        actual_popen=subprocess.Popen;primary=RuntimeError('PRIVATE_PRIMARY')
+        def create(*args,**kwargs):return actual_popen([sys.executable,'-c','import sys;sys.stderr.write('+repr(stderr)+');sys.exit(7)'],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        def barrier(child,deadline):child.wait(timeout=2);raise primary
+        scope={'subprocess':SimpleNamespace(Popen=create,PIPE=subprocess.PIPE),'HOST':'unused','identity':'unused','began':time.monotonic(),'timeout':3,'barrier':barrier,'preserve_barrier_failure':m.preserve_barrier_failure}
+        with self.assertRaises(RuntimeError) as caught:exec(compile(ast.fix_missing_locations(ast.Module(body=[copy.deepcopy(block)],type_ignores=[])),'actual-tool-barrier','exec'),scope)
+        self.assertIs(caught.exception,primary)
+        self.assertEqual(m.runtime_failure(primary)['managed_child_failure'],value)
+        self.assertEqual(m.runtime_failure(primary)['barrier_failure']['child_exit_code'],7)
+        self.assertNotIn('PRIVATE',json.dumps(m.runtime_failure(primary)))
+
+    def test_actual_early_barrier_child_retains_only_validated_metadata_and_exit(self):
+        import sys,time
+        value={'phase':'migration','exception_type':'HTTPError','http_status':503,'trace':[]}
+        stderr=json.dumps({'managed_failure':value})+'\nManaged replica preparation non-PASS; private diagnostics withheld\n'
+        for extra in ('','PRIVATE_CANARY'):
+            script='import sys;sys.stdout.write("PRIVATE_JOURNAL");sys.stderr.write('+repr(stderr+extra)+');sys.exit(7)'
+            child=subprocess.Popen([sys.executable,'-c',script],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+            child.wait(timeout=3);primary=RuntimeError('PRIVATE_PRIMARY')
+            m.preserve_barrier_failure(child,time.monotonic()+2,primary)
+            detail=m.runtime_failure(primary)
+            self.assertEqual(detail['barrier_failure'],{'reason':'CHILD_EXIT_BEFORE_BARRIER','child_exit_code':7})
+            if extra:self.assertNotIn('managed_child_failure',detail)
+            else:self.assertEqual(detail['managed_child_failure'],value)
+            self.assertNotIn('PRIVATE',json.dumps(detail));self.assertIsNone(primary.__cause__)
+    def test_actual_barrier_deadline_kills_promptly_and_never_changes_primary_error(self):
+        import sys,time
+        child=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)'],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        primary=RuntimeError('PRIVATE_PRIMARY');started=time.monotonic()
+        m.preserve_barrier_failure(child,started-1,primary)
+        self.assertLess(time.monotonic()-started,3);self.assertIsNotNone(child.poll())
+        detail=m.runtime_failure(primary)
+        self.assertEqual(detail['barrier_failure']['reason'],'BARRIER_DEADLINE')
+        self.assertEqual(detail['barrier_failure']['child_exit_code'],child.returncode)
+        self.assertNotIn('PRIVATE',json.dumps(detail))
+    def test_barrier_drain_failure_preserves_original_and_closed_reason(self):
+        from unittest.mock import Mock
+        child=Mock();child.poll.side_effect=[None,-9];child.communicate.side_effect=OSError('PRIVATE_CANARY')
+        primary=ValueError('PRIVATE_PRIMARY')
+        m.preserve_barrier_failure(child,m.time.monotonic()+20,primary)
+        child.kill.assert_called_once();child.communicate.assert_called_once_with(timeout=10)
+        self.assertEqual(m.runtime_failure(primary)['barrier_failure'],{'reason':'BARRIER_REJECTED','child_exit_code':-9})
+        primary.proof_barrier_failure={'reason':'PRIVATE_CANARY','child_exit_code':True}
+        self.assertNotIn('barrier_failure',m.runtime_failure(primary))
+
     def test_actual_managed_preparation_orders_provision_controller_historical_and_retains_cohort(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as temporary:

@@ -179,6 +179,10 @@ def runtime_failure(error):
     if child is not None:
         checked=managed_failure_metadata(json.dumps({'managed_failure':child})+'\nManaged replica preparation non-PASS; private diagnostics withheld')
         if checked is not None:result['managed_child_failure']=checked
+    barrier=getattr(error,'proof_barrier_failure',None)
+    if type(barrier) is dict and set(barrier)=={'reason','child_exit_code'} and barrier['reason'] in BARRIER_FAILURE_REASONS:
+        code=barrier['child_exit_code']
+        if code is None or type(code) is int and -2147483648<=code<=2147483647:result['barrier_failure']=dict(barrier)
     tool_failure=getattr(error,'proof_tool_failure',None)
     if type(tool_failure) is dict and set(tool_failure)=={'cli_exit_code','container_exit_code','category'} and tool_failure['category'] in TOOL_FAILURE_CATEGORIES:
         result['tool_failure']={key:value if type(value) is int and -2147483648<=value<=2147483647 else None for key,value in tool_failure.items() if key!='category'}
@@ -850,6 +854,25 @@ def raise_tool_failure(cli_exit_code,container_exit_code,stderr):
     raise error
 
 
+BARRIER_FAILURE_REASONS=('CHILD_EXIT_BEFORE_BARRIER','BARRIER_DEADLINE','BARRIER_REJECTED')
+
+
+def preserve_barrier_failure(child,deadline,error):
+    """Drain only on failure; attach closed metadata, never private stdout/stderr."""
+    code=child.poll()
+    reason='CHILD_EXIT_BEFORE_BARRIER' if code is not None else ('BARRIER_DEADLINE' if time.monotonic()>=deadline else 'BARRIER_REJECTED')
+    if code is None:
+        try:child.kill()
+        except Exception:pass
+    try:
+        unused_stdout,stderr=child.communicate(timeout=10)
+        diagnostic=managed_failure_metadata(stderr)
+        if diagnostic is not None:error.proof_managed_failure=diagnostic
+    except Exception:pass
+    code=child.poll()
+    error.proof_barrier_failure={'reason':reason,'child_exit_code':code if type(code) is int and -2147483648<=code<=2147483647 else None}
+
+
 def tool(runtime, image_id, args, mounts, networks=('bank',), environment=None, timeout=180, allow_failure=False, barrier=None):
     """Create, inspect and only then start a bounded one-shot owned helper."""
     runtime.inventory()
@@ -889,8 +912,9 @@ def tool(runtime, image_id, args, mounts, networks=('bank',), environment=None, 
                     barrier(child,began+timeout)
                     stdout,stderr=child.communicate(timeout=max(.1,timeout-(time.monotonic()-began)))
                     result=subprocess.CompletedProcess(child.args,child.returncode,stdout,stderr)
-                except BaseException:
-                    child.kill();child.communicate(timeout=10)
+                except BaseException as error:
+                    try:preserve_barrier_failure(child,began+timeout,error)
+                    except Exception:pass  # Diagnostic failure must not replace the original barrier failure.
                     raise
         state=json.loads(docker('inspect',identity))[0]['State']
         runtime_checkpoint('TOOL_EXIT')
