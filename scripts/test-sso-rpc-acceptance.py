@@ -21,6 +21,49 @@ R = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(R)
 
 
+class HistoricalLogTests(unittest.TestCase):
+    def test_targeted_markers_emit_only_fixed_presence_labels(self):
+        raw=b'PRIVATE_CANARY connect: connection refused EOF tls: java.lang.NoClassDefFoundError org.postgresql.util.PSQLException'
+        edge=R.historical_failure_markers('acceptance-edge',raw)
+        self.assertEqual(edge['edge_proxy_error_ids'],['CONNECTION_REFUSED','UPSTREAM_EOF','TLS_FAILURE'])
+        controller=R.historical_failure_markers('production-controller',raw)
+        self.assertEqual(controller['controller_fatal_class_ids'],['NO_CLASS_DEF_FOUND','SQL_EXCEPTION'])
+        self.assertNotIn('PRIVATE',repr((edge,controller)))
+        for service in R.TARGETED_LOG_FIELDS:
+            status,field,_=R.TARGETED_LOG_FIELDS[service]
+            self.assertEqual(R.historical_failure_markers(service,b'private unknown exception'),{status:'no_known_marker',field:[]})
+        for service,body in (('unknown',raw),('acceptance-edge',b' '*32769),('production-controller','PRIVATE')):
+            with self.assertRaises(R.Refused):R.historical_failure_markers(service,body)
+    def runner(self):
+        runner=R.Runner.__new__(R.Runner);runner.project='synthetic-project';runner.compose=['compose'];runner.historical_started=0
+        return runner
+    def test_unowned_log_target_is_never_read_and_budget_is_not_extended(self):
+        runner=self.runner();runner.call=Mock(return_value=b'');runner.cid=Mock(side_effect=R.Refused())
+        result=runner.runtime_failure_dependencies()
+        self.assertEqual(result['edge_proxy_log_status'],'unavailable');self.assertEqual(result['controller_log_status'],'unavailable')
+        self.assertFalse(any('logs' in call.args[0] for call in runner.call.call_args_list))
+        runner=self.runner();runner.call=Mock();runner.cid=Mock()
+        with patch.object(R.time,'monotonic',side_effect=[0,16,16,16,16]):result=runner.runtime_failure_dependencies()
+        self.assertEqual(result['edge_proxy_log_status'],'unavailable');self.assertEqual(result['controller_log_status'],'unavailable')
+        runner.call.assert_not_called();runner.cid.assert_called_once_with('sso-service',deadline=15)
+    def test_owned_id_admission_calls_are_capped_by_the_same_snapshot_deadline(self):
+        runner=self.runner();runner.call=Mock(side_effect=[b'a'*64,b'synthetic-project'])
+        with patch.object(R.time,'monotonic',side_effect=[10,11]):
+            self.assertEqual(runner.cid('production-controller',deadline=12),'a'*64)
+        self.assertEqual([call.kwargs['timeout'] for call in runner.call.call_args_list],[2,1])
+        runner.call.reset_mock()
+        with patch.object(R.time,'monotonic',return_value=13),self.assertRaises(R.Refused):runner.cid('production-controller',deadline=12)
+        runner.call.assert_not_called()
+
+    def test_closed_targeted_sanitizer_drops_raw_unknown_duplicate_and_private_fields(self):
+        value={'edge_proxy_log_status':'classified','edge_proxy_error_ids':['UPSTREAM_EOF'],
+            'controller_log_status':'unavailable','controller_fatal_class_ids':['PRIVATE_CANARY'],'raw':'PRIVATE_CANARY'}
+        result=R.sanitized_child_receipts([json.dumps(dict(value,phase='historical_login_notice',status='not_verified')).encode()+b'\n',b''])[0]
+        self.assertEqual(result['edge_proxy_error_ids'],['UPSTREAM_EOF']);self.assertNotIn('controller_fatal_class_ids',result)
+        self.assertNotIn('PRIVATE',repr(result))
+        self.assertNotIn('edge_proxy_error_ids',R.closed_targeted_logs({'edge_proxy_error_ids':['UPSTREAM_EOF','UPSTREAM_EOF']}))
+
+
 @unittest.skipUnless(os.name == 'posix', 'private POSIX fixture custody is required')
 class ManifestTests(unittest.TestCase):
     def test_generated_historical_manifest_refuses_fake_peer_or_managed_authority(self):

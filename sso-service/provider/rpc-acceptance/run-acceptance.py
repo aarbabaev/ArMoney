@@ -67,6 +67,45 @@ def provider_failure_markers(raw):
             out.update(provider_log_status='classified',provider_startup_stage=stage,provider_startup_class=kind)
     return out
 
+EDGE_PROXY_MARKERS={
+    'DNS_FAILURE':rb'no such host|server misbehaving|temporary failure in name resolution',
+    'CONNECTION_REFUSED':rb'connect: connection refused',
+    'UPSTREAM_EOF':rb'\bEOF\b',
+    'TLS_FAILURE':rb'tls:|TLS handshake',
+    'HTTP_PROTOCOL_FAILURE':rb'malformed HTTP response|HTTP/1\.x transport connection broken|server gave HTTP response to HTTPS client',
+    'UPSTREAM_TIMEOUT':rb'i/o timeout|context deadline exceeded',
+    'CONNECTION_RESET':rb'connection reset by peer|broken pipe'}
+CONTROLLER_FATAL_MARKERS={
+    'NO_CLASS_DEF_FOUND':rb'java\.lang\.NoClassDefFoundError',
+    'NO_SUCH_METHOD':rb'java\.lang\.NoSuchMethodError',
+    'LINKAGE_ERROR':rb'java\.lang\.LinkageError',
+    'OUT_OF_MEMORY':rb'java\.lang\.OutOfMemoryError',
+    'EXCEPTION_IN_INITIALIZER':rb'java\.lang\.ExceptionInInitializerError',
+    'STACK_OVERFLOW':rb'java\.lang\.StackOverflowError',
+    'REJECTED_EXECUTION':rb'java\.util\.concurrent\.RejectedExecutionException',
+    'SQL_EXCEPTION':rb'java\.sql\.SQLException|org\.postgresql\.util\.PSQLException'}
+TARGETED_LOG_FIELDS={
+    'acceptance-edge':('edge_proxy_log_status','edge_proxy_error_ids',EDGE_PROXY_MARKERS),
+    'production-controller':('controller_log_status','controller_fatal_class_ids',CONTROLLER_FATAL_MARKERS)}
+
+
+def historical_failure_markers(service,raw):
+    """Marker presence only, never a causal diagnosis or retained log content."""
+    require(service in TARGETED_LOG_FIELDS and type(raw) is bytes and len(raw)<=32768)
+    status,field,patterns=TARGETED_LOG_FIELDS[service]
+    items=[name for name,pattern in patterns.items() if re.search(pattern,raw)]
+    return {status:'classified' if items else 'no_known_marker',field:items}
+
+
+def closed_targeted_logs(value):
+    out={}
+    for status,field,patterns in TARGETED_LOG_FIELDS.values():
+        if value.get(status) in ('classified','no_known_marker','unavailable'):out[status]=value[status]
+        items=value.get(field)
+        if type(items) is list and len(items)<=len(patterns) and all(type(item) is str and item in patterns for item in items) and len(set(items))==len(items):out[field]=items
+    return out
+
+
 def closed_dependency_states(value):
     if type(value) is not dict:return {}
     out={}
@@ -509,6 +548,7 @@ def sanitized_child_receipts(buffers):
         if type(value) is not dict or type(value.get('phase')) is not str or type(value.get('status')) is not str or value['phase'] not in phases or value['status'] not in ('not_verified','cleanup_failed'):continue
         row={'phase':value['phase'],'status':value['status']}
         row.update(closed_historical_clock(value))
+        row.update(closed_targeted_logs(value))
         if type(value.get('checkpoint')) is str and value['checkpoint'] in checkpoints:row['checkpoint']=value['checkpoint']
         if type(value.get('category')) is str and value['category'] in categories:row['category']=value['category']
         if type(value.get('service')) is str and value['service'] in (*DIAGNOSTIC_SERVICES,'NONE'):row['service']=value['service']
@@ -934,11 +974,15 @@ class Runner:
         require(identifier==expected)
         self.call(['docker','stop','--time','5',identifier],timeout=15)
 
-    def cid(self, service):
-        value = self.call(self.compose + ['ps', '-aq', service]).decode('ascii').strip()
+    def cid(self, service, *, deadline=None):
+        def admitted_call(arguments):
+            if deadline is None:return self.call(arguments)
+            remaining=deadline-time.monotonic();require(remaining>0)
+            return self.call(arguments,timeout=min(3,remaining))
+        value = admitted_call(self.compose + ['ps', '-aq', service]).decode('ascii').strip()
         require(re.fullmatch(r'[0-9a-f]{12,64}', value) is not None)
         # Check ownership again before exec/copy rather than accepting an arbitrary container ID.
-        owner = self.call(['docker', 'inspect', '--format', '{{index .Config.Labels "com.docker.compose.project"}}', value]).decode('ascii').strip()
+        owner = admitted_call(['docker', 'inspect', '--format', '{{index .Config.Labels "com.docker.compose.project"}}', value]).decode('ascii').strip()
         require(owner == self.project)
         return value
 
@@ -1016,9 +1060,19 @@ class Runner:
                     seen.add(service);states.update(closed_dependency_states({service:state}))
             out['dependency_states']=states
         except Exception:out['dependency_states']={name:{'state':'unavailable'} for name in SSO_DEPENDENCIES}
+        if hasattr(self,'historical_started'):
+            # Prioritize these Historical presence facts inside the same end/budget.
+            for service in ('acceptance-edge','production-controller'):
+                status,_,_=TARGETED_LOG_FIELDS[service]
+                try:
+                    require(end-time.monotonic()>0)
+                    identity=self.cid(service,deadline=end)
+                    raw=self.call(['docker','logs','--tail','40',identity],timeout=budget(),combine_output=True)
+                    out.update(historical_failure_markers(service,raw))
+                except Exception:out[status]='unavailable'
         try:
             # cid rechecks exact Compose project ownership before reading this tail.
-            identity=self.cid('sso-service')
+            identity=self.cid('sso-service',deadline=end)
             raw=self.call(['docker','logs','--tail','80',identity],timeout=budget(),combine_output=True)
             out.update(provider_failure_markers(raw))
         except Exception:out['provider_log_status']='unavailable'
