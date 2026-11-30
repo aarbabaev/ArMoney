@@ -32,6 +32,41 @@ class PackagedCohortLifecycleTests(unittest.TestCase):
         run("print('VICTIM_ENROLLED');assert input()=='VICTIM_ACK';print('COMPLETE')",True)
         for script,packaged in (("print('COMPLETE')",True),("print('BASELINE_COMPLETE')",True),("print('VICTIM_ENROLLED');assert input()=='VICTIM_ACK';print('VICTIM_ENROLLED');print('COMPLETE')",True),("print('VICTIM_ENROLLED');print('COMPLETE')",False)):
             with self.assertRaises(Exception):run(script,packaged)
+    def test_actual_compose_config_removes_only_cohort_from_generated_migration_overlay(self):
+        spec=importlib.util.spec_from_file_location('phase_cohort_generator',ROOT/'sso-service/provider/rpc-acceptance/generate-fixture.py')
+        g=importlib.util.module_from_spec(spec);spec.loader.exec_module(g)
+        receipt={'version':1,'source_revision':'c'*40,'source_archive_sha256':'b'*64,'roles':{role:{'id':'sha256:'+'a'*64,'source_sha256':'b'*64} for role in g.BUILT}}
+        output=g.material(receipt,packaged_tls=True);manifest=g.strict(output['manifest.json'])
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            for name,body in output.items():(root/name).write_bytes(body)
+            base=root/'base.json';base.write_text(json.dumps({'services':{'production-controller':{'image':'python:synthetic-not-pulled','env_file':[str(root/'controller.env')]}}}))
+            runner=R.Runner.__new__(R.Runner);runner.directory=root;runner.data=manifest;runner.compose=['docker','compose','--file',str(base)]
+            runner.call=Mock(return_value=b'');runner.inject=Mock();runner.release=Mock();runner.ready=Mock()
+            with patch.object(R,'verify_source'),patch.object(R.os,'O_NOFOLLOW',getattr(os,'O_NOFOLLOW',0),create=True):runner.restart_phase('migration_delivery',('auth-backend','auth-secondary','production-controller'),R.time.monotonic()+30)
+            overlay=Path(runner.compose[-1]);phase=json.loads(overlay.read_bytes())
+            self.assertEqual(phase['services']['production-controller']['environment'],{'AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_ENABLED':None,'AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_TARGETS':None})
+            # Use generated files and the actual production overlay, restricting only
+            # the model to the controller for this no-Engine Compose merge proof.
+            phase['services']={'production-controller':phase['services']['production-controller']};overlay.write_text(json.dumps(phase))
+            env=dict(os.environ)
+            for key in ('AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_ENABLED','AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_TARGETS'):env.pop(key,None)
+            def config(files):
+                result=subprocess.run(['docker','compose',*[arg for file in files for arg in ('--file',str(file))],'config','--format','json'],capture_output=True,env=env,timeout=20)
+                self.assertEqual(0,result.returncode,'Compose config-only failed')
+                return json.loads(result.stdout)['services']['production-controller']['environment']
+            native=config([base]);merged=config([base,overlay])
+            keys={'AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_ENABLED','AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_TARGETS'}
+            self.assertTrue(keys<=set(native))
+            self.assertTrue(all(merged.get(key) is None for key in keys))
+            # Compose represents explicitly unset values as null in config JSON;
+            # null entries do not become container environment variables.
+            merged={key:value for key,value in merged.items() if value is not None}
+            expected=dict(native);expected.update(g.environment(output['controller-migration.env']))
+            for key in keys:expected.pop(key)
+            self.assertEqual(expected,merged)
+            self.assertTrue(all('config' not in call.args[0] for call in runner.call.call_args_list))
+
     def test_postbaseline_cannot_recreate_or_register_controller(self):
         source=Path(R.__file__).read_text().split('class PackagedAdapter:',1)[1]
         self.assertNotIn('def enroll_victim',source)

@@ -1268,8 +1268,13 @@ class Runner:
         self.call(self.compose+['rm','-f',*services],timeout=min(60,max(1,deadline-time.monotonic())))
         path=self.directory/('phase-'+name+'-'+secrets.token_hex(8)+'.json')
         descriptor=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+        overrides={service:{'env_file':[str(self.directory/self.data['environments'][role])]} for service,role in selections.items()}
+        if name=='migration_delivery' and 'packaged_victim' in self.data:
+            overrides['production-controller']['environment']={
+                'AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_ENABLED':None,
+                'AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_TARGETS':None}
         with os.fdopen(descriptor,'w') as stream:
-            json.dump({'services':{service:{'env_file':[str(self.directory/self.data['environments'][role])]} for service,role in selections.items()}},stream,separators=(',',':'))
+            json.dump({'services':overrides},stream,separators=(',',':'))
         self.compose.extend(['--file',str(path)])
         self.call(self.compose+['--profile','controller','up','--no-build','--no-deps','-d',*services],timeout=min(90,max(1,deadline-time.monotonic())))
         for service in services:
