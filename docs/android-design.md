@@ -53,17 +53,47 @@ respect the software keyboard; controls and text are not fixed to text heights.
 
 ## Verification and limits
 
+The standalone delivery increment starts from main `201fdef` and carries only
+the navigation-label, phone-guidance and synthetic visual-test changes from
+`566c5f8`, plus their documentation. It does not depend on the separate backend
+integration branch. Historical evidence below is retained as historical evidence;
+fresh delivery validation must identify its own source manifest and APK.
+
+On 2026-11-30 the standalone increment was rebuilt with the configured local
+HTTPS origin and the retained debug signing identity. Android `check`, lint and
+both APK assemblies passed; debug and release JVM suites each ran 31 tests.
+Lint reported zero errors, 14 warnings and one hint. A newly created disposable
+API36 emulator passed the four targeted visual/phone tests and captured 57 new
+screenshots, including the corrected profile guidance in all three theme/text
+variants. The fixture dismisses the keyboard and scrolls immediately before the
+local review action; it never activates Confirm and send. These fresh images
+replace reliance on the old screenshot matrix for this increment. Exact hashes,
+source manifest, initial failed attempts and successful receipts are delivery-PR
+evidence; post-merge installation and real TLS/browser acceptance remain separate.
+
+The fresh branch APK also launched normally on that disposable emulator, showed
+the configured bank origin, and opened the browser sign-in page after the
+verified local public CA was installed through Android's certificate UI. The
+observed authorization entry used the expected HTTPS origin, native client,
+callback, code response and S256 PKCE. No credentials were entered and no bank
+session, callback exchange or payment was exercised. Only closed boolean checks
+were retained for authorization parameters. Post-merge repetition remains due.
+
 The JVM contrast regression checks normal-text pairs against 4.5:1 in both themes,
 including action, accent, card, status, error and supporting text roles. This is
 numerical palette evidence, not a full accessibility audit. APK assembly, existing
 JVM financial/session regressions and Android lint are the automated checks.
 
-No emulator, device instrumentation, screenshots, browser sign-in or TalkBack
-validation was run for this change. Owner authorization is required to start an
-emulator. Visual acceptance remains unverified on small devices, large font
-settings, landscape, keyboard transitions and real light/dark system bars. There
-is no host Compose screenshot-rendering harness in this module; no mockup is
-presented as a rendered application screenshot.
+The original PR #42 increment ran no emulator, device instrumentation, screenshots,
+browser sign-in or TalkBack validation. On 2026-10-31 the owner authorized API36
+emulator validation: the actual composables were captured in 57 explicitly
+synthetic UI fixtures across light/dark and 1.5x dark text, with final corrected
+profile captures recorded separately. See [Android contract](android-contract.md)
+and the delivery PR for exact source/APK evidence. This matrix checks navigation,
+scrolling and review/cancel layouts without loading a user session or submitting
+financial commands. Small devices, landscape, real browser sign-in, TalkBack,
+physical devices and production light/dark system-bar contrast remain separate
+acceptance; no mockup is presented as a rendered application screenshot.
 
 No HTTP, financial, identity, storage, recovery, schema or backend runtime contract
 changes. `MainActivity.kt` consumes the existing model and callbacks. Architecture

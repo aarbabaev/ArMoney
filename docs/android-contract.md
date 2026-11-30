@@ -56,6 +56,40 @@ tests exercise both OIDC clients, retaining their SSO contracts while native iOS
 development and CI are paused by owner instruction (see ADR 0016). Physical-device
 and LAN certificate/browser validation are separate evidence.
 
+On 2026-10-31 the owner explicitly authorized API36 emulator validation for #27.
+This paragraph records historical evidence, not validation of a later delivery
+revision. The standalone increment from main `201fdef` requires its own source,
+APK and test receipts; it carries no separate backend integration changes.
+The configured debug APK was installed while preserving existing app data. The
+design fixture renders the actual composables with separate temporary storage
+and a visible synthetic-data banner: 57 screenshots cover light/dark themes and
+1.5x dark text, all tabs, review/cancel, pending, empty, loading and error states.
+It submits no payment or other network command and does not load the existing
+user session. Four emulator tests, 31 JVM tests, assembly and lint passed (zero
+lint errors). Large-text navigation uses one-line ellipsis while retaining full
+semantic labels and at least 48dp targets. These are UI fixture and installation
+results; live Android authentication/TLS, system-bar contrast, TalkBack and
+physical-device acceptance are not established by this matrix. Exact source/APK
+hashes and independent visual assessment belong in the delivery PR evidence.
+
+Fresh standalone validation on 2026-11-30 used a newly created disposable API36
+emulator without existing account data. Android `check`, lint and APK assemblies
+passed, with 31 debug and 31 release JVM tests, zero lint errors, 14 warnings and
+one hint. Four targeted visual/phone tests passed in 38.428 seconds and produced
+57 new synthetic screenshots with the final profile wording. An initial
+keyboard-dependent fixture failure was retained and fixed by closing the IME
+and scrolling before local review; no financial assertion was removed. The
+delivery PR records the configured APK, signing certificate and source hashes.
+This is branch-source evidence; final merged-source custody and post-merge
+installation remain separate gates.
+
+The same fresh branch APK launched normally and opened the configured HTTPS
+browser sign-in page on that emulator using the independently identified local
+public CA installed through Android's standard UI. Authorization-entry checks
+confirmed the native client/callback, code response and S256 PKCE without
+retaining the authorization URL or parameter values. No credentials, completed
+login, callback exchange, bank session or financial request were tested.
+
 Currency policy: AED only for new wallets and transfers, with amounts in integer
 fils (100 fils = 1 AED). There is no currency selector or FX. Existing encrypted
 uncertain commands retain their original currency, key and payload; the client
