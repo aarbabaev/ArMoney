@@ -2,6 +2,7 @@
 import copy
 import importlib.util
 import io
+import json
 from pathlib import Path
 import unittest
 from types import SimpleNamespace
@@ -29,6 +30,48 @@ class Guards(unittest.TestCase):
                              'status': 'initialized_quarantined'}, setup_complete_redis_minute=1)
         self.env = dict(CI='true', ARMONEY_DISPOSABLE_CI='true',
                         ARMONEY_REPLICA_ACCEPTANCE_ISOLATED='true', DOCKER_HOST=runner.HOST)
+
+    def helper_inventory_fixture(self,helper):
+        project=self.marker['project'];target='app-gateway' if helper=='fault-gateway' else 'ai-assistant-service';helper_id='1'*64;target_id='2'*64;helper_image='sha256:'+'3'*64;target_image='sha256:'+'4'*64
+        run=runner.Run.__new__(runner.Run);run.marker={'daemon_id':'owned','project':project,'source_revision':'b'*40,'images':{helper:helper_image,target:target_image},'resources':{'containers':{helper:helper_id,target:target_id},'networks':{},'volumes':{}}};run.source_images=set();run.archive_sha256=None
+        def row(role,identity,image):return {'Id':identity,'Image':image,'Config':{'Labels':{'com.docker.compose.project':project,'com.docker.compose.service':role},'User':'0:0','Entrypoint':['/bin/sh'],'Cmd':['-ec','exec sleep 2100']},'HostConfig':{'NetworkMode':project+'_bank','ReadonlyRootfs':True,'CapDrop':['ALL']},'NetworkSettings':{'Networks':{}},'Mounts':[]}
+        rows={helper_id:row(helper,helper_id,helper_image),target_id:row(target,target_id,target_image)};host=rows[helper_id]['HostConfig'];host.update(NetworkMode='container:'+target_id,CapAdd=['CAP_NET_ADMIN'],Tmpfs={'/var/lib/docker':'rw,noexec,nosuid,size=1048576'})
+        rows[helper_id]['Mounts']=[{'Type':'tmpfs','Destination':'/var/lib/docker','RW':True}]
+        def docker(*args,**kwargs):
+            if args[0]=='info':return 'owned'
+            if args[0]=='ps':return helper_id+' '+target_id
+            if args[0]=='inspect':return json.dumps([rows[args[1]]])
+            if args[:2]==('image','inspect'):
+                return json.dumps([{'Config':{'Labels':{'io.armoney.replica.source-revision':'b'*40,'io.armoney.replica.source-archive-sha256':'c'*64}},'RepoDigests':['docker@sha256:3f3c01aaaebf7cce837356b688b7c059a4749f10bd7660dec7c58fc454a283f0']}])
+            raise AssertionError('Unexpected synthetic Engine operation')
+        run.docker=docker
+        return run,rows,helper_id,target_id
+
+    def test_actual_inventory_admits_only_both_single_net_admin_spellings_for_helper_roles(self):
+        for helper in ('fault-gateway','fault-assistant'):
+            run,rows,identity,target=self.helper_inventory_fixture(helper)
+            for caps in (['NET_ADMIN'],['CAP_NET_ADMIN']):rows[identity]['HostConfig']['CapAdd']=caps;run.inventory()
+            for caps in (None,[],['CAP_SYS_ADMIN'],['net_admin'],['NET_ADMIN','CAP_NET_ADMIN'],['CAP_NET_ADMIN','CAP_NET_ADMIN'],['CAP_CAP_NET_ADMIN'],'CAP_NET_ADMIN'):
+                rows[identity]['HostConfig']['CapAdd']=caps
+                with self.assertRaises(runner.Failed):run.inventory()
+            rows[identity]['HostConfig']['CapAdd']=['CAP_NET_ADMIN']
+            for field,value in (('CapDrop',['ALL','ALL']),('Privileged',True),('ReadonlyRootfs',False),('NetworkMode','host'),('Binds',['/host:/host'])):
+                saved=copy.deepcopy(rows[identity]);rows[identity]['HostConfig'][field]=value
+                with self.assertRaises(runner.Failed):run.inventory()
+                rows[identity]=saved
+            rows[target]['HostConfig']['CapAdd']=['CAP_NET_ADMIN']
+            with self.assertRaises(runner.Failed):run.inventory()
+
+    def test_actual_inventory_failure_metadata_survives_later_phase_and_excludes_private_values(self):
+        run,rows,identity,target=self.helper_inventory_fixture('fault-assistant');rows[identity]['HostConfig']['CapAdd']=['PRIVATE_CANARY'];runner.qa_checkpoint('INVENTORY')
+        try:
+            try:run.inventory()
+            finally:runner.qa_checkpoint('FINAL_INVENTORY')
+        except runner.Failed as error:value=runner.failure_metadata(error)
+        else:self.fail('Expected real guard failure')
+        self.assertEqual(value['phase'],'INVENTORY');self.assertEqual(value['service'],'fault-assistant');self.assertTrue(value['trace']);self.assertLessEqual(len(value['trace']),6);self.assertIn('inventory',[f['function']for f in value['trace']]);self.assertNotIn('PRIVATE_',json.dumps(value));self.assertNotIn(str(SOURCE.parent),json.dumps(value))
+        for change in ({'raw':'PRIVATE_CANARY'},{'phase':'PRIVATE_CANARY'},{'service':[]},{'trace':[{'function':'inventory','line':True}]},{'trace':[{'function':'inventory','line':1,'path':'PRIVATE_CANARY'}]},{'trace':[{'function':'inventory','line':1}]*7}):
+            self.assertIsNone(runner.validated_failure_metadata({**value,**change}))
 
     def test_accepts_closed_synthetic_marker_without_docker(self):
         runner.marker_contract(self.marker, self.env)

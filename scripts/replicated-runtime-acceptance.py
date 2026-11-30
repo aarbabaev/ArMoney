@@ -21,6 +21,7 @@ import socket
 import ssl
 import subprocess
 import time
+import threading
 import urllib.error
 import urllib.request
 import uuid
@@ -38,6 +39,35 @@ DATABASES = {'auth-service': 'auth-db', 'auth-b': 'auth-db', 'user-service': 'us
 CASES = ('financial-failover', 'replica-eligibility', 'shared-auth-quota',
          'assistant-owner-quota', 'redis-owner-capacity', 'redis-uncertainty',
          'drain-and-origin', 'purpose-isolation')
+
+
+QA_PHASES=frozenset(('SOURCE','INVENTORY','MANAGED_AUTHORITY','PURPOSE','ELIGIBILITY','FINANCIAL','AUTH_QUOTA','ASSISTANT_QUOTA','DRAIN_ORIGIN','REDIS_FAULTS','REDIS_CAPACITY','FINAL_INVENTORY','OTHER'))
+QA_SERVICES=frozenset((*PRIMARY,*SECONDARY,'edge','sso-service','redis-quota','auth-db','user-db','wallet-db','ledger-db','payment-db','sso-db','assistant-db','fault-gateway','fault-assistant','replica-proof-probe','sso-auth-peer','production-controller','sms-sandbox','rpc-probe','provider-email-receiver','OTHER'))
+QA_FUNCTIONS=frozenset(('main','need','inventory','sql','http','command','docker','sessions','financial','eligibility','public_quotas','quota','capacity','snapshots','drain_origin','redis_faults','fault_config','rule','address','wait','reads','no_starts','owning_database_contract','private_file','load','marker_contract','full_complete','scoped_complete','canonical','managed_edge_origins','edge_closure'))
+QA_EXCEPTIONS=frozenset(('Failed','QuotaRejected','ValueError','TypeError','KeyError','OSError','TimeoutExpired','CalledProcessError','JSONDecodeError','KeyboardInterrupt','AssertionError','OTHER'))
+_QA_CONTEXT=threading.local()
+def qa_checkpoint(phase):
+    _QA_CONTEXT.phase=phase if phase in QA_PHASES else 'OTHER';_QA_CONTEXT.service='OTHER'
+def qa_service(service):_QA_CONTEXT.service=service if service in QA_SERVICES else 'OTHER'
+def validated_failure_metadata(value):
+    if type(value) is not dict or set(value)!={'phase','service','exception_type','trace'}:return None
+    for key,allowed in (('phase',QA_PHASES),('service',QA_SERVICES),('exception_type',QA_EXCEPTIONS)):
+        if type(value[key]) is not str or value[key] not in allowed:return None
+    if type(value['trace']) is not list or len(value['trace'])>6:return None
+    for frame in value['trace']:
+        if type(frame) is not dict or set(frame)!={'function','line'}:return None
+        if type(frame['function']) is not str or frame['function'] not in QA_FUNCTIONS or type(frame['line']) is not int or not 0<frame['line']<=100000:return None
+    return {'phase':value['phase'],'service':value['service'],'exception_type':value['exception_type'],'trace':[dict(f) for f in value['trace']]}
+def failure_metadata(error):
+    context=getattr(error,'qa_context',None)
+    if type(context) is not dict or set(context)!={'phase','service'}:context={'phase':getattr(_QA_CONTEXT,'phase','OTHER'),'service':'OTHER'}
+    phase=context.get('phase');service=context.get('service');frames=[];tb=error.__traceback__
+    while tb is not None:
+        code=tb.tb_frame.f_code
+        if code.co_filename==__file__ and code.co_name in QA_FUNCTIONS and 0<tb.tb_lineno<=100000:frames.append({'function':code.co_name,'line':tb.tb_lineno})
+        tb=tb.tb_next
+    value={'phase':phase if type(phase) is str and phase in QA_PHASES else 'OTHER','service':service if type(service) is str and service in QA_SERVICES else 'OTHER','exception_type':type(error).__name__ if type(error).__name__ in QA_EXCEPTIONS else 'OTHER','trace':frames[-6:]}
+    return validated_failure_metadata(value)
 
 
 class Failed(Exception):
@@ -107,7 +137,9 @@ class EdgeConnection(http.client.HTTPSConnection):
 
 def need(value):
     if not value:
-        raise Failed('Replica acceptance assertion failed; private diagnostics withheld')
+        error=Failed('Replica acceptance assertion failed; private diagnostics withheld')
+        error.qa_context={'phase':getattr(_QA_CONTEXT,'phase','OTHER'),'service':getattr(_QA_CONTEXT,'service','OTHER')}
+        raise error
 
 
 def canonical(value):
@@ -285,6 +317,7 @@ class Run:
         ids = self.docker('ps', '-aq', '--filter', 'label=com.docker.compose.project=' + self.marker['project']).split()
         need(set(ids) == set(self.marker['resources']['containers'].values()))
         for service, identity in self.marker['resources']['containers'].items():
+            qa_service(service)
             row = json.loads(self.docker('inspect', identity))[0]
             need(row['Id'] == identity and row['Image'] == self.marker['images'][service])
             if service in set(PRIMARY + SECONDARY + ('sso-service', 'replica-proof-probe','sso-auth-peer','production-controller','sms-sandbox','rpc-probe')) and row['Image'] not in self.source_images:
@@ -308,7 +341,7 @@ class Run:
             if service in ('fault-gateway', 'fault-assistant'):
                 target = 'app-gateway' if service == 'fault-gateway' else 'ai-assistant-service'
                 need(row['HostConfig']['NetworkMode'] == 'container:' + self.marker['resources']['containers'][target])
-                need(row['HostConfig'].get('CapAdd') == ['NET_ADMIN'] and row['HostConfig'].get('CapDrop') == ['ALL'])
+                need(row['HostConfig'].get('CapAdd') in (['NET_ADMIN'],['CAP_NET_ADMIN']) and row['HostConfig'].get('CapDrop') == ['ALL'])
                 need(row['HostConfig'].get('ReadonlyRootfs') is True and not row['HostConfig'].get('Binds'))
                 need(row['Config'].get('User') in ('0', '0:0'))
                 need(set(row['HostConfig'].get('Tmpfs', {})) == {'/var/lib/docker'})
@@ -342,6 +375,7 @@ class Run:
                         need(configured[0].get('read_only') is True)
                 else:
                     need(mount['Type'] == 'tmpfs')
+        qa_service('OTHER')
         for name, expected in self.marker['resources']['networks'].items():
             row = json.loads(self.docker('network', 'inspect', name))[0]
             network_project = self.marker['project'] if name.startswith(self.marker['project'] + '_') else name.removesuffix('_kafka')
@@ -1053,11 +1087,14 @@ def main():
     if args.phase!='full':need(marker['capabilities']['managed_sso'] is False)
     run = Run(marker, load(args.model), load(args.sessions), None if args.metrics is None else load(args.metrics),
               None if args.edge is None else load(args.edge))
+    qa_checkpoint('SOURCE')
     try:
         need(run.command(['git', 'rev-parse', 'HEAD']).strip() == marker['source_revision'])
         need(not run.command(['git', 'status', '--porcelain', '--untracked-files=all']).strip())
+        qa_checkpoint('INVENTORY')
         run.inventory()
         if args.phase=='full':
+            qa_checkpoint('MANAGED_AUTHORITY')
             spec=importlib.util.spec_from_file_location('replica_managed_witness',ROOT/'scripts/replica-managed-witness.py')
             managed=importlib.util.module_from_spec(spec);spec.loader.exec_module(managed)
             deadline=time.monotonic()+1200
@@ -1066,33 +1103,41 @@ def main():
             run.sessions()
             result['managed_edge_origin_witnesses']=run.managed_edge_origins()
             # Real historical purpose records expire normally; test them first.
+            qa_checkpoint('PURPOSE')
             result['purpose_witnesses']=managed.purpose_isolation(run,live,deadline)
             result['cases']['purpose-isolation']='PASS'
             result['managed_sso_verified']=True
         passed='PASS' if args.phase=='full' else 'PASS_SCOPED'
         if args.phase in ('eligibility', 'legacy-complete', 'full'):
+            qa_checkpoint('ELIGIBILITY')
             result['eligibility_witnesses'] = run.eligibility()
             result['cases']['replica-eligibility'] = passed
         if args.phase in ('financial', 'legacy-complete', 'full'):
+            qa_checkpoint('FINANCIAL')
             result['edge_closure_witnesses'] = run.edge_closure()
+            qa_checkpoint('FINANCIAL')
             result['financial_witnesses'] = run.financial()
             result['cases']['financial-failover'] = passed
         if args.phase in ('public-quota', 'legacy-complete', 'full'):
+            qa_checkpoint('AUTH_QUOTA')
             need(args.quota is not None)
             auth, assistant = run.public_quotas(load(args.quota))
             result['auth_quota_witnesses'], result['assistant_quota_witnesses'] = auth, assistant
             result['cases']['shared-auth-quota'] = passed
             result['cases']['assistant-owner-quota'] = passed
         if args.phase in ('drain-origin', 'legacy-complete', 'full'):
+            qa_checkpoint('DRAIN_ORIGIN')
             need(args.quota is not None and args.faults is not None)
             result['drain_origin_witnesses'] = run.drain_origin(load(args.faults), load(args.quota))
             result['cases']['drain-and-origin'] = passed
         if args.phase in ('redis-faults', 'legacy-complete', 'full'):
             need(args.quota is not None and args.faults is not None)
+            qa_checkpoint('REDIS_FAULTS')
             result['redis_fault_witnesses'] = run.redis_faults(load(args.faults), load(args.quota))
             result['cases']['redis-uncertainty'] = passed
         if args.phase in ('redis-capacity', 'legacy-complete', 'full'):
             need(args.quota is not None)
+            qa_checkpoint('REDIS_CAPACITY')
             result['capacity_witnesses'] = run.capacity(load(args.quota))
             result['cases']['redis-owner-capacity'] = passed
         # Managed purpose isolation remains separate from every available scoped case.
@@ -1109,14 +1154,16 @@ def main():
         result['source_archive_sha256'] = run.archive_sha256
         if args.phase == 'full':
             need(full_complete(marker,result))
+            qa_checkpoint('FINAL_INVENTORY')
             run.inventory()
             result.update(verified=True,full_verified=True,scope='same_topology_managed_replicas_all_eight_runtime_cases')
         if args.phase in ('legacy-complete', 'financial'):
             need(scoped_complete(args.phase, result['cases']))
             result['scoped_verified'] = True
             result['legacy_scope_verified'] = args.phase == 'legacy-complete'
-    except KeyboardInterrupt:
-        result['cancelled'] = True
+    except (Exception, KeyboardInterrupt) as error:
+        if isinstance(error,KeyboardInterrupt):result['cancelled'] = True
+        result['failure_metadata']=failure_metadata(error)
         raise
     finally:
         fd = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

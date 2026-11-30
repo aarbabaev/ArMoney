@@ -136,7 +136,7 @@ def private_failure(error):
     if globals().get('private_render_reason') is not None:result['reason']=private_render_reason
     return result
 
-RUNTIME_STEPS=('MANAGED_READINESS','COMPOSE','CONTAINER_IDENTITY','RESOURCE_IDENTITY','ROW_IMAGE','ROW_CAPABILITIES','ROW_NETWORK','ROW_ALIASES','ROW_USER','ROW_ENVIRONMENT','ROW_COMMAND','ROW_MOUNTS','ROW_BINDS','ROW_TMPFS','RESOURCE_GRAPH','FIXTURE_IMAGE_VOLUMES','TOOL_ADMIT','TOOL_START','TOOL_EXIT','CLEANUP_INVENTORY','CLEANUP_CONTAINERS','CLEANUP_RESOURCES')
+RUNTIME_STEPS=('PROBE_EXIT','MANAGED_READINESS','COMPOSE','CONTAINER_IDENTITY','RESOURCE_IDENTITY','ROW_IMAGE','ROW_CAPABILITIES','ROW_NETWORK','ROW_ALIASES','ROW_USER','ROW_ENVIRONMENT','ROW_COMMAND','ROW_MOUNTS','ROW_BINDS','ROW_TMPFS','RESOURCE_GRAPH','FIXTURE_IMAGE_VOLUMES','TOOL_ADMIT','TOOL_START','TOOL_EXIT','CLEANUP_INVENTORY','CLEANUP_CONTAINERS','CLEANUP_RESOURCES')
 MANAGED_SUBPHASES=('historical','provision','sso_ready','controller_ready','managed_sender','probe','enroll_sender','managed_recipient','enroll_recipient','migration_delivery','migration','seal')
 managed_readiness_role=None
 managed_subphase=None
@@ -167,6 +167,8 @@ def runtime_failure(error):
             'operation':operation if operation in ('PYTHON','GIT','BASH','DOCKER','SOURCE_GUARD','OTHER') else 'OTHER',
             'exit_code':exit_code if type(exit_code) is int and -2147483648<=exit_code<=2147483647 else None,
             'trace':frames[-8:]}
+    probe_code=getattr(error,'proof_probe_exit_code',None)
+    if type(probe_code) is int and -2**31<=probe_code<2**31:result['probe_exit_code']=probe_code
     if managed_subphase in MANAGED_SUBPHASES:result['managed_subphase']=managed_subphase
     if managed_readiness_role in ('auth-service','auth-b','production-controller','sso-service','sms-sandbox'):result['managed_readiness_role']=managed_readiness_role
     state=getattr(error,'proof_readiness_state',None)
@@ -1228,8 +1230,16 @@ def quota_marker_bootstrap(boot):
     return result
 
 
+def validate_optional_qa_failure(value):
+    need(type(value) is dict)
+    if 'failure_metadata' in value:
+        QA=module(ROOT/'scripts/replicated-runtime-acceptance.py','replica_qa_failure_contract')
+        need(QA.validated_failure_metadata(value['failure_metadata']) is not None)
+
+
 def acceptance_receipt(value,mode,revision,archive_sha):
     need(mode in ('full','available','financial') and type(value) is dict)
+    validate_optional_qa_failure(value);need('failure_metadata' not in value)
     need(value.get('schema_version')==1 and type(value['schema_version']) is int and value.get('mode')==mode)
     need(value.get('source_revision')==revision and value.get('source_archive_sha256')==archive_sha and value.get('cancelled') is False)
     need(value.get('whole_issue_34_verified') is False)
@@ -1257,9 +1267,12 @@ def wait_probe_exit(runtime,timeout=1800):
         need(labels.get('com.docker.compose.project')==runtime.project and labels.get('com.docker.compose.service')=='replica-proof-probe' and labels.get(LABEL)==runtime.nonce)
         runtime.admit_row(row,runtime.model['services']['replica-proof-probe'])
         state=row['State']
+        runtime_checkpoint('PROBE_EXIT','replica-proof-probe')
         if not state['Running']:
             runtime.probe_exit_code=state.get('ExitCode')
-            need(type(state.get('ExitCode')) is int and state['ExitCode']==0)
+            try:need(type(state.get('ExitCode')) is int and state['ExitCode']==0)
+            except RuntimeError as error:
+                error.proof_probe_exit_code=state.get('ExitCode');raise
             return
         need(time.monotonic()<deadline);time.sleep(2)
 
@@ -1425,7 +1438,8 @@ def main():
         runtime.dc('start','replica-proof-probe')
         wait_probe_exit(runtime)
         need(qa_path.is_file() and not qa_path.is_symlink())
-        report['qa']=json.loads(qa_path.read_text())
+        evidence=json.loads(qa_path.read_text());validate_optional_qa_failure(evidence)
+        report['qa']=evidence
         report.update(acceptance_receipt(report['qa'],mode,revision,report['source_archive_sha256']))
     except (Exception,KeyboardInterrupt) as error:
         report.update(result='failed',verified=False,full_verified=False,scoped_verified=False,legacy_scope_verified=False)
@@ -1438,6 +1452,7 @@ def main():
             try:
                 need(qa_path.is_file() and not qa_path.is_symlink() and qa_path.stat().st_size<=262144)
                 evidence=json.loads(qa_path.read_text());need(type(evidence) is dict and evidence.get('source_revision')==revision)
+                validate_optional_qa_failure(evidence)
                 report['qa']=evidence
             except (Exception,KeyboardInterrupt):pass
         report['probe_exit_code']=getattr(runtime,'probe_exit_code',None)

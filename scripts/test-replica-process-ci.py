@@ -18,6 +18,23 @@ spec=importlib.util.spec_from_file_location('replica_builder',ROOT/'scripts/prep
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 
 class ReplicaBuilder(unittest.TestCase):
+    def test_optional_qa_failure_metadata_is_closed_and_cannot_be_promoted_to_success(self):
+        value={'phase':'INVENTORY','service':'fault-assistant','exception_type':'Failed','trace':[{'function':'inventory','line':311}]}
+        m.validate_optional_qa_failure({'failure_metadata':value})
+        for changed in (dict(value,raw='PRIVATE_CANARY'),dict(value,trace=[{'function':'inventory','line':True}]),dict(value,service='PRIVATE_CANARY'),None):
+            with self.assertRaises(RuntimeError):m.validate_optional_qa_failure({'failure_metadata':changed})
+        with self.assertRaises(RuntimeError):m.acceptance_receipt({'failure_metadata':value},'full','a'*40,'b'*64)
+
+    def test_probe_exit_failure_checkpoint_overrides_successful_tmpfs_admission(self):
+        identity='a'*64;project='armoney-replicated-test-'+'b'*32
+        runtime=SimpleNamespace(ids={'replica-proof-probe':identity},project=project,nonce='b'*32,model={'services':{'replica-proof-probe':{}}},admit_row=lambda row,spec:m.runtime_checkpoint('ROW_TMPFS','replica-proof-probe'))
+        row={'Id':identity,'Name':'/'+project+'-replica-proof-probe-1','Config':{'Labels':{'com.docker.compose.project':project,'com.docker.compose.service':'replica-proof-probe',m.LABEL:'b'*32}},'State':{'Running':False,'ExitCode':1}}
+        with patch.object(m,'docker',return_value=json.dumps([row]),create=True):
+            try:m.wait_probe_exit(runtime)
+            except RuntimeError as error:value=m.runtime_failure(error)
+            else:self.fail('Nonzero actual probe must fail')
+        self.assertEqual(value['step'],'PROBE_EXIT');self.assertEqual(value['service'],'replica-proof-probe');self.assertEqual(value['probe_exit_code'],1);self.assertEqual(runtime.probe_exit_code,1)
+
     def sso_readmission_runtime(self,transport='grpc'):
         return SimpleNamespace(model={'services':{'sso-service':{'environment':{'INTERNAL_RPC_TRANSPORT':transport}}}})
     def test_retained_channel_gate_uses_original_remaining_deadline_fixed_private_route_and_no_default_mode_work(self):
@@ -123,7 +140,7 @@ class ReplicaBuilder(unittest.TestCase):
         marker['images']={role:'sha256:'+'f'*64 for role in qa.REQUIRED}
         env={'DOCKER_HOST':qa.HOST,'CI':'true','ARMONEY_DISPOSABLE_CI':'true','ARMONEY_REPLICA_ACCEPTANCE_ISOLATED':'true'}
         qa.marker_contract(marker,env);self.assertIs(type(marker['quota_bootstrap']['not_before_us']),int);self.assertIs(type(boot['not_before_us']),str)
-        for value in (True,1,'0','01','+1',' 1','1\n','١','4102444800000000','9999999999999999'):
+        for value in (True,1,'0','01','+1',' 1','1\n','Ù¡','4102444800000000','9999999999999999'):
             with self.assertRaises(RuntimeError):m.quota_marker_bootstrap(dict(boot,not_before_us=value))
 
     def test_initial_migration503_provenance_exact_optional_parent_contract(self):
