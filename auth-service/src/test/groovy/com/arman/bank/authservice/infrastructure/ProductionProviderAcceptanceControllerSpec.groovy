@@ -14,7 +14,8 @@ class ProductionProviderAcceptanceControllerSpec extends Specification {
         when:
         for(int i=0;i<64;i++){def response=post('capabilities',[:]);if(response.statusCode()==429){limited=response;break}}
         def read=post('read_delivery',[username:USER,purpose:'REGISTRATION_EMAIL'])
-        then:limited!=null;limited.body()=='';read.statusCode()==429;read.body()=='';calls.get()==0
+        boolean noBodies=limited!=null&&limited.body()==''&&read.body()==''
+        then:limited!=null;noBodies;read.statusCode()==429;calls.get()==0
     }
     def 'native read failure diagnostics are scoped authenticated closed and retain actual HTTP status'(){
         given:
@@ -33,11 +34,14 @@ class ProductionProviderAcceptanceControllerSpec extends Specification {
         when:def denied=post('read_delivery',[username:USER,purpose:'REGISTRATION_EMAIL'],'wrong')
         def outsider=post('read_delivery',[username:'+971541234567',purpose:'REGISTRATION_EMAIL'])
         def invalid=post('read_delivery',[username:USER,purpose:'OTHER'])
-        then:denied.statusCode()==401;denied.body()=='';outsider.statusCode()==400;outsider.body()=='';invalid.statusCode()==400;invalid.body()=='';calls.get()==0
+        boolean noRejectedBodies=denied.body()==''&&outsider.body()==''&&invalid.body()==''
+        then:denied.statusCode()==401;outsider.statusCode()==400;invalid.statusCode()==400;noRejectedBodies;calls.get()==0
         when:def actual=post('read_delivery',[username:USER,purpose:'REGISTRATION_EMAIL'])
-        then:actual.statusCode()==503;new JsonSlurper().parseText(actual.body())==[diagnostic:'NATIVE_DELIVERY_READ_V2',read_stage:'DB_ACCEPTANCE',failure_kind:'SQL_OR_UNAVAILABLE',worker_state:'NOT_CLAIMED',smtp_health:'HEALTHY'];calls.get()==1
+        boolean diagnosticMatches=new JsonSlurper().parseText(actual.body())==[diagnostic:'NATIVE_DELIVERY_READ_V3',read_stage:'DB_ACCEPTANCE',failure_kind:'SQL_OR_UNAVAILABLE',worker_state:'NOT_CLAIMED',smtp_health:'HEALTHY',read_purpose:'REGISTRATION_EMAIL',challenge_state:'UNOBSERVED',outbox_state:'UNOBSERVED',attempt_bucket:'UNOBSERVED']
+        then:actual.statusCode()==503;diagnosticMatches;calls.get()==1
         when:def other=post('outcomes',[username:USER])
-        then:other.statusCode()==503;other.body()=='';!actual.body().contains('PRIVATE_SQL_CANARY')
+        boolean noPrivateBody=other.body()==''&&!actual.body().contains('PRIVATE_SQL_CANARY')
+        then:other.statusCode()==503;noPrivateBody
     }
     def 'native read timeout freezes same request stage before cancelling original four second future'(){
         given:controller.close();def cancelled=new CountDownLatch(1)
@@ -53,7 +57,8 @@ class ProductionProviderAcceptanceControllerSpec extends Specification {
             void restorePolicy(ProductionProviderAcceptanceController.Deadline d){}
         });controller.start('127.0.0.1',0)
         when:long before=System.nanoTime();def actual=post('read_delivery',[username:USER,purpose:'REGISTRATION_PHONE']);long elapsed=System.nanoTime()-before
-        then:actual.statusCode()==503;new JsonSlurper().parseText(actual.body())==[diagnostic:'NATIVE_DELIVERY_READ_V2',read_stage:'FENCE',failure_kind:'DEADLINE',worker_state:'NOT_CLAIMED',smtp_health:'HEALTHY']
+        boolean diagnosticMatches=new JsonSlurper().parseText(actual.body())==[diagnostic:'NATIVE_DELIVERY_READ_V3',read_stage:'FENCE',failure_kind:'DEADLINE',worker_state:'NOT_CLAIMED',smtp_health:'HEALTHY',read_purpose:'REGISTRATION_PHONE',challenge_state:'UNOBSERVED',outbox_state:'UNOBSERVED',attempt_bucket:'UNOBSERVED']
+        then:actual.statusCode()==503;diagnosticMatches
         elapsed<TimeUnit.SECONDS.toNanos(6);cancelled.await(1,TimeUnit.SECONDS)
     }
     def 'historical namespace authenticates before bind and returns only six closed counts'(){

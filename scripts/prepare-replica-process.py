@@ -811,8 +811,15 @@ def valid_native_delivery_diagnostic(value):
     version=value.get('diagnostic')
     if version=='NATIVE_DELIVERY_READ_V1':
         if set(value)!=base:return False
-    elif version=='NATIVE_DELIVERY_READ_V2':
-        if set(value)!=base|{'worker_state','smtp_health'}:return False
+    elif version in ('NATIVE_DELIVERY_READ_V2','NATIVE_DELIVERY_READ_V3'):
+        extra={'read_purpose','challenge_state','outbox_state','attempt_bucket'} if version=='NATIVE_DELIVERY_READ_V3' else set()
+        if set(value)!=base|{'worker_state','smtp_health'}|extra:return False
+        if version=='NATIVE_DELIVERY_READ_V3':
+            fields={'read_purpose':('REGISTRATION_EMAIL','REGISTRATION_PHONE'),
+                'challenge_state':('UNOBSERVED','ENROLLMENT_MISSING','NONE','PENDING_DELIVERY','OPEN','CONSUMED','SUPERSEDED','LOCKED','DELIVERY_FAILED','EXPIRED','UNKNOWN'),
+                'outbox_state':('UNOBSERVED','NONE','PENDING','LEASED','RETRY_WAIT','ACCEPTED','FAILED','EXPIRED','UNKNOWN'),
+                'attempt_bucket':('UNOBSERVED','NONE','ZERO','NONZERO','UNKNOWN')}
+            if any(type(value[key]) is not str or value[key] not in allowed for key,allowed in fields.items()):return False
         if type(value['worker_state']) is not str or value['worker_state'] not in ('NOT_CLAIMED','CLAIMED','VALIDATED','TRANSPORT_REJECTED','TRANSPORT_ACK','RECEIVE_REJECTED','CAPTURED','FINISH_REJECTED','ACCEPTED','BLOCKED'):return False
         if type(value['smtp_health']) is not str or value['smtp_health'] not in ('HEALTHY','FAILED_BEFORE_ACK','FAILED_AFTER_ACK','CLOSED'):return False
     else:return False
@@ -820,11 +827,19 @@ def valid_native_delivery_diagnostic(value):
         and type(value['failure_kind']) is str and value['failure_kind'] in ('DEADLINE','INTERRUPTED','SQL_OR_UNAVAILABLE','OTHER'))
 
 
+def diagnostic_pairs(items):
+    result={}
+    for key,value in items:
+        if key in result:raise ValueError('Duplicate diagnostic field')
+        result[key]=value
+    return result
+
+
 def managed_failure_metadata(stderr):
     if type(stderr) is not str or len(stderr)>8192:return None
     lines=stderr.splitlines()
     if len(lines)!=2 or lines[1]!='Managed replica preparation non-PASS; private diagnostics withheld':return None
-    try:value=json.loads(lines[0])
+    try:value=json.loads(lines[0],object_pairs_hook=diagnostic_pairs)
     except (ValueError,TypeError):return None
     if type(value) is not dict or set(value)!={'managed_failure'}:return None
     value=value['managed_failure']

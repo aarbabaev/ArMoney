@@ -16,6 +16,26 @@ spec.loader.exec_module(W)
 
 
 class Witness(unittest.TestCase):
+    def test_v3_is_request_local_purpose_bound_and_keeps_original503(self):
+        core,_=W.drivers()
+        value={'diagnostic':'NATIVE_DELIVERY_READ_V3','read_stage':'CAPTURE','failure_kind':'DEADLINE','worker_state':'CAPTURED','smtp_health':'HEALTHY','read_purpose':'REGISTRATION_PHONE','challenge_state':'OPEN','outbox_state':'ACCEPTED','attempt_bucket':'NONZERO'}
+        self.assertIsNotNone(W.native_delivery_diagnostic(core,json.dumps(dict(value,challenge_state='LOCKED')).encode()))
+        self.assertIsNone(W.native_delivery_diagnostic(core,json.dumps(dict(value,challenge_state='LOCKED_UNKNOWN')).encode()))
+        for purpose in ('REGISTRATION_PHONE','REGISTRATION_EMAIL',None,True,'PRIVATE_CANARY'):
+            wire,opener=self.native_wire(core,json.dumps(value).encode())
+            with self.assertRaises(core.Rejected) as caught:wire.control('read_delivery',{'purpose':purpose})
+            result=W.failure_diagnostic(caught.exception,'enroll_recipient')
+            self.assertEqual(503,result['http_status']);self.assertEqual(('controller_status',),caught.exception.args)
+            if purpose=='REGISTRATION_PHONE':self.assertEqual(value,result['native_delivery_read'])
+            else:self.assertNotIn('native_delivery_read',result)
+            opener.open.assert_called_once();wire.control_pacer.before_post.assert_called_once()
+        for key in ('read_purpose','challenge_state','outbox_state','attempt_bucket'):
+            for bad in (dict(value,**{key:'PRIVATE_CANARY'}),{k:v for k,v in value.items() if k!=key}):
+                self.assertIsNone(W.native_delivery_diagnostic(core,json.dumps(bad).encode()))
+        self.assertIsNone(W.native_delivery_diagnostic(core,json.dumps(dict(value,extra=True)).encode()))
+        raw=json.dumps(value).replace('"read_purpose": "REGISTRATION_PHONE"','"read_purpose":"REGISTRATION_PHONE","read_purpose":"REGISTRATION_PHONE"').encode()
+        self.assertIsNone(W.native_delivery_diagnostic(core,raw))
+
     def test_v2_actual_control_preserves_five_closed_fields_and_original_failure(self):
         core,_=W.drivers();value={'diagnostic':'NATIVE_DELIVERY_READ_V2','read_stage':'FENCE','failure_kind':'DEADLINE','worker_state':'TRANSPORT_ACK','smtp_health':'FAILED_AFTER_ACK'}
         wire,opener=self.native_wire(core,json.dumps(value).encode())

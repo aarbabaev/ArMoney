@@ -31,6 +31,17 @@ class ReplicaBuilder(unittest.TestCase):
         for value in (True,1,'0','01','+1',' 1','1\n','١','4102444800000000','9999999999999999'):
             with self.assertRaises(RuntimeError):m.quota_marker_bootstrap(dict(boot,not_before_us=value))
 
+    def test_v3_parent_accepts_only_exact_nine_fields_and_rejects_duplicate_projection(self):
+        native={'diagnostic':'NATIVE_DELIVERY_READ_V3','read_stage':'CAPTURE','failure_kind':'DEADLINE','worker_state':'CAPTURED','smtp_health':'HEALTHY','read_purpose':'REGISTRATION_PHONE','challenge_state':'OPEN','outbox_state':'ACCEPTED','attempt_bucket':'NONZERO'}
+        def envelope(value):return json.dumps({'managed_failure':{'phase':'enroll_recipient','exception_type':'OTHER','http_status':503,'trace':[],'native_delivery_read':value}})+'\nManaged replica preparation non-PASS; private diagnostics withheld'
+        self.assertEqual(native,m.managed_failure_metadata(envelope(native))['native_delivery_read'])
+        self.assertIsNotNone(m.managed_failure_metadata(envelope(dict(native,challenge_state='LOCKED'))))
+        self.assertIsNone(m.managed_failure_metadata(envelope(dict(native,challenge_state='LOCKED_UNKNOWN'))))
+        for key in ('read_purpose','challenge_state','outbox_state','attempt_bucket'):
+            for value in (dict(native,**{key:'PRIVATE_CANARY'}),{k:v for k,v in native.items() if k!=key}):self.assertIsNone(m.managed_failure_metadata(envelope(value)))
+        self.assertIsNone(m.managed_failure_metadata(envelope(dict(native,extra=True))))
+        self.assertIsNone(m.managed_failure_metadata(envelope(native).replace('"attempt_bucket": "NONZERO"','"attempt_bucket":"NONZERO","attempt_bucket":"ZERO"')))
+
     def test_v2_native_closed_worker_and_global_smtp_markers_roundtrip_without_causality(self):
         base={'diagnostic':'NATIVE_DELIVERY_READ_V2','read_stage':'CAPTURE','failure_kind':'OTHER','worker_state':'NOT_CLAIMED','smtp_health':'HEALTHY'}
         def envelope(native,status=503):

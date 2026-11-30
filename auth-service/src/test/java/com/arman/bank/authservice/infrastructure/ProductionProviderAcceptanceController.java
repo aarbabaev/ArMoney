@@ -37,18 +37,29 @@ public final class ProductionProviderAcceptanceController implements AutoCloseab
     enum ReadFailureKind { DEADLINE,INTERRUPTED,SQL_OR_UNAVAILABLE,OTHER }
     enum WorkerState { NOT_CLAIMED,CLAIMED,VALIDATED,TRANSPORT_REJECTED,TRANSPORT_ACK,RECEIVE_REJECTED,CAPTURED,FINISH_REJECTED,ACCEPTED,BLOCKED }
     enum SmtpHealth { HEALTHY,FAILED_BEFORE_ACK,FAILED_AFTER_ACK,CLOSED }
+    enum ChallengeState { UNOBSERVED,ENROLLMENT_MISSING,NONE,PENDING_DELIVERY,OPEN,CONSUMED,SUPERSEDED,LOCKED,DELIVERY_FAILED,EXPIRED,UNKNOWN }
+    enum OutboxState { UNOBSERVED,NONE,PENDING,LEASED,RETRY_WAIT,ACCEPTED,FAILED,EXPIRED,UNKNOWN }
+    enum AttemptBucket { UNOBSERVED,NONE,ZERO,NONZERO,UNKNOWN }
+    record DbFacts(ChallengeState challenge,OutboxState outbox,AttemptBucket attempts) {
+        static DbFacts unobserved(){return new DbFacts(ChallengeState.UNOBSERVED,OutboxState.UNOBSERVED,AttemptBucket.UNOBSERVED);}
+        static DbFacts unknown(){return new DbFacts(ChallengeState.UNKNOWN,OutboxState.UNKNOWN,AttemptBucket.UNKNOWN);}
+    }
     record ReadFacts(WorkerState worker,SmtpHealth smtp) {}
-    record ReadSnapshot(ReadStage stage,ReadFailureKind kind,ReadFacts facts) {
-        Map<String,?> body(){return Map.of("diagnostic","NATIVE_DELIVERY_READ_V2","read_stage",stage.name(),"failure_kind",kind.name(),"worker_state",facts.worker().name(),"smtp_health",facts.smtp().name());}
+    record ReadSnapshot(ReadStage stage,ReadFailureKind kind,ReadFacts facts,String purpose,DbFacts database) {
+        Map<String,?> body(){return Map.of("diagnostic","NATIVE_DELIVERY_READ_V3","read_stage",stage.name(),"failure_kind",kind.name(),"worker_state",facts.worker().name(),"smtp_health",facts.smtp().name(),"read_purpose",purpose,"challenge_state",database.challenge().name(),"outbox_state",database.outbox().name(),"attempt_bucket",database.attempts().name());}
     }
     /** One admitted request only; never shared between targets or worker attempts. */
     static final class ReadObservation {
         private ReadStage stage=ReadStage.ADMISSION;
         private ReadSnapshot failure;
+        private final String purpose;
+        private DbFacts database=DbFacts.unobserved();
+        ReadObservation(String purpose){if(purpose==null||!Set.of("REGISTRATION_EMAIL","REGISTRATION_PHONE").contains(purpose))throw new Rejected(400);this.purpose=purpose;}
+        synchronized void database(DbFacts value){if(failure==null)database=Objects.requireNonNull(value);}
         private java.util.function.Supplier<ReadFacts> facts=()->new ReadFacts(WorkerState.NOT_CLAIMED,SmtpHealth.HEALTHY);
         synchronized void facts(java.util.function.Supplier<ReadFacts> value){if(failure==null)facts=Objects.requireNonNull(value);}
         synchronized void stage(ReadStage value){if(failure==null)stage=Objects.requireNonNull(value);}
-        synchronized ReadSnapshot fail(ReadFailureKind kind){if(failure==null)failure=new ReadSnapshot(stage,kind,facts.get());return failure;}
+        synchronized ReadSnapshot fail(ReadFailureKind kind){if(failure==null)failure=new ReadSnapshot(stage,kind,facts.get(),purpose,database);return failure;}
     }
     static final class ReadFailure extends RuntimeException {
         final ReadSnapshot snapshot;
@@ -137,7 +148,7 @@ public final class ProductionProviderAcceptanceController implements AutoCloseab
                     if(operation.equals("bind_migration_context")||operation.equals("historical_bind")||operation.equals("historical_observe"))for(String field:fields){if(!body.path(field).isTextual())throw new Rejected(400);context.put(field,body.path(field).textValue());}
                     UUID issue=operation.equals("migration_read_delivery")?ProductionProviderAcceptanceTransport.uuid(body.path("issue_command_id").asText("")):null;
                     migrationReadAuthorized=operation.equals("migration_read_delivery");
-                    if(operation.equals("read_delivery")){nativeRead=new ReadObservation();selected.observeDelivery(purpose,nativeRead);}
+                    if(operation.equals("read_delivery")){nativeRead=new ReadObservation(purpose);selected.observeDelivery(purpose,nativeRead);}
                     ReadObservation readObservation=nativeRead;
                     pending=executor.submit(()->{deadline.remaining();return switch(operation){
                         case "capabilities"->Map.of("version",migration==null?2:3,"production_provider_only",true,"operations",migration==null?OPERATIONS:supported());

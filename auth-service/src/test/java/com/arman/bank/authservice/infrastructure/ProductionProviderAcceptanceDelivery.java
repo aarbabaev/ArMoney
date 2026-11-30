@@ -125,7 +125,7 @@ final class ProductionProviderAcceptanceDelivery implements AutoCloseable {
     void start(){if(closed.get())throw new Rejected(503);worker.start();}
     Map<String,?> read(String purpose,Deadline deadline){return read(evidence.username,purpose,deadline);}
     Map<String,?> read(String username,String purpose,Deadline deadline){
-        return read(username,purpose,deadline,new ReadObservation());
+        return read(username,purpose,deadline,new ReadObservation(purpose));
     }
     Map<String,?> read(String username,String purpose,Deadline deadline,ReadObservation observation){
         var selected=targets.stream().filter(t->t.username.equals(username)).findFirst().orElseThrow(()->new Rejected(400));
@@ -136,7 +136,7 @@ final class ProductionProviderAcceptanceDelivery implements AutoCloseable {
             deadline.remaining();if(closed.get()){observation.stage(ReadStage.CLOSED);throw new ReadFailure(observation.fail(ReadFailureKind.OTHER));}
             try{
                 observation.stage(ReadStage.DB_ACCEPTANCE);
-                var current=selected.currentDelivery(purpose,deadline);
+                var current=selected.currentDelivery(purpose,deadline,observation);
                 synchronized(captures){
                     observation.stage(ReadStage.CAPTURE);
                     Capture capture=captures.get(current.deliveryId());

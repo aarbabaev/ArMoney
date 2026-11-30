@@ -45,9 +45,51 @@ final class ProductionProviderAcceptanceEvidence {
         @Override public String toString(){return "ProductionAcceptanceDeliveryMetadata[redacted]";}
     }
     Delivery currentDelivery(String purpose,Deadline deadline){
+        return currentDelivery(purpose,deadline,null);
+    }
+    private Record observedEnrollment(DSLContext sql,String purpose,ReadObservation observation){
+        // Same enrollment roundtrip/cardinality; bounded projection never participates in acceptance.
+        var found=sql.fetch("""
+            select e.*,(
+                select coalesce(json_agg(row_to_json(observed)),'[]'::json) from (
+                    select c.state as challenge_state,d.state as outbox_state,d.attempts
+                    from verification_authorities a
+                    join verification_candidates v on v.id=case when ?='REGISTRATION_EMAIL' then a.email_candidate_id else a.phone_candidate_id end
+                    join verification_challenges c on c.enrollment_id=e.id and c.candidate_id=v.id and c.purpose=v.purpose and c.contact_version=v.version
+                    left join verification_delivery_outbox d on d.challenge_id=c.id and d.enrollment_id=e.id and d.purpose=c.purpose and d.contact_version=c.contact_version
+                    where a.enrollment_id=e.id and c.purpose=? limit 2
+                ) observed
+            ) as delivery_observation
+            from verification_enrollments e where issuer=? and phone=? and email=? limit 2
+            """,purpose,purpose,issuer,username,email);
+        if(found.size()>1){observation.database(DbFacts.unknown());throw new Rejected(503);}
+        if(found.isEmpty()){observation.database(new DbFacts(ChallengeState.ENROLLMENT_MISSING,OutboxState.NONE,AttemptBucket.NONE));return null;}
+        Record enrolled=found.getFirst();
+        try{observation.database(databaseFacts(enrolled.get("delivery_observation",String.class)));}
+        catch(RuntimeException malformed){observation.database(DbFacts.unknown());}
+        return enrolled;
+    }
+    static DbFacts databaseFacts(String raw){
+        try{
+            if(raw==null||raw.length()>1024)return DbFacts.unknown();
+            var rows=JSON.readTree(raw);
+            if(!rows.isArray()||rows.size()>1)return DbFacts.unknown();
+            if(rows.isEmpty())return new DbFacts(ChallengeState.NONE,OutboxState.NONE,AttemptBucket.NONE);
+            var row=rows.get(0);CodeIntentHttp.exact(row,Set.of("challenge_state","outbox_state","attempts"));
+            if(!row.path("challenge_state").isTextual())return DbFacts.unknown();
+            String challenge=row.path("challenge_state").textValue();
+            if(!Set.of("PENDING_DELIVERY","OPEN","CONSUMED","SUPERSEDED","LOCKED","DELIVERY_FAILED","EXPIRED").contains(challenge))return DbFacts.unknown();
+            if(row.path("outbox_state").isNull()&&row.path("attempts").isNull())return new DbFacts(ChallengeState.valueOf(challenge),OutboxState.NONE,AttemptBucket.NONE);
+            if(!row.path("outbox_state").isTextual()||!row.path("attempts").isIntegralNumber()||!row.path("attempts").canConvertToInt())return DbFacts.unknown();
+            String outbox=row.path("outbox_state").textValue();int attempts=row.path("attempts").intValue();
+            if(!Set.of("PENDING","LEASED","RETRY_WAIT","ACCEPTED","FAILED","EXPIRED").contains(outbox)||attempts<0||attempts>3)return DbFacts.unknown();
+            return new DbFacts(ChallengeState.valueOf(challenge),OutboxState.valueOf(outbox),attempts==0?AttemptBucket.ZERO:AttemptBucket.NONZERO);
+        }catch(Exception invalid){return DbFacts.unknown();}
+    }
+    Delivery currentDelivery(String purpose,Deadline deadline,ReadObservation observation){
         if(!Set.of("REGISTRATION_EMAIL","REGISTRATION_PHONE").contains(purpose))throw new Rejected(400);
         return read(deadline,sql->{
-            Record e=enrollment(sql);if(e==null)throw new Rejected(503);
+            Record e=observation==null?enrollment(sql):observedEnrollment(sql,purpose,observation);if(e==null)throw new Rejected(503);
             var rows=sql.fetch("""
                 select d.id as delivery_id,c.id as challenge_id,e.id as enrollment_id,a.pending_identity_id,
                     c.purpose,c.contact_version,v.canonical_value,c.expires_at

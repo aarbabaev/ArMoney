@@ -65,7 +65,7 @@ class ProductionProviderAcceptanceCohortIntegrationSpec extends Specification {
     def 'actual unavailable Auth database yields only request scoped closed read diagnostic'(){
         given:startCohort();database.close()
         when:def actual=post('read_delivery',[username:TARGETS[1].username,purpose:'REGISTRATION_EMAIL'])
-        boolean diagnosticMatches=new JsonSlurper().parseText(actual.body())==[diagnostic:'NATIVE_DELIVERY_READ_V2',read_stage:'DB_ACCEPTANCE',failure_kind:'SQL_OR_UNAVAILABLE',worker_state:'NOT_CLAIMED',smtp_health:'HEALTHY']
+        boolean diagnosticMatches=new JsonSlurper().parseText(actual.body())==[diagnostic:'NATIVE_DELIVERY_READ_V3',read_stage:'DB_ACCEPTANCE',failure_kind:'SQL_OR_UNAVAILABLE',worker_state:'NOT_CLAIMED',smtp_health:'HEALTHY',read_purpose:'REGISTRATION_EMAIL',challenge_state:'UNOBSERVED',outbox_state:'UNOBSERVED',attempt_bucket:'UNOBSERVED']
         boolean privateValuesAbsent=!actual.body().contains('jdbc:')&&!actual.body().contains(TARGETS[1].email)&&!actual.body().contains(TARGETS[1].username)
         then:actual.statusCode()==503;diagnosticMatches;privateValuesAbsent
     }
@@ -86,7 +86,7 @@ class ProductionProviderAcceptanceCohortIntegrationSpec extends Specification {
         when:def consumed=observed(TARGETS[0],first.flow){o,t->authority.consume(WRITER,new Consume(UUID.randomUUID(),first.enrollment,issued.challengeId(),first.flow,Purpose.REGISTRATION_EMAIL,1,received.code),o,t)}
         then:consumed.error()==null;count('verification_receipts')==1
         when:long before=System.nanoTime();def unresolved=post('read_delivery',[username:TARGETS[1].username,purpose:'REGISTRATION_EMAIL']);long elapsed=System.nanoTime()-before
-        boolean pendingDiagnosticMatches=new JsonSlurper().parseText(unresolved.body())==[diagnostic:'NATIVE_DELIVERY_READ_V2',read_stage:'DB_ACCEPTANCE',failure_kind:'DEADLINE',worker_state:'NOT_CLAIMED',smtp_health:'HEALTHY']
+        boolean pendingDiagnosticMatches=new JsonSlurper().parseText(unresolved.body())==[diagnostic:'NATIVE_DELIVERY_READ_V3',read_stage:'DB_ACCEPTANCE',failure_kind:'DEADLINE',worker_state:'NOT_CLAIMED',smtp_health:'HEALTHY',read_purpose:'REGISTRATION_EMAIL',challenge_state:'ENROLLMENT_MISSING',outbox_state:'NONE',attempt_bucket:'NONE']
         then:unresolved.statusCode()==503;pendingDiagnosticMatches
         elapsed<java.util.concurrent.TimeUnit.SECONDS.toNanos(6);count('verification_receipts')==1;count('sessions')==0
     }
