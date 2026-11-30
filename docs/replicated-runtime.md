@@ -287,6 +287,17 @@ payment attempts use a preacquired frozen lease. Cleanup reports bounded logout
 observations separately from destruction of the disposable project; expiry or
 unavailability is not proof that an individual token was revoked.
 
+After restarting the secondaries, technical pool-metrics readmission uses one
+absolute deadline bounded by the original 45 seconds and the remaining Full
+budget. Only connection-refused, connection-reset or timeout failures from the
+known restarted Wallet B metrics endpoint may be polled again. HTTP errors,
+including 401, 403 and 503, DNS failures, malformed metrics and errors from other
+services still fail immediately. Business requests are never retried by this
+helper. Closed service/status/exception metadata identifies later failures
+without retaining URLs, credentials, response bodies or exception prose. This
+corrects a fixture polling gap; it does not establish the cause of an earlier
+unclassified readmission failure.
+
 Native delivery failures may include closed diagnostic enums. V2 adds cached
 worker state and global fixture SMTP health; a missing worker observation does
 not prove that SQL never claimed the delivery. V3 also binds the actual request

@@ -279,7 +279,7 @@ class FullEligibilityPacing(unittest.TestCase):
         def docker(verb,*args,**kw):
             if verb=='stop':stopped[0]=True;frozen[0]=len(calls)
             if verb=='start':stopped[0]=False
-        def snapshots(*args):
+        def snapshots(*args,**kwargs):
             return {'pool':{'auth/auth-b:9090':dict(eligible=not stopped[0],lastSuccessAgeMs=5000,started_attempts=frozen[0]if stopped[0]else len(calls))}}
         run.http=http;run.sessions=lambda:None;run.inventory=lambda:None;run.docker=docker;run.snapshots=snapshots
         with patch.object(runner.time,'monotonic',side_effect=lambda:clock[0]),patch.object(runner.time,'sleep',side_effect=lambda delay:clock.__setitem__(0,clock[0]+delay)):
@@ -301,7 +301,7 @@ class FullEligibilityPacing(unittest.TestCase):
         def docker(verb,*a,**k):
             if verb=='stop':stopped[0]=True;frozen[0]=len(calls)
             if verb=='start':stopped[0]=False
-        run.docker=docker;run.snapshots=lambda *a:{'p':{'auth/auth-b:9090':dict(eligible=not stopped[0],lastSuccessAgeMs=5000,started_attempts=frozen[0]if stopped[0]else len(calls))}}
+        run.docker=docker;run.snapshots=lambda *a,**kw:{'p':{'auth/auth-b:9090':dict(eligible=not stopped[0],lastSuccessAgeMs=5000,started_attempts=frozen[0]if stopped[0]else len(calls))}}
         with patch.object(runner.time,'sleep',side_effect=AssertionError('Scoped must not pace')):run.eligibility()
         self.assertEqual(len(calls),240);self.assertTrue(all(not kw for _,kw in calls))
     def test_http_default20_and_original_deadline_cap_and_expiry_no_network(self):
@@ -355,7 +355,7 @@ class OwnerLeaseIntegration(unittest.TestCase):
             for key in counters:
                 if not stopped[0]or '-b:'not in key:counters[key]+=1
             return 200,{}
-        def snapshots(*args):
+        def snapshots(*args,**kwargs):
             events.append(('snapshot',));return {'pool':{key:dict(eligible=not stopped[0]if '-b:'in key else True,lastSuccessAgeMs=5000,started_attempts=count)for key,count in counters.items()}}
         def docker(verb,*args,**kw):
             if verb=='stop':stopped[0]=True
@@ -406,6 +406,95 @@ class OwnerLeaseIntegration(unittest.TestCase):
         import inspect
         self.assertNotIn('owner_leases',inspect.getsource(runner.Run.http));self.assertNotIn('owner_http',inspect.getsource(runner.Run.sessions));self.assertNotIn('owner_http',inspect.getsource(runner.Run.redis_faults))
         self.assertNotIn('owner_http',inspect.getsource(runner.Run.managed_edge_origins))
+
+class ColdWalletMetrics(unittest.TestCase):
+    def fixture(self):
+        run=object.__new__(runner.Run);run.metrics_key='PRIVATE_CANARY';runner.qa_checkpoint('ELIGIBILITY');return run
+    def response(self,alias,raw=None):
+        class Response(io.BytesIO):status=200
+        roles=('auth','user','wallet','payment')if alias.startswith('gateway')else('ledger',)
+        body={'pools':{role:{'mode':'balanced','endpoints':[dict(authority=role+'-'+suffix+':9090',eligible=True,lastSuccessAgeMs=0,started_attempts=0,failed_attempts=0)for suffix in('a','b')]}for role in roles}}
+        return Response(json.dumps(body).encode()if raw is None else raw)
+    def test_only_cold_wallet_b_transport_poll_retries_in_same_fixed_order_then_validates(self):
+        for reason in (ConnectionRefusedError('PRIVATE_CANARY'),ConnectionResetError('PRIVATE_CANARY'),TimeoutError('PRIVATE_CANARY')):
+            run=self.fixture();clock=[0.0];calls=[];remaining=[2]
+            def opened(request,timeout):
+                alias=request.host.split(':')[0];calls.append((alias,timeout));self.assertTrue(request.get_header('X-service-key')=='PRIVATE_CANARY')
+                if alias=='wallet-b'and remaining[0]:remaining[0]-=1;raise runner.urllib.error.URLError(reason)
+                return self.response(alias)
+            with patch.object(runner.time,'monotonic',side_effect=lambda:clock[0]),patch.object(runner.time,'sleep',side_effect=lambda delay:clock.__setitem__(0,clock[0]+delay)),patch.object(runner.urllib.request,'urlopen',side_effect=opened):run.wait_wallet_readmission(deadline=1000)
+            self.assertEqual([alias for alias,_ in calls],list(runner.METRICS_SERVICES)*3);self.assertEqual(clock[0],.4);self.assertTrue(all(timeout==5 for _,timeout in calls))
+    def test_other_service_http_dns_and_schema_errors_fail_immediate_same_exception(self):
+        import socket
+        for alias,error in [('gateway-g1',runner.urllib.error.URLError(ConnectionRefusedError('PRIVATE_CANARY'))),('gateway-g2',runner.urllib.error.URLError(TimeoutError('PRIVATE_CANARY'))),('wallet-a',runner.urllib.error.URLError(ConnectionResetError('PRIVATE_CANARY'))),('wallet-b',runner.urllib.error.URLError(socket.gaierror('PRIVATE_CANARY'))),('wallet-b',runner.urllib.error.URLError('PRIVATE_CANARY'))]+[('wallet-b',runner.urllib.error.HTTPError('private-url',status,'PRIVATE_CANARY',{},None))for status in(401,403,503)]:
+            run=self.fixture();calls=[]
+            def opened(request,timeout):
+                role=request.host.split(':')[0];calls.append(role)
+                if role==alias:raise error
+                return self.response(role)
+            with patch.object(runner.time,'monotonic',return_value=0),patch.object(runner.time,'sleep',side_effect=AssertionError('Never retry unsupported error')),patch.object(runner.urllib.request,'urlopen',side_effect=opened):
+                try:run.wait_wallet_readmission(1000)
+                except Exception as actual:self.assertIs(actual,error);value=runner.failure_metadata(actual)
+                else:self.fail('Must reject')
+            self.assertEqual(len(calls),list(runner.METRICS_SERVICES).index(alias)+1);self.assertNotIn('PRIVATE_CANARY',json.dumps(value));self.assertEqual(value['metrics_witness']['service'],runner.METRICS_SERVICES[alias])
+        for raw,kind in ((b'PRIVATE_CANARY','JSONDecodeError'),(b'{}','Failed'),(b'{"pools":[]}', 'Failed')):
+            run=self.fixture();calls=[]
+            def opened(request,timeout):
+                alias=request.host.split(':')[0];calls.append(alias);return self.response(alias,raw if alias=='wallet-b'else None)
+            with patch.object(runner.time,'monotonic',return_value=0),patch.object(runner.time,'sleep',side_effect=AssertionError('No JSON/shape retry')),patch.object(runner.urllib.request,'urlopen',side_effect=opened):
+                try:run.wait_wallet_readmission(1000)
+                except Exception as error:value=runner.failure_metadata(error)
+                else:self.fail('Must reject schema')
+            self.assertEqual(calls,list(runner.METRICS_SERVICES));self.assertEqual(value['metrics_witness']['http_status'],200);self.assertEqual(value['metrics_witness']['exception_type'],kind);self.assertNotIn('PRIVATE_CANARY',json.dumps(value))
+    def test_deadline_caps_each_request_sleep_and_retains_actual_last_failure_after_cleanup(self):
+        for global_deadline,expected_end in ((.3,.3),(1000,45)):
+            run=self.fixture();clock=[0.0];calls=[]
+            def opened(request,timeout):
+                alias=request.host.split(':')[0];calls.append((alias,timeout,clock[0]))
+                self.assertLessEqual(timeout,expected_end-clock[0]+1e-9)
+                if alias=='wallet-b':raise runner.urllib.error.URLError(ConnectionRefusedError('PRIVATE_CANARY'))
+                return self.response(alias)
+            with patch.object(runner.time,'monotonic',side_effect=lambda:clock[0]),patch.object(runner.time,'sleep',side_effect=lambda delay:clock.__setitem__(0,clock[0]+delay)),patch.object(runner.urllib.request,'urlopen',side_effect=opened):
+                try:run.wait_wallet_readmission(global_deadline)
+                except Exception as error:original=error
+                else:self.fail('No time extension allowed')
+            runner.qa_checkpoint('FINAL_INVENTORY');value=runner.failure_metadata(original)
+            self.assertEqual(clock[0],expected_end);self.assertEqual(value['phase'],'ELIGIBILITY');self.assertEqual(value['metrics_witness'],dict(stage='READMISSION_DEADLINE',service='wallet-b',http_status=None,exception_type='URLError',transport_reason='ConnectionRefusedError'));self.assertNotIn('PRIVATE_CANARY',json.dumps(value))
+            self.assertTrue(all(at<expected_end for _,_,at in calls))
+    def test_expired_before_first_fetch_and_default_snapshots_never_retry(self):
+        run=self.fixture()
+        with patch.object(runner.time,'monotonic',return_value=10),patch.object(runner.urllib.request,'urlopen')as opened:
+            with self.assertRaises(runner.Failed):run.wait_wallet_readmission(deadline=10)
+            opened.assert_not_called()
+        error=runner.urllib.error.URLError(ConnectionRefusedError('PRIVATE_CANARY'))
+        with patch.object(runner.urllib.request,'urlopen',side_effect=error)as opened:
+            with self.assertRaises(runner.urllib.error.URLError)as captured:run.snapshots(('wallet-b',))
+        self.assertIs(captured.exception,error);self.assertFalse(hasattr(error,'qa_metrics_witness'));self.assertEqual(opened.call_count,1)
+    def test_metrics_closed_schema_rejects_canary_unknown_status_boolean_and_cross_phase(self):
+        witness=dict(stage='FETCH',service='wallet-b',http_status=None,exception_type='URLError',transport_reason='ConnectionRefusedError')
+        base=dict(phase='ELIGIBILITY',service='wallet-b',exception_type='OTHER',trace=[],metrics_witness=witness)
+        self.assertIsNotNone(runner.validated_failure_metadata(base))
+        for key,bad in (('raw','PRIVATE_CANARY'),('service','PRIVATE_CANARY'),('stage','UNKNOWN'),('http_status',True),('http_status',600),('exception_type','PRIVATE_CANARY'),('transport_reason','PRIVATE_CANARY')):
+            changed=copy.deepcopy(base);changed['metrics_witness'][key]=bad;self.assertIsNone(runner.validated_failure_metadata(changed))
+        self.assertIsNone(runner.validated_failure_metadata(dict(base,phase='FINANCIAL')))
+        self.assertIsNone(runner.validated_failure_metadata(dict(base,read_witness={})))
+
+    def test_parent_imports_same_strict_metrics_schema_without_accepting_failed_case(self):
+        spec=importlib.util.spec_from_file_location('readmission_parent_contract',SOURCE.with_name('prepare-replica-process.py'));parent=importlib.util.module_from_spec(spec);spec.loader.exec_module(parent)
+        witness=dict(stage='FETCH',service='wallet-b',http_status=None,exception_type='URLError',transport_reason='ConnectionRefusedError')
+        base=dict(phase='ELIGIBILITY',service='wallet-b',exception_type='OTHER',trace=[],metrics_witness=witness)
+        parent.validate_optional_qa_failure({'failure_metadata':base})
+        with self.assertRaises(RuntimeError):parent.validate_optional_qa_failure({'failure_metadata':dict(base,metrics_witness=dict(witness,raw='PRIVATE_CANARY'))})
+        with self.assertRaises(RuntimeError):parent.validate_optional_qa_failure({'failure_metadata':dict(base,service='app-gateway')})
+        with self.assertRaises(RuntimeError):parent.acceptance_receipt({'failure_metadata':base},'full','a'*40,'b'*64)
+    def test_unknown_transport_subclasses_are_not_retryable_and_http_never_becomes_transport(self):
+        class UnsupportedTimeout(TimeoutError):pass
+        run=self.fixture();error=runner.urllib.error.URLError(UnsupportedTimeout('PRIVATE_CANARY'))
+        with patch.object(runner.time,'monotonic',return_value=0),patch.object(runner.urllib.request,'urlopen',side_effect=error),patch.object(runner.time,'sleep',side_effect=AssertionError('No unknown retry')):
+            with self.assertRaises(runner.urllib.error.URLError)as raised:run.wait_wallet_readmission(100)
+        self.assertIs(raised.exception,error);self.assertEqual(error.qa_metrics_witness['transport_reason'],'OTHER')
+        invalid=dict(stage='FETCH',service='wallet-b',http_status=503,exception_type='HTTPError',transport_reason='ConnectionRefusedError')
+        self.assertIsNone(runner.validated_metrics_witness(invalid))
 
 if __name__ == '__main__':
     unittest.main()

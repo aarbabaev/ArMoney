@@ -43,7 +43,7 @@ CASES = ('financial-failover', 'replica-eligibility', 'shared-auth-quota',
 
 QA_PHASES=frozenset(('SOURCE','INVENTORY','MANAGED_AUTHORITY','PURPOSE','ELIGIBILITY','FINANCIAL','AUTH_QUOTA','ASSISTANT_QUOTA','DRAIN_ORIGIN','REDIS_FAULTS','REDIS_CAPACITY','FINAL_INVENTORY','OTHER'))
 QA_SERVICES=frozenset((*PRIMARY,*SECONDARY,'edge','sso-service','redis-quota','auth-db','user-db','wallet-db','ledger-db','payment-db','sso-db','assistant-db','fault-gateway','fault-assistant','replica-proof-probe','sso-auth-peer','production-controller','sms-sandbox','rpc-probe','provider-email-receiver','OTHER'))
-QA_FUNCTIONS=frozenset(('main','need','inventory','sql','http','command','docker','sessions','financial','eligibility','public_quotas','quota','capacity','snapshots','drain_origin','redis_faults','fault_config','rule','address','wait','reads','no_starts','owning_database_contract','private_file','load','marker_contract','full_complete','scoped_complete','canonical','managed_edge_origins','edge_closure','owner_http','owner_pair','owner_sessions','eligibility_reads'))
+QA_FUNCTIONS=frozenset(('main','need','inventory','sql','http','command','docker','sessions','financial','eligibility','public_quotas','quota','capacity','snapshots','drain_origin','redis_faults','fault_config','rule','address','wait','reads','no_starts','owning_database_contract','private_file','load','marker_contract','full_complete','scoped_complete','canonical','managed_edge_origins','edge_closure','owner_http','owner_pair','owner_sessions','eligibility_reads','wait_wallet_readmission'))
 QA_EXCEPTIONS=frozenset(('Failed','QuotaRejected','ValueError','TypeError','KeyError','OSError','TimeoutExpired','CalledProcessError','JSONDecodeError','KeyboardInterrupt','AssertionError','OTHER'))
 _QA_CONTEXT=threading.local()
 def qa_checkpoint(phase):
@@ -57,9 +57,36 @@ def validated_read_witness(value):
     if type(value['status']) is not int or not 100<=value['status']<=599:return None
     return dict(value)
 
+METRICS_SERVICES={'gateway-g1':'app-gateway','gateway-g2':'gateway-g2','wallet-a':'wallet-service','wallet-b':'wallet-b'}
+METRICS_EXCEPTION_TYPES=('HTTPError','URLError','ConnectionRefusedError','ConnectionResetError','TimeoutError','JSONDecodeError','UnicodeDecodeError','Failed','KeyError','TypeError','ValueError','OTHER')
+def validated_metrics_witness(value):
+    if type(value)is not dict or set(value)!={'stage','service','http_status','exception_type','transport_reason'}:return None
+    for key,allowed in (('stage',('FETCH','READMISSION_DEADLINE')),('service',tuple(METRICS_SERVICES.values())),('exception_type',METRICS_EXCEPTION_TYPES),('transport_reason',('ConnectionRefusedError','ConnectionResetError','TimeoutError','OTHER'))):
+        if type(value[key])is not str or value[key]not in allowed:return None
+    if value['http_status']is not None and (type(value['http_status'])is not int or not 100<=value['http_status']<=599):return None
+    if value['exception_type']=='HTTPError' and value['transport_reason']!='OTHER':return None
+    if value['transport_reason']!='OTHER' and value['exception_type']not in ('URLError',value['transport_reason']):return None
+    if value['stage']=='READMISSION_DEADLINE' and (value['service']!='wallet-b' or value['transport_reason']=='OTHER'):return None
+    return dict(value)
+
+def metrics_failure(error,alias,status):
+    kind=type(error).__name__;kind=kind if kind in METRICS_EXCEPTION_TYPES else 'OTHER'
+    reason=error.reason if type(error)is urllib.error.URLError else error
+    transport=type(reason).__name__ if type(reason)in(ConnectionRefusedError,ConnectionResetError,TimeoutError)else'OTHER'
+    if isinstance(error,urllib.error.HTTPError):status=error.code;transport='OTHER'
+    status=status if type(status)is int and 100<=status<=599 else None
+    return {'stage':'FETCH','service':METRICS_SERVICES[alias],'http_status':status,'exception_type':kind,'transport_reason':transport}
+
+def retry_wallet_metrics(error):
+    value=validated_metrics_witness(getattr(error,'qa_metrics_witness',None))
+    if value is None or value['service']!='wallet-b' or value['http_status']not in(None,200)or isinstance(error,urllib.error.HTTPError):return False
+    reason=error.reason if type(error)is urllib.error.URLError else error
+    return type(reason)in(ConnectionRefusedError,ConnectionResetError,TimeoutError)
+
 def validated_failure_metadata(value):
-    if type(value) is not dict or set(value) not in ({'phase','service','exception_type','trace'},{'phase','service','exception_type','trace','read_witness'}):return None
+    if type(value) is not dict or set(value) not in ({'phase','service','exception_type','trace'},{'phase','service','exception_type','trace','read_witness'},{'phase','service','exception_type','trace','metrics_witness'}):return None
     if 'read_witness' in value and (value['phase']!='ELIGIBILITY' or validated_read_witness(value['read_witness']) is None):return None
+    if 'metrics_witness' in value and (value['phase']!='ELIGIBILITY' or validated_metrics_witness(value['metrics_witness']) is None or value['service']!=value['metrics_witness']['service']):return None
     for key,allowed in (('phase',QA_PHASES),('service',QA_SERVICES),('exception_type',QA_EXCEPTIONS)):
         if type(value[key]) is not str or value[key] not in allowed:return None
     if type(value['trace']) is not list or len(value['trace'])>6:return None
@@ -68,6 +95,7 @@ def validated_failure_metadata(value):
         if type(frame['function']) is not str or frame['function'] not in QA_FUNCTIONS or type(frame['line']) is not int or not 0<frame['line']<=100000:return None
     result={'phase':value['phase'],'service':value['service'],'exception_type':value['exception_type'],'trace':[dict(f) for f in value['trace']]}
     if 'read_witness' in value:result['read_witness']=validated_read_witness(value['read_witness'])
+    if 'metrics_witness' in value:result['metrics_witness']=validated_metrics_witness(value['metrics_witness'])
     return result
 def failure_metadata(error):
     context=getattr(error,'qa_context',None)
@@ -79,6 +107,7 @@ def failure_metadata(error):
         tb=tb.tb_next
     value={'phase':phase if type(phase) is str and phase in QA_PHASES else 'OTHER','service':service if type(service) is str and service in QA_SERVICES else 'OTHER','exception_type':type(error).__name__ if type(error).__name__ in QA_EXCEPTIONS else 'OTHER','trace':frames[-6:]}
     if hasattr(error,'qa_read_witness'):value['read_witness']=error.qa_read_witness
+    if hasattr(error,'qa_metrics_witness'):value['metrics_witness']=error.qa_metrics_witness
     return validated_failure_metadata(value)
 
 
@@ -752,39 +781,78 @@ class Run:
             quota.close()
             raise
 
-    def snapshots(self, aliases=('gateway-g1', 'gateway-g2', 'wallet-a', 'wallet-b')):
+    def snapshots(self, aliases=('gateway-g1', 'gateway-g2', 'wallet-a', 'wallet-b'), deadline=None):
         need(self.metrics_key is not None)
         result = {}
         for alias in aliases:
             need(alias in ('gateway-g1', 'gateway-g2', 'wallet-a', 'wallet-b'))
             request = urllib.request.Request('http://' + alias + ':8080/internal/rpc-pools',
                                              headers={'X-Service-Key': self.metrics_key})
-            with urllib.request.urlopen(request, timeout=5) as response:
-                need(response.status == 200)
-                raw = response.read(32769)
-                need(len(raw) <= 32768)
-                body = json.loads(raw)
-            need(set(body) == {'pools'})
-            need(set(body['pools']) == ({'auth', 'user', 'wallet', 'payment'} if alias.startswith('gateway') else {'ledger'}))
-            rows = {}
-            for name, pool in body['pools'].items():
-                need(set(pool) == {'mode', 'endpoints'} and pool['mode'] == 'balanced')
-                need(1 <= len(pool['endpoints']) <= 8)
-                for endpoint in pool['endpoints']:
-                    need(set(endpoint) == {'authority', 'eligible', 'lastSuccessAgeMs', 'started_attempts', 'failed_attempts'})
-                    need(type(endpoint['eligible']) is bool)
-                    need(all(type(endpoint[k]) is int for k in ('lastSuccessAgeMs', 'started_attempts', 'failed_attempts')))
-                    need(endpoint['lastSuccessAgeMs'] >= -1 and 0 <= endpoint['failed_attempts'] <= endpoint['started_attempts'])
-                    expected = {'auth': ('auth-a:9090', 'auth-b:9090'), 'user': ('user-a:9090', 'user-b:9090'),
-                                'wallet': ('wallet-a:9090', 'wallet-b:9090'), 'payment': ('payment-a:9090', 'payment-b:9090'),
-                                'ledger': ('ledger-a:9090', 'ledger-b:9090')}[name]
-                    need(endpoint['authority'] in expected)
-                    key = name + '/' + endpoint['authority']
-                    need(key not in rows)
-                    rows[key] = endpoint
-                need({e['authority'] for e in pool['endpoints']} == set(expected))
-            result[alias] = rows
+            status=None
+            try:
+                timeout=5
+                if deadline is not None:
+                    remaining=deadline-time.monotonic();need(remaining>0);timeout=min(timeout,remaining)
+                with urllib.request.urlopen(request, timeout=timeout) as response:
+                    status=response.status
+                    need(response.status == 200)
+                    raw = response.read(32769)
+                    need(len(raw) <= 32768)
+                    body = json.loads(raw)
+                need(set(body) == {'pools'})
+                need(set(body['pools']) == ({'auth', 'user', 'wallet', 'payment'} if alias.startswith('gateway') else {'ledger'}))
+                rows = {}
+                for name, pool in body['pools'].items():
+                    need(set(pool) == {'mode', 'endpoints'} and pool['mode'] == 'balanced')
+                    need(1 <= len(pool['endpoints']) <= 8)
+                    for endpoint in pool['endpoints']:
+                        need(set(endpoint) == {'authority', 'eligible', 'lastSuccessAgeMs', 'started_attempts', 'failed_attempts'})
+                        need(type(endpoint['eligible']) is bool)
+                        need(all(type(endpoint[k]) is int for k in ('lastSuccessAgeMs', 'started_attempts', 'failed_attempts')))
+                        need(endpoint['lastSuccessAgeMs'] >= -1 and 0 <= endpoint['failed_attempts'] <= endpoint['started_attempts'])
+                        expected = {'auth': ('auth-a:9090', 'auth-b:9090'), 'user': ('user-a:9090', 'user-b:9090'),
+                                    'wallet': ('wallet-a:9090', 'wallet-b:9090'), 'payment': ('payment-a:9090', 'payment-b:9090'),
+                                    'ledger': ('ledger-a:9090', 'ledger-b:9090')}[name]
+                        need(endpoint['authority'] in expected)
+                        key = name + '/' + endpoint['authority']
+                        need(key not in rows)
+                        rows[key] = endpoint
+                    need({e['authority'] for e in pool['endpoints']} == set(expected))
+                result[alias] = rows
+            except (Exception,KeyboardInterrupt)as error:
+                if deadline is not None:
+                    error.qa_metrics_witness=metrics_failure(error,alias,status)
+                    error.qa_context={'phase':getattr(_QA_CONTEXT,'phase','OTHER'),'service':METRICS_SERVICES[alias]}
+                raise
         return result
+
+    def wait_wallet_readmission(self, deadline=None):
+        end=time.monotonic()+45
+        if deadline is not None:end=min(end,deadline)
+        last=None
+        while True:
+            try:need(time.monotonic()<end)
+            except Failed as error:
+                if last is not None:
+                    error.qa_metrics_witness=dict(last,stage='READMISSION_DEADLINE')
+                    error.qa_context={'phase':getattr(_QA_CONTEXT,'phase','OTHER'),'service':'wallet-b'}
+                raise
+            try:
+                snapshots=self.snapshots(deadline=end)
+            except (Exception,KeyboardInterrupt)as error:
+                if not retry_wallet_metrics(error):
+                    if type(error)is Failed and time.monotonic()>=end and last is not None:
+                        error.qa_metrics_witness=dict(last,stage='READMISSION_DEADLINE');error.qa_context={'phase':getattr(_QA_CONTEXT,'phase','OTHER'),'service':'wallet-b'}
+                    raise
+                last=dict(error.qa_metrics_witness)
+                if time.monotonic()>=end:
+                    error.qa_metrics_witness=dict(last,stage='READMISSION_DEADLINE')
+                    raise
+            else:
+                if time.monotonic()>=end:continue
+                if all(e['eligible'] for rows in snapshots.values() for e in rows.values()):return
+            remaining=end-time.monotonic()
+            if remaining>0:time.sleep(min(.2,remaining))
 
     @staticmethod
     def wait(action, timeout=30):
@@ -864,7 +932,7 @@ class Run:
         finally:
             self.inventory()
             self.docker('start', *stopped)
-        self.wait(lambda: all(e['eligible'] for rows in self.snapshots().values() for e in rows.values()), 45)
+        self.wait_wallet_readmission(deadline)
         before = self.snapshots()
         self.eligibility_reads(16,'READMITTED',pacing)
         after = self.snapshots()
