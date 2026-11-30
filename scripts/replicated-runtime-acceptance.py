@@ -83,10 +83,49 @@ def retry_wallet_metrics(error):
     reason=error.reason if type(error)is urllib.error.URLError else error
     return type(reason)in(ConnectionRefusedError,ConnectionResetError,TimeoutError)
 
+FINANCIAL_IO_TYPES=('TimeoutError','RemoteDisconnected','ConnectionResetError','ConnectionAbortedError','ConnectionRefusedError','SSLError','SSLCertVerificationError','SSLEOFError','SSLZeroReturnError','SSLWantReadError','SSLWantWriteError','BadStatusLine','LineTooLong','IncompleteRead','CannotSendRequest','ResponseNotReady','HTTPException','OSError','JSONDecodeError','UnicodeDecodeError','Failed','KeyboardInterrupt','OTHER')
+
+def financial_io_context(attempt,case_deadline,lease_deadline,global_deadline):
+    if type(attempt)is not int or not 1<=attempt<=1000 or case_deadline is None:return None
+    if any(value is not None and (type(value)not in(int,float)or not math.isfinite(value))for value in(case_deadline,lease_deadline,global_deadline)):return None
+    return dict(attempt=attempt,case_deadline=case_deadline,lease_deadline=lease_deadline,global_deadline=global_deadline)
+
+def validated_financial_io(value):
+    fields={'scope','stage','attempt','exception_type','http_status','timeout_ms','elapsed_ms','case_remaining_ms','lease_remaining_ms','global_remaining_ms','timing_capped','close_failed'}
+    if type(value)is not dict or set(value)!=fields:return None
+    if value['scope']!='PAYMENT_REPLAY_AFTER_B_STOP' or value['stage']not in('REQUEST_WRITE','RESPONSE_HEADERS','RESPONSE_BODY'):return None
+    if type(value['exception_type'])is not str or value['exception_type']not in FINANCIAL_IO_TYPES:return None
+    if type(value['attempt'])is not int or not 1<=value['attempt']<=1000 or type(value['timing_capped'])is not bool or type(value['close_failed'])is not bool:return None
+    if value['http_status']is not None and (type(value['http_status'])is not int or not 100<=value['http_status']<=599):return None
+    if value['stage']!='RESPONSE_BODY' and value['http_status']is not None:return None
+    for key in('timeout_ms','elapsed_ms','case_remaining_ms','lease_remaining_ms','global_remaining_ms'):
+        number=value[key]
+        if number is None and key in('lease_remaining_ms','global_remaining_ms'):continue
+        if type(number)is not int or not 0<=number<=(20000 if key=='timeout_ms'else 3600000):return None
+    return dict(value)
+
+def financial_io_failure(error,context,stage,status,timeout,start,now):
+    if type(context)is not dict or set(context)!={'attempt','case_deadline','lease_deadline','global_deadline'}:return None
+    if financial_io_context(context['attempt'],context['case_deadline'],context['lease_deadline'],context['global_deadline']) is None:return None
+    if any(type(number)not in(int,float)or not math.isfinite(number)for number in(timeout,start,now)):return None
+    if timeout<=0 or timeout>20 or now<start:return None
+    capped=False
+    def milliseconds(seconds):
+        nonlocal capped
+        if seconds is None:return None
+        raw=max(0,seconds*1000);capped=capped or raw>3600000
+        return min(3600000,int(raw))
+    value={'scope':'PAYMENT_REPLAY_AFTER_B_STOP','stage':stage,'attempt':context['attempt'],'exception_type':type(error).__name__ if type(error).__name__ in FINANCIAL_IO_TYPES else 'OTHER','http_status':status if type(status)is int and 100<=status<=599 else None,'timeout_ms':milliseconds(timeout),'elapsed_ms':milliseconds(now-start)}
+    for key in('case','lease','global'):
+        end=context[key+'_deadline'];value[key+'_remaining_ms']=milliseconds(None if end is None else end-start)
+    value['timing_capped']=capped;value['close_failed']=False
+    return validated_financial_io(value)
+
 def validated_failure_metadata(value):
-    if type(value) is not dict or set(value) not in ({'phase','service','exception_type','trace'},{'phase','service','exception_type','trace','read_witness'},{'phase','service','exception_type','trace','metrics_witness'}):return None
+    if type(value) is not dict or set(value) not in ({'phase','service','exception_type','trace'},{'phase','service','exception_type','trace','read_witness'},{'phase','service','exception_type','trace','metrics_witness'},{'phase','service','exception_type','trace','financial_io'}):return None
     if 'read_witness' in value and (value['phase']!='ELIGIBILITY' or validated_read_witness(value['read_witness']) is None):return None
     if 'metrics_witness' in value and (value['phase']!='ELIGIBILITY' or validated_metrics_witness(value['metrics_witness']) is None or value['service']!=value['metrics_witness']['service']):return None
+    if 'financial_io' in value and (value['phase']!='FINANCIAL' or value['service']!='edge' or validated_financial_io(value['financial_io']) is None):return None
     for key,allowed in (('phase',QA_PHASES),('service',QA_SERVICES),('exception_type',QA_EXCEPTIONS)):
         if type(value[key]) is not str or value[key] not in allowed:return None
     if type(value['trace']) is not list or len(value['trace'])>6:return None
@@ -96,6 +135,7 @@ def validated_failure_metadata(value):
     result={'phase':value['phase'],'service':value['service'],'exception_type':value['exception_type'],'trace':[dict(f) for f in value['trace']]}
     if 'read_witness' in value:result['read_witness']=validated_read_witness(value['read_witness'])
     if 'metrics_witness' in value:result['metrics_witness']=validated_metrics_witness(value['metrics_witness'])
+    if 'financial_io' in value:result['financial_io']=validated_financial_io(value['financial_io'])
     return result
 def failure_metadata(error):
     context=getattr(error,'qa_context',None)
@@ -108,6 +148,7 @@ def failure_metadata(error):
     value={'phase':phase if type(phase) is str and phase in QA_PHASES else 'OTHER','service':service if type(service) is str and service in QA_SERVICES else 'OTHER','exception_type':type(error).__name__ if type(error).__name__ in QA_EXCEPTIONS else 'OTHER','trace':frames[-6:]}
     if hasattr(error,'qa_read_witness'):value['read_witness']=error.qa_read_witness
     if hasattr(error,'qa_metrics_witness'):value['metrics_witness']=error.qa_metrics_witness
+    if hasattr(error,'qa_financial_io'):value['financial_io']=error.qa_financial_io
     return validated_failure_metadata(value)
 
 
@@ -440,7 +481,7 @@ class Run:
                            'psql', '-X', '-qAt', '-U', 'bank', '-d', 'bank', '-v', 'ON_ERROR_STOP=1',
                            data=statement).strip()
 
-    def http(self, gateway, method, path, token, body=None, key=None, deadline=None):
+    def http(self, gateway, method, path, token, body=None, key=None, deadline=None, financial_io=None):
         need(gateway in ('gateway-g1', 'gateway-g2', 'edge'))
         timeout=20
         if deadline is not None:
@@ -455,16 +496,31 @@ class Run:
             need(path.startswith('/') and not path.startswith('//') and '\r' not in path and '\n' not in path)
             headers['Host'] = 'replica.fixture.local:8443'
             connection = EdgeConnection('replica.fixture.local', 8443, timeout=timeout, context=self.edge_context)
-            start = time.monotonic()
+            start = time.monotonic();io_stage='REQUEST_WRITE';io_status=None;io_primary=None
             try:
                 connection.request(method, path, body=None if body is None else json.dumps(body).encode(), headers=headers)
+                io_stage='RESPONSE_HEADERS'
                 response = connection.getresponse()
+                io_stage='RESPONSE_BODY';io_status=response.status
                 raw = response.read(65537)
                 need(len(raw) <= 65536)
                 return response.status, http_body(response.status, raw)
+            except (Exception,KeyboardInterrupt)as error:
+                if financial_io is not None and gateway=='edge' and method=='POST' and path=='/v1/payments' and getattr(_QA_CONTEXT,'phase','OTHER')=='FINANCIAL':
+                    try:
+                        witness=financial_io_failure(error,financial_io,io_stage,io_status,timeout,start,time.monotonic())
+                        if witness is not None:error.qa_financial_io=witness;error.qa_context={'phase':'FINANCIAL','service':'edge'};io_primary=error
+                    except (Exception,KeyboardInterrupt):pass
+                raise
             finally:
-                connection.close()
-                self.samples.append(time.monotonic() - start)
+                if io_primary is None:
+                    connection.close()
+                    self.samples.append(time.monotonic() - start)
+                else:
+                    try:connection.close()
+                    except (Exception,KeyboardInterrupt):io_primary.qa_financial_io['close_failed']=True
+                    try:self.samples.append(time.monotonic() - start)
+                    except (Exception,KeyboardInterrupt):pass
         request = urllib.request.Request('http://' + gateway + ':8080' + path,
                     data=None if body is None else json.dumps(body).encode(), headers=headers, method=method)
         start = time.monotonic()
@@ -484,14 +540,23 @@ class Run:
         if leases is None:return None
         return leases.acquire(role,deadline,scope,minimum) if fresh else leases.lease(role,deadline,scope,minimum)
 
-    def owner_http(self, gateway, method, path, role='sender', slot=0, body=None, key=None, deadline=None, lease=None, pace=False):
+    def owner_http(self, gateway, method, path, role='sender', slot=0, body=None, key=None, deadline=None, lease=None, pace=False, io_attempt=None):
         leases=getattr(self,'owner_leases',None)
-        if leases is None:return self.http(gateway,method,path,self.credentials[role]['tokens'][slot],body,key)
+        if leases is None:
+            options={}
+            if io_attempt is not None:
+                context=financial_io_context(io_attempt,deadline,None,None)
+                if context is not None:options['financial_io']=context
+            return self.http(gateway,method,path,self.credentials[role]['tokens'][slot],body,key,**options)
         selected=self.owner_pair(role,deadline) if lease is None else lease
         need(selected['role']==role)
         if lease is None or pace:leases.before_request(min(leases.end(deadline),selected['expires_at']))
         token,end=leases.token(selected,slot,deadline)
-        result=self.http(gateway,method,path,token,body,key,deadline=end)
+        options={}
+        if io_attempt is not None:
+            context=financial_io_context(io_attempt,deadline,selected['expires_at'],leases.deadline)
+            if context is not None:options['financial_io']=context
+        result=self.http(gateway,method,path,token,body,key,deadline=end,**options)
         if method=='GET' and result[0]==200:leases.observe(role,path,result[1])
         return result
 
@@ -570,8 +635,10 @@ class Run:
             self.inventory()
             self.docker('stop', '--time', '35', stopped, timeout=45)
             deadline = time.monotonic() + 180
+            replay_attempt=0
             while True:
-                code, replay = self.owner_http('edge', 'POST', '/v1/payments', slot=1, body=payload, key=key, deadline=deadline)
+                replay_attempt+=1
+                code, replay = self.owner_http('edge', 'POST', '/v1/payments', slot=1, body=payload, key=key, deadline=deadline, io_attempt=replay_attempt)
                 need(code in (200, 202, 503))
                 if code != 503:
                     need(canonical(replay['id']) == payment)

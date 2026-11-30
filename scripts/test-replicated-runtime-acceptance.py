@@ -496,5 +496,88 @@ class ColdWalletMetrics(unittest.TestCase):
         invalid=dict(stage='FETCH',service='wallet-b',http_status=503,exception_type='HTTPError',transport_reason='ConnectionRefusedError')
         self.assertIsNone(runner.validated_metrics_witness(invalid))
 
+class FinancialIOWitness(unittest.TestCase):
+    def fixture(self):
+        run=object.__new__(runner.Run);run.edge_context=object();run.samples=[];runner.qa_checkpoint('FINANCIAL');return run
+    def test_mocked_write_headers_body_failures_keep_identity_stage_and_private_data_out(self):
+        from unittest.mock import Mock
+        for stage,error in (('REQUEST_WRITE',ConnectionResetError('PRIVATE_CANARY')),('RESPONSE_HEADERS',runner.http.client.RemoteDisconnected('PRIVATE_CANARY')),('RESPONSE_BODY',runner.http.client.IncompleteRead(b'PRIVATE_CANARY'))):
+            run=self.fixture();clock=[10.];response=SimpleNamespace(status=202);connection=Mock()
+            def request(*args,**kwargs):
+                clock[0]+=.125
+                if stage=='REQUEST_WRITE':raise error
+            def headers():
+                clock[0]+=.25
+                if stage=='RESPONSE_HEADERS':raise error
+                return response
+            def read(*args):clock[0]+=.5;raise error
+            response.read=Mock(side_effect=read);connection.request.side_effect=request;connection.getresponse.side_effect=headers
+            context=runner.financial_io_context(2,100,80,1200)
+            with patch.object(runner,'EdgeConnection',return_value=connection),patch.object(runner.time,'monotonic',side_effect=lambda:clock[0]):
+                try:run.http('edge','POST','/v1/payments','PRIVATE_TOKEN',{'PRIVATE_PAYLOAD':'PRIVATE_CANARY'},'PRIVATE_KEY',deadline=80,financial_io=context)
+                except Exception as actual:self.assertIs(actual,error);original=actual
+                else:self.fail('Must preserve failure')
+            runner.qa_checkpoint('FINAL_INVENTORY');value=runner.failure_metadata(original);w=value['financial_io']
+            self.assertEqual(value['phase'],'FINANCIAL');self.assertEqual(value['service'],'edge');self.assertEqual(w['stage'],stage);self.assertEqual(w['attempt'],2);self.assertEqual(w['timeout_ms'],20000);self.assertEqual((w['case_remaining_ms'],w['lease_remaining_ms'],w['global_remaining_ms']),(90000,70000,1190000))
+            self.assertEqual(w['http_status'],202 if stage=='RESPONSE_BODY'else None);self.assertFalse(w['close_failed']);self.assertNotIn('PRIVATE',json.dumps(value));connection.request.assert_called_once();connection.close.assert_called_once()
+            self.assertEqual(response.read.call_count,1 if stage=='RESPONSE_BODY'else 0)
+    def test_primary_error_and_diagnostics_survive_close_failure_without_baseexception_catch(self):
+        from unittest.mock import Mock
+        run=self.fixture();primary=TimeoutError('PRIVATE_CANARY');connection=Mock();connection.getresponse.side_effect=primary;connection.close.side_effect=ConnectionResetError('PRIVATE_CLOSE_CANARY')
+        with patch.object(runner,'EdgeConnection',return_value=connection),patch.object(runner.time,'monotonic',return_value=10):
+            try:run.http('edge','POST','/v1/payments','token',{},'key',deadline=15,financial_io=runner.financial_io_context(1,100,15,1200))
+            except Exception as actual:self.assertIs(actual,primary)
+            else:self.fail('Must retain primary')
+        w=runner.failure_metadata(primary)['financial_io'];self.assertTrue(w['close_failed']);self.assertEqual(w['exception_type'],'TimeoutError');self.assertEqual(w['timeout_ms'],5000);self.assertEqual(w['lease_remaining_ms'],5000);self.assertNotIn('PRIVATE',json.dumps(w))
+    def test_successful503_stays_one_response_no_retry_no_extra_auth_or_witness(self):
+        from unittest.mock import Mock
+        run=self.fixture();connection=Mock();response=Mock(status=503);response.read.return_value=b'{"error":"service_unavailable"}';connection.getresponse.return_value=response
+        lease=dict(role='sender',expires_at=80);run.owner_pair=Mock(return_value=lease);run.owner_leases=SimpleNamespace(deadline=1200,end=lambda end:end,before_request=Mock(),token=lambda *a:('token',80))
+        with patch.object(runner,'EdgeConnection',return_value=connection),patch.object(runner.time,'monotonic',return_value=10):result=run.owner_http('edge','POST','/v1/payments',body={'amount_minor':125},key='same',deadline=100,io_attempt=3)
+        self.assertEqual(result,(503,{'error':'service_unavailable'}));run.owner_pair.assert_called_once();connection.request.assert_called_once();connection.getresponse.assert_called_once();response.read.assert_called_once();self.assertEqual(len(run.samples),1)
+    def test_expired_pre_dispatch_keeps_guard_and_does_not_create_io_attempt(self):
+        run=self.fixture()
+        with patch.object(runner,'EdgeConnection')as connection,patch.object(runner.time,'monotonic',return_value=10):
+            with self.assertRaises(runner.Failed)as error:run.http('edge','POST','/v1/payments','token',{},'key',deadline=10,financial_io=runner.financial_io_context(1,10,10,1200))
+        connection.assert_not_called();self.assertFalse(hasattr(error.exception,'qa_financial_io'))
+    def test_malformed_context_and_default_held_request_do_not_export_witness(self):
+        from unittest.mock import Mock
+        for context in (None,{'raw':'PRIVATE_CANARY'},runner.financial_io_context(True,100,80,1200)):
+            run=self.fixture();error=TimeoutError('PRIVATE_CANARY');connection=Mock();connection.getresponse.side_effect=error
+            with patch.object(runner,'EdgeConnection',return_value=connection),patch.object(runner.time,'monotonic',return_value=10):
+                with self.assertRaises(TimeoutError)as actual:run.http('edge','POST','/v1/payments','held',{},'key',financial_io=context)
+            self.assertIs(actual.exception,error);self.assertFalse(hasattr(error,'qa_financial_io'));connection.request.assert_called_once()
+    def test_unknown_exception_type_is_closed_other_and_legacy_scope_keeps_existing_timeout(self):
+        from unittest.mock import Mock
+        class PrivateCanaryException(Exception):pass
+        run=self.fixture();run.credentials={'sender':{'tokens':['held']}};error=PrivateCanaryException('PRIVATE_CANARY');connection=Mock();connection.getresponse.side_effect=error
+        with patch.object(runner,'EdgeConnection',return_value=connection)as factory,patch.object(runner.time,'monotonic',return_value=10):
+            try:run.owner_http('edge','POST','/v1/payments',body={},key='same',deadline=11,io_attempt=1)
+            except Exception as actual:self.assertIs(actual,error)
+        w=runner.failure_metadata(error)['financial_io'];self.assertEqual(w['exception_type'],'OTHER');self.assertIsNone(w['lease_remaining_ms']);self.assertIsNone(w['global_remaining_ms']);self.assertEqual(w['case_remaining_ms'],1000);self.assertEqual(factory.call_args.kwargs['timeout'],20);self.assertNotIn('PrivateCanary',json.dumps(w))
+    def test_scope_absence_old_failure_receipts_and_invalid_numeric_contexts_remain_closed(self):
+        value=dict(phase='FINANCIAL',service='OTHER',exception_type='OTHER',trace=[])
+        self.assertEqual(runner.validated_failure_metadata(value),value)
+        for attempt in (True,0,-1,1001):self.assertIsNone(runner.financial_io_context(attempt,100,80,1200))
+        for case in (None,True,float('inf'),float('nan')):self.assertIsNone(runner.financial_io_context(1,case,80,1200))
+        context=runner.financial_io_context(1,100,80,1200)
+        for timeout,start,now in ((0,10,11),(-1,10,11),(21,10,11),(20,10,float('nan')),(20,10,9)):
+            self.assertIsNone(runner.financial_io_failure(TimeoutError(),context,'RESPONSE_HEADERS',None,timeout,start,now))
+
+    def test_strict_schema_timing_bounds_and_parent_imports_reject_malformed_or_failed(self):
+        context=runner.financial_io_context(1,100,80,1200);w=runner.financial_io_failure(TimeoutError('PRIVATE_CANARY'),context,'RESPONSE_HEADERS',None,20,10,11)
+        self.assertIsNotNone(w);self.assertEqual(w['elapsed_ms'],1000)
+        value=dict(phase='FINANCIAL',service='edge',exception_type='OTHER',trace=[],financial_io=w)
+        self.assertIsNotNone(runner.validated_failure_metadata(value))
+        for key,bad in (('raw','PRIVATE_CANARY'),('attempt',True),('attempt',-1),('timeout_ms',20001),('elapsed_ms',-1),('lease_remaining_ms',float('inf')),('stage','PRIVATE_CANARY'),('exception_type','PRIVATE_CANARY'),('close_failed',1)):
+            changed=copy.deepcopy(value);changed['financial_io'][key]=bad;self.assertIsNone(runner.validated_failure_metadata(changed))
+        self.assertIsNone(runner.validated_failure_metadata(dict(value,phase='ELIGIBILITY')));self.assertIsNone(runner.validated_failure_metadata(dict(value,service='app-gateway')));self.assertIsNone(runner.validated_failure_metadata(dict(value,read_witness={})))
+        self.assertIsNone(runner.financial_io_context(1,float('nan'),80,1200));self.assertIsNone(runner.financial_io_context(True,100,80,1200));self.assertIsNone(runner.financial_io_failure(TimeoutError(),context,'RESPONSE_HEADERS',None,20,10,9))
+        capped=runner.financial_io_failure(TimeoutError(),context,'RESPONSE_HEADERS',None,20,10,4000);self.assertEqual(capped['elapsed_ms'],3600000);self.assertTrue(capped['timing_capped'])
+        spec=importlib.util.spec_from_file_location('financial_io_parent',SOURCE.with_name('prepare-replica-process.py'));parent=importlib.util.module_from_spec(spec);spec.loader.exec_module(parent)
+        parent.validate_optional_qa_failure({'failure_metadata':value})
+        with self.assertRaises(RuntimeError):parent.validate_optional_qa_failure({'failure_metadata':dict(value,financial_io=dict(w,raw='PRIVATE_CANARY'))})
+        with self.assertRaises(RuntimeError):parent.acceptance_receipt({'failure_metadata':value},'full','a'*40,'b'*64)
+
 if __name__ == '__main__':
     unittest.main()
