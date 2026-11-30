@@ -176,8 +176,11 @@ class ProductionProviderAcceptanceTransportSpec extends Specification {
         def transport=smsTransport(relay);def delivery=lease(Purpose.PHONE);def reader=java.net.http.HttpClient.newHttpClient()
         assert relaySend(relay,transport,delivery)
         def mapped=relay.messageId(delivery.deliveryId());peer.readMode=fault
+        Class rejectionType=fault=='extra'?com.arman.bank.authservice.domain.LoginProof.Failure:ProductionProviderAcceptanceController.Rejected
         when:ProductionProviderAcceptanceMigration.readSmsCode(reader,peer.origin(),peer.readKey,'+971501234567',mapped,new ProductionProviderAcceptanceController.Deadline())
-        then:thrown(ProductionProviderAcceptanceController.Rejected)
+        then:def rejection=thrown(rejectionType)
+        if(fault=='extra')assert rejection.error()==com.arman.bank.authservice.domain.LoginProof.Error.BAD_INPUT
+        else assert rejection.status==503
         cleanup:reader?.close();transport?.close();relay?.close();peer?.close()
         where:fault<<['wrong-id','wrong-recipient','wrong-purpose','wrong-code','extra','error']
     }
