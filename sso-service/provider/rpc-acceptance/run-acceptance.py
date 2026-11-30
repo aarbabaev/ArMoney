@@ -89,12 +89,52 @@ TARGETED_LOG_FIELDS={
     'production-controller':('controller_log_status','controller_fatal_class_ids',CONTROLLER_FATAL_MARKERS)}
 
 
+EDGE_DNS_ROLES=('CONTROLLER','GATEWAY','SSO','UNKNOWN')
+EDGE_DNS_REQUESTS=('BIND','OBSERVE_TOKEN','OUTCOMES','OTHER')
+EDGE_DNS_CONTEXT_LIMIT=8
+EDGE_DNS_HOSTS={'CONTROLLER':'production-controller','GATEWAY':'app-gateway','SSO':'sso-service'}
+EDGE_DNS_PATHS={'/fixture/historical-login-notice/v1/bind':'BIND',
+    '/fixture/historical-login-notice/v1/observe-token':'OBSERVE_TOKEN',
+    '/fixture/historical-login-notice/v1/outcomes':'OUTCOMES'}
+
+
+def edge_dns_contexts(raw):
+    """Same-entry marker association only; no line, hostname or URI is retained."""
+    require(type(raw) is bytes and len(raw)<=32768)
+    contexts=[]
+    def add(role='UNKNOWN',request='OTHER'):
+        item={'upstream_role':role,'request_kind':request}
+        if item not in contexts and len(contexts)<EDGE_DNS_CONTEXT_LIMIT:contexts.append(item)
+    def unique(pairs):
+        value={}
+        for key,item in pairs:
+            if key in value:raise ValueError()
+            value[key]=item
+        return value
+    for line in raw.splitlines()[:40]:
+        if not re.search(EDGE_PROXY_MARKERS['DNS_FAILURE'],line):continue
+        try:value=json.loads(line,object_pairs_hook=unique)
+        except (ValueError,UnicodeError,RecursionError):add();continue
+        if type(value) is not dict or type(value.get('msg')) is not str:add();continue
+        message=value['msg']
+        if not re.search(EDGE_PROXY_MARKERS['DNS_FAILURE'].decode('ascii'),message):add();continue
+        roles=[role for role,host in EDGE_DNS_HOSTS.items() if re.search(r'\blookup '+re.escape(host)+r'(?=[:\s]|$)',message)]
+        if len(roles)!=1:add();continue
+        request=value.get('request');uri=request.get('uri') if type(request) is dict else None
+        kind=EDGE_DNS_PATHS.get(uri,'OTHER') if type(uri) is str else 'OTHER'
+        add(roles[0],kind)
+    if not contexts and re.search(EDGE_PROXY_MARKERS['DNS_FAILURE'],raw):add()
+    return contexts
+
+
 def historical_failure_markers(service,raw):
     """Marker presence only, never a causal diagnosis or retained log content."""
     require(service in TARGETED_LOG_FIELDS and type(raw) is bytes and len(raw)<=32768)
     status,field,patterns=TARGETED_LOG_FIELDS[service]
     items=[name for name,pattern in patterns.items() if re.search(pattern,raw)]
-    return {status:'classified' if items else 'no_known_marker',field:items}
+    out={status:'classified' if items else 'no_known_marker',field:items}
+    if service=='acceptance-edge' and 'DNS_FAILURE' in items:out['edge_dns_contexts']=edge_dns_contexts(raw)
+    return out
 
 
 def closed_targeted_logs(value):
@@ -103,6 +143,9 @@ def closed_targeted_logs(value):
         if value.get(status) in ('classified','no_known_marker','unavailable'):out[status]=value[status]
         items=value.get(field)
         if type(items) is list and len(items)<=len(patterns) and all(type(item) is str and item in patterns for item in items) and len(set(items))==len(items):out[field]=items
+    contexts=value.get('edge_dns_contexts')
+    if type(contexts) is list and len(contexts)<=EDGE_DNS_CONTEXT_LIMIT and all(type(item) is dict and set(item)=={'upstream_role','request_kind'} and type(item['upstream_role']) is str and item['upstream_role'] in EDGE_DNS_ROLES and type(item['request_kind']) is str and item['request_kind'] in EDGE_DNS_REQUESTS for item in contexts):
+        if len({(item['upstream_role'],item['request_kind']) for item in contexts})==len(contexts):out['edge_dns_contexts']=[dict(item) for item in contexts]
     return out
 
 

@@ -22,6 +22,34 @@ SPEC.loader.exec_module(R)
 
 
 class HistoricalLogTests(unittest.TestCase):
+    def test_dns_contexts_bind_only_the_same_structured_entry(self):
+        entries=[{'msg':'dial tcp: lookup app-gateway on PRIVATE_IP: no such host','request':{'uri':'/v1/auth/sso?PRIVATE_TOKEN'}},
+            {'msg':'ordinary PRIVATE_CANARY','request':{'uri':'/fixture/historical-login-notice/v1/outcomes'}},
+            {'msg':'dial tcp: lookup production-controller: no such host','request':{'uri':'/fixture/historical-login-notice/v1/bind'}}]
+        raw=b'\n'.join(json.dumps(item).encode() for item in entries)
+        value=R.historical_failure_markers('acceptance-edge',raw)
+        self.assertEqual(value['edge_dns_contexts'],[{'upstream_role':'GATEWAY','request_kind':'OTHER'},{'upstream_role':'CONTROLLER','request_kind':'BIND'}])
+        self.assertNotIn('OUTCOMES',repr(value['edge_dns_contexts']));self.assertNotIn('PRIVATE',repr(value))
+        self.assertNotIn('app-gateway',repr(value))
+    def test_dns_unknown_malformed_ambiguous_and_exact_path_only(self):
+        rows=[b'PRIVATE_CANARY no such host',b'{"msg":"no such host"',
+            json.dumps({'msg':'lookup production-controller and lookup app-gateway: no such host','request':{'uri':'/fixture/historical-login-notice/v1/outcomes'}}).encode(),
+            b'{"msg":"lookup production-controller: no such host","msg":"duplicate"}',
+            json.dumps({'msg':'lookup production-controller: no such host','request':{'uri':'/fixture/historical-login-notice/v1/outcomes?PRIVATE'}}).encode()]
+        contexts=R.edge_dns_contexts(b'\n'.join(rows))
+        self.assertEqual(contexts,[{'upstream_role':'UNKNOWN','request_kind':'OTHER'},{'upstream_role':'CONTROLLER','request_kind':'OTHER'}])
+        with self.assertRaises(R.Refused):R.edge_dns_contexts(b' '*32769)
+        self.assertEqual(R.edge_dns_contexts(b'not-json private'),[])
+    def test_dns_context_count_and_receipt_fields_are_closed(self):
+        raw=b'\n'.join(json.dumps({'msg':'lookup '+host+': no such host','request':{'uri':path}}).encode() for host in R.EDGE_DNS_HOSTS.values() for path in [*R.EDGE_DNS_PATHS,'/other'])
+        contexts=R.edge_dns_contexts(raw)
+        self.assertEqual(len(contexts),8);self.assertEqual(len({tuple(v.values()) for v in contexts}),8)
+        value={'phase':'historical_login_notice','status':'not_verified','edge_dns_contexts':contexts,'private':'PRIVATE_CANARY'}
+        receipt=R.sanitized_child_receipts([json.dumps(value).encode()+b'\n',b''])[0]
+        self.assertEqual(receipt['edge_dns_contexts'],contexts);self.assertNotIn('PRIVATE',repr(receipt))
+        for bad in ([{'upstream_role':'PRIVATE','request_kind':'OUTCOMES'}],contexts+[contexts[0]],[dict(contexts[0],raw='PRIVATE')],[contexts[0],contexts[0]]):
+            self.assertNotIn('edge_dns_contexts',R.closed_targeted_logs({'edge_dns_contexts':bad}))
+
     def test_targeted_markers_emit_only_fixed_presence_labels(self):
         raw=b'PRIVATE_CANARY connect: connection refused EOF tls: java.lang.NoClassDefFoundError org.postgresql.util.PSQLException'
         edge=R.historical_failure_markers('acceptance-edge',raw)
