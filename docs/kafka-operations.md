@@ -321,6 +321,13 @@ closed retry categories exclude identifiers, payloads, SQL results and exception
 messages. These observations change no predicate, action, retry or time budget
 and do not establish a cause or successful recovery for a failed run.
 
+HTTP acceptance probes have an explicit admitted create/remove lifecycle.
+One control-plane lock protects complete inventory snapshots and those
+mutations, while attached HTTP execution stays outside the lock with eight
+workers. Initial inventory precedes the original single 45-second operation
+budget; cleanup consumes its remainder. An uncertain or exhausted cleanup
+remains a failure and leaves the known actor for normal owned-project cleanup.
+
 ## Assigned #32 persistence scope checkpoint (proposal, not implemented)
 
 The orchestrator's scope decision assigns #31 broker infrastructure, security and

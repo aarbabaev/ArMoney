@@ -5,6 +5,7 @@ real-adapter acceptance launchers, not production fault switches or mock money.
 """
 import argparse
 import concurrent.futures
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -52,7 +53,7 @@ KAFKA_SETUP_STEPS = frozenset(('PREPARE_CREDENTIALS', 'CREATE_NODES', 'INVENTORY
 LOAD_STEPS=frozenset(('AUDIT_ABSENT','CREATE_PAIRS','STOP_BROKERS','ADMIT_PENDING','UNIQUE_IDS','KILL_HANDLERS','RESTORE_BROKERS','WAIT_GROUPS','FINISH_PAYMENTS','CATCH_UP','ASSERT_PAYMENTS','RESTORE_HANDLERS'))
 INVENTORY_CLAUSES=frozenset(('RESOURCE_LIST','BANK_ROW','BANK_LABELS','BANK_NAME','BANK_IMAGE','BANK_USER','BANK_MOUNTS','BANK_CAPABILITIES','BANK_IDENTITY','BANK_VOLUMES','BANK_NETWORK','NETWORK_ONEOFF','KAFKA_ROW','KAFKA_VOLUMES','KAFKA_NETWORK','COMPLETE_GRAPH'))
 DIAGNOSTIC_ROLES=frozenset((*APPS,*DBS,*FIXTURES,*K.NODES,'curl-client','fault-helper'))
-DIAGNOSTIC_FUNCTIONS=frozenset(('need','concurrent_recovery_load','admit','finish','inventory','inventory_once','bank_row','fault_row','change','http','sql','expect','group_members','terminal','assert_payment','eventually','scenario_pair','make_owner','boundary_case','begin_fixture','end_fixture','read_boundary','release_fixture','fixture_command','drain','caught_up','group_offsets','peer_marked'))
+DIAGNOSTIC_FUNCTIONS=frozenset(('need','concurrent_recovery_load','admit','finish','inventory','inventory_once','bank_row','fault_row','change','http','sql','expect','group_members','terminal','assert_payment','eventually','scenario_pair','make_owner','inventory_snapshot','http_probe','admit_http_probe','control','boundary_case','begin_fixture','end_fixture','read_boundary','release_fixture','fixture_command','drain','caught_up','group_offsets','peer_marked'))
 _DIAGNOSTIC=threading.local()
 STALE_STEPS=frozenset(('SETUP','DRAIN','ADMISSION','MARKER','SNAPSHOT','OFFSET','EXPIRY','PEER_CLAIM','RELEASE_CUSTODY','ACK_WITNESS','SNAPSHOT_STABLE','AUDIT_STABLE','RESTORE','TERMINAL','FINANCIAL_RECONCILE'))
 RETRY_CATEGORIES=frozenset(('NONE','SAGA_GUARD','KAFKA_GUARD','PREDICATE_NOT_MET'))
@@ -105,6 +106,8 @@ def closed_failure(error):
               'errors': [], 'format_stage': 'UNKNOWN', 'format_reason': 'UNCLASSIFIED',
               'storage_tool_category': 'UNKNOWN'}
     record['saga_diagnostic']=load_diagnostic(error)
+    if getattr(error,'inventory_reason',None)=='INSPECT_LISTED_CONTAINER':record['inventory_reason']='INSPECT_LISTED_CONTAINER'
+    if getattr(error,'http_cleanup_verified',None) is False:record['http_cleanup_verified']=False
     stale=stale_diagnostic(error)
     if stale is not None:record['stale_diagnostic']=stale
     if not isinstance(error, K.Failed):
@@ -291,6 +294,8 @@ class SagaSmoke:
         self.project = project
         self.kafka = DiagnosedKafka(marker['kafka_project'])
         self.kafka.env = {k: v for k, v in self.kafka.env.items() if not k.upper().startswith('SAGA_')}
+        self.control_lock=threading.RLock()
+        self.http_owned={}
         self.known = {}
         self.owned = False
         self.env = None
@@ -323,7 +328,18 @@ class SagaSmoke:
         checkpoint['status'] = 'COMPLETED'
         return value
 
+    @contextlib.contextmanager
+    def control(self):
+        deadline=getattr(_DIAGNOSTIC,'http_deadline',None)
+        wait=90 if deadline is None else max(0,deadline-time.monotonic())
+        need(wait>0 and self.control_lock.acquire(timeout=wait))
+        try:yield
+        finally:self.control_lock.release()
+
     def docker(self, *args, input=None, timeout=90, check=True):
+        deadline=getattr(_DIAGNOSTIC,'http_deadline',None)
+        if deadline is not None:
+            remaining=deadline-time.monotonic();need(remaining>0);timeout=min(timeout,remaining)
         result = subprocess.run(['docker', '--host', HOST, *args], env=self.kafka.env,
                                 input=input, text=True, capture_output=True, timeout=timeout)
         if check:
@@ -471,6 +487,9 @@ class SagaSmoke:
             self.fault_id = None
 
     def inventory(self, complete=True):
+        with self.control():return self.inventory_snapshot(complete)
+
+    def inventory_snapshot(self, complete=True):
         # Read-only snapshots may race bounded one-off HTTP probes. Every retry
         # still performs full admission; no unknown resource is exempted.
         for attempt in range(3):
@@ -486,7 +505,10 @@ class SagaSmoke:
         services = {}
         bridges = set()
         for cid in bank_ids:
-            row = json.loads(self.docker('inspect', cid).stdout)[0]
+            inventory_clause('RESOURCE_LIST')
+            try:row = json.loads(self.docker('inspect', cid).stdout)[0]
+            except BaseException as error:
+                error.inventory_reason='INSPECT_LISTED_CONTAINER';raise
             service, identity, oneoff = self.bank_row(row)
             if not oneoff:
                 need(service not in services)
@@ -570,12 +592,64 @@ class SagaSmoke:
         if body is not None:
             config += ['header = "Content-Type: application/json"', 'data = ' + json.dumps(json.dumps(body))]
         self.inventory()
-        result = self.compose('run', '--rm', '--no-deps', '-T', '--name', self.project + '-probe-' + uuid.uuid4().hex, 'curl-client',
-                              '--silent', '--show-error', '--max-time', '25', '--max-filesize', '131072',
-                              '--write-out', '\n%{http_code}', '--config', '-', input='\n'.join(config), timeout=45)
+        result = self.http_probe('\n'.join(config))
         raw, status = result.stdout.rsplit('\n', 1)
         need(len(raw.encode()) <= 131072 and re.fullmatch('[0-9]{3}', status) is not None)
         return int(status), json.loads(raw) if raw else None
+
+    def admit_http_probe(self,row,identity,name,args,defaults):
+        need(self.http_owned.get(identity)==name)
+        service,cid,oneoff=self.bank_row(row)
+        need(service=='curl-client' and cid==identity and oneoff and row['Name']=='/'+name)
+        config=row['Config'];host=row['HostConfig']
+        need(config.get('Cmd')==list(args) and config.get('Entrypoint')==defaults.get('Entrypoint') and config.get('User')==defaults.get('User','') and config.get('Env')==defaults.get('Env'))
+        need(config.get('OpenStdin') is True and not config.get('Tty') and not host.get('AutoRemove'))
+        need(host.get('Memory')==64*1024**2 and host.get('PidsLimit')==32 and not row['Mounts'])
+        need(host.get('NetworkMode')==self.project+'_bank' and not any(host.get(key) for key in ('PidMode','UTSMode','UsernsMode','DeviceRequests','Binds')))
+        return row
+
+    def http_probe(self,config):
+        # The original initial inventory precedes the single45second operation.
+        deadline=time.monotonic()+45;_DIAGNOSTIC.http_deadline=deadline
+        args=('--silent','--show-error','--max-time','25','--max-filesize','131072','--write-out','\n%{http_code}','--config','-')
+        name=self.project+'-probe-'+uuid.uuid4().hex;identity=None;defaults=None;primary=None;created=False
+        try:
+            with self.control():
+                need(self.owned and hashlib.sha256(self.compose_path.read_bytes()).digest()==self.compose_hash)
+                need(not self.docker('ps','-aq','--filter','name=^/'+name+'$').stdout.strip())
+                defaults=json.loads(self.docker('image','inspect',self.marker['images']['curl']).stdout)[0]['Config']
+                labels={'com.docker.compose.project':self.project,'com.docker.compose.service':'curl-client','com.docker.compose.oneoff':'True','com.docker.compose.project.config_files':str(self.compose_path),'io.armoney.saga-fixture':self.token}
+                command=['create','--interactive','--name',name,'--network',self.project+'_bank','--read-only','--cap-drop','ALL','--security-opt','no-new-privileges:true','--memory',str(64*1024**2),'--pids-limit','32']
+                for key,value in labels.items():command+=['--label',key+'='+value]
+                created=True
+                identity=self.docker(*command,self.marker['images']['curl'],*args).stdout.strip();need(re.fullmatch('[a-f0-9]{64}',identity))
+                self.http_owned[identity]=name
+                self.admit_http_probe(json.loads(self.docker('inspect',identity).stdout)[0],identity,name,args,defaults)
+            # Attach/network waiting is deliberately outside the shared control lock.
+            remaining=deadline-time.monotonic()-8;need(remaining>0)
+            result=self.docker('start','--attach','--interactive',identity,input=config,timeout=remaining)
+            with self.control():
+                row=self.admit_http_probe(json.loads(self.docker('inspect',identity).stdout)[0],identity,name,args,defaults)
+                need(not row['State']['Running'] and row['State']['ExitCode']==0)
+            return result
+        except BaseException as error:
+            primary=error;raise
+        finally:
+            cleanup_ok=not created
+            if identity in self.http_owned:
+                try:
+                    with self.control():
+                        self.admit_http_probe(json.loads(self.docker('inspect',identity).stdout)[0],identity,name,args,defaults)
+                        self.docker('rm','-f',identity)
+                        need(identity not in self.docker('ps','-aq','--no-trunc').stdout.split())
+                        self.http_owned.pop(identity,None);cleanup_ok=True
+                except BaseException:
+                    cleanup_ok=False
+            del _DIAGNOSTIC.http_deadline
+            if not cleanup_ok:
+                if primary is not None:primary.http_cleanup_verified=False
+                else:
+                    error=Failed('HTTP probe cleanup unverified; private details withheld');error.http_cleanup_verified=False;raise error
 
     def expect(self, statuses, result):
         need(result[0] in statuses)

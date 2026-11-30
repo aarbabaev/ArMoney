@@ -94,6 +94,113 @@ class Entrypoint(unittest.TestCase):
         self.assertIn('need(not interrupted and returncode == 0', BODY)
 
 
+class HttpProbeLifecycle(unittest.TestCase):
+    def fixture(self,directory,barrier=None,network_started=None,network_release=None,removed=None,bad_image=False,bad_owner=False,timeout=False,cleanup_fail=False):
+        import threading
+        from types import SimpleNamespace
+        smoke=SAGA.SagaSmoke.__new__(SAGA.SagaSmoke);smoke.project='armoney-saga-test-'+'a'*32;smoke.token='a'*32
+        smoke.control_lock=threading.RLock();smoke.http_owned={};smoke.known={};smoke.owned=True
+        smoke.compose_path=Path(directory)/'compose.json';smoke.compose_path.write_text('immutable');smoke.compose_hash=SAGA.hashlib.sha256(smoke.compose_path.read_bytes()).digest()
+        image='sha256:'+'b'*64;smoke.marker={'images':{'curl':image}};smoke.kafka=SimpleNamespace(project='armoney-kafka-test-'+'a'*32,env={})
+        should_timeout=timeout
+        defaults={'User':'curl_user','Entrypoint':['curl'],'Env':['PATH=/usr/bin']};rows={};calls=[];counter=[0]
+        def docker(*args,input=None,timeout=90,check=True):
+            calls.append((args,input,timeout))
+            if args[:2]==('image','inspect'):value=json.dumps([{'Config':defaults}])
+            elif args[0]=='ps':value='\n'.join(rows) if '--no-trunc' in args else ''
+            elif args[0]=='create':
+                counter[0]+=1;identity=f'{counter[0]:064x}';labels={args[i+1].split('=',1)[0]:args[i+1].split('=',1)[1] for i,v in enumerate(args) if v=='--label'};name=args[args.index('--name')+1];command=list(args[args.index(image)+1:])
+                if bad_owner:labels['com.docker.compose.project']='foreign-project'
+                rows[identity]={'Id':identity,'Name':'/'+name,'Image':'sha256:'+'c'*64 if bad_image else image,'Config':dict(defaults,Labels=labels,Cmd=command,OpenStdin=True,Tty=False),'HostConfig':{'ReadonlyRootfs':True,'CapDrop':['ALL'],'SecurityOpt':['no-new-privileges:true'],'Memory':64*1024**2,'PidsLimit':32,'AutoRemove':False,'NetworkMode':smoke.project+'_bank'},'NetworkSettings':{'Networks':{smoke.project+'_bank':{}},'Ports':{}},'Mounts':[],'State':{'Running':False,'ExitCode':0}}
+                value=identity
+            elif args[0]=='inspect':value=json.dumps([rows[args[1]]])
+            elif args[0]=='start':
+                if network_started:network_started.set()
+                if barrier:barrier.wait(timeout=3)
+                if network_release:self.assertTrue(network_release.wait(timeout=3))
+                if should_timeout:raise subprocess.TimeoutExpired(['docker','start'],1)
+                value='{}\n202'
+            elif args[0]=='rm':
+                if cleanup_fail:raise SAGA.Failed('private-cleanup-canary')
+                rows.pop(args[-1]);value=''
+                if removed:removed.set()
+            else:raise AssertionError('Unexpected fake control operation')
+            return subprocess.CompletedProcess(args,0,value,'')
+        smoke.docker=docker
+        return smoke,rows,calls
+    def test_eight_network_requests_overlap_and_configuration_is_stdin_only(self):
+        import concurrent.futures,threading
+        with tempfile.TemporaryDirectory()as directory:
+            smoke,rows,calls=self.fixture(directory,barrier=threading.Barrier(8))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8)as pool:results=list(pool.map(lambda _:smoke.http_probe('PRIVATE_CONFIG_CANARY'),range(8)))
+            self.assertEqual(len(results),8);self.assertFalse(rows);self.assertFalse(smoke.http_owned)
+            for args,data,seconds in calls:
+                self.assertNotIn('PRIVATE_CONFIG_CANARY',str(args));self.assertNotIn('--rm',args)
+                if data is not None:self.assertEqual(args[0],'start');self.assertEqual(data,'PRIVATE_CONFIG_CANARY')
+                self.assertLessEqual(seconds,90)
+    def test_list_to_inspect_snapshot_blocks_concurrent_probe_removal(self):
+        import threading
+        with tempfile.TemporaryDirectory()as directory:
+            started=threading.Event();release_network=threading.Event();listed=threading.Event();release_snapshot=threading.Event();removed=threading.Event();errors=[]
+            smoke,rows,calls=self.fixture(directory,network_started=started,network_release=release_network,removed=removed)
+            def snapshot(complete):listed.set();self.assertTrue(release_snapshot.wait(timeout=3));return 'fully-inspected'
+            smoke.inventory_snapshot=snapshot
+            def request():
+                try:smoke.http_probe('PRIVATE_CONFIG_CANARY')
+                except BaseException as e:errors.append(e)
+            http=threading.Thread(target=request);http.start();self.assertTrue(started.wait(timeout=3))
+            inventory=threading.Thread(target=smoke.inventory);inventory.start();self.assertTrue(listed.wait(timeout=3));release_network.set()
+            self.assertFalse(removed.wait(timeout=.05));release_snapshot.set();http.join(timeout=3);inventory.join(timeout=3)
+            self.assertFalse(http.is_alive());self.assertFalse(inventory.is_alive());self.assertFalse(errors);self.assertTrue(removed.is_set())
+    def test_unowned_actor_is_not_started_or_removed(self):
+        with tempfile.TemporaryDirectory()as directory:
+            smoke,rows,calls=self.fixture(directory,bad_owner=True)
+            with self.assertRaises(SAGA.Failed):smoke.http_probe('PRIVATE_CONFIG_CANARY')
+            self.assertFalse(any(args[0] in ('start','rm')for args,_,_ in calls));self.assertTrue(smoke.http_owned)
+
+    def test_listed_container_inspect_failure_reports_only_closed_reason(self):
+        smoke=SAGA.SagaSmoke.__new__(SAGA.SagaSmoke);smoke.resources=lambda:(['a'*64],[],[])
+        def disappeared(*args,**kw):raise SAGA.Failed('PRIVATE_INSPECT_STDERR_CANARY')
+        smoke.docker=disappeared
+        try:smoke.inventory_once()
+        except SAGA.Failed as error:report=SAGA.closed_failure(error)
+        else:self.fail('Expected missing listed container guard')
+        self.assertEqual(report['inventory_reason'],'INSPECT_LISTED_CONTAINER');self.assertNotIn('PRIVATE_INSPECT_STDERR_CANARY',json.dumps(report))
+
+    def test_single_deadline_clips_controls_and_expiry_retains_known_actor(self):
+        with tempfile.TemporaryDirectory()as directory:
+            smoke,rows,calls=self.fixture(directory);clock=[0];original=smoke.docker
+            def elapsed(*args,**kwargs):
+                result=original(*args,**kwargs)
+                if args[0]=='start':clock[0]=46
+                return result
+            smoke.docker=elapsed
+            with patch.object(SAGA.time,'monotonic',side_effect=lambda:clock[0]):
+                try:smoke.http_probe('PRIVATE_CONFIG_CANARY')
+                except SAGA.Failed as error:value=SAGA.closed_failure(error)
+                else:self.fail('Expired operation must fail')
+            self.assertFalse(value['http_cleanup_verified']);self.assertTrue(smoke.http_owned);self.assertFalse(any(args[0]=='rm'for args,_,_ in calls));self.assertFalse(hasattr(SAGA._DIAGNOSTIC,'http_deadline'))
+            SAGA._DIAGNOSTIC.http_deadline=100
+            try:
+                result=subprocess.CompletedProcess([],0,'','')
+                with patch.object(SAGA.time,'monotonic',side_effect=[60,70]),patch.object(SAGA.subprocess,'run',return_value=result)as command:
+                    SAGA.SagaSmoke.docker(smoke,'inspect','known',timeout=90);SAGA.SagaSmoke.docker(smoke,'inspect','known',timeout=90)
+                self.assertEqual([v.kwargs['timeout']for v in command.call_args_list],[40,30])
+            finally:del SAGA._DIAGNOSTIC.http_deadline
+
+    def test_unknown_actor_never_starts_and_timeout_cleanup_uncertainty_fails_closed(self):
+        for bad,timeout,cleanup in ((True,False,False),(False,True,False),(False,True,True)):
+            with tempfile.TemporaryDirectory()as directory:
+                smoke,rows,calls=self.fixture(directory,bad_image=bad,timeout=timeout,cleanup_fail=cleanup)
+                try:smoke.http_probe('PRIVATE_CONFIG_CANARY')
+                except BaseException as error:failure=SAGA.closed_failure(error)
+                else:self.fail('Expected fail-closed probe operation')
+                if bad:self.assertFalse(any(args[0]=='start' for args,_,_ in calls))
+                if cleanup or bad:self.assertFalse(failure['http_cleanup_verified']);self.assertTrue(smoke.http_owned)
+                else:self.assertFalse(rows)
+                self.assertNotIn('PRIVATE_CONFIG_CANARY',json.dumps(failure));self.assertFalse(hasattr(SAGA._DIAGNOSTIC,'http_deadline'))
+
+
 class StaleDiagnostics(unittest.TestCase):
     def test_actual_boundary_marker_failure_keeps_original_substep_after_restore(self):
         smoke=SAGA.SagaSmoke.__new__(SAGA.SagaSmoke);smoke.report={};events=[]
