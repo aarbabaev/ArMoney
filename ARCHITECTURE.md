@@ -266,6 +266,10 @@ The same generated variant orders SNI rejection before proxy handlers and adds
 unmatched-Host 404 fallbacks on both private listeners. Independent QA must verify
 all six cross-origin rejections and both valid owner-scoped routes; collecting a
 technical matrix does not establish runtime or banking acceptance.
+Full's sequential replica-eligibility reads respect the existing shared Auth
+admission rate within QA's original deadline after the authority seal, retaining all 240
+requests and correctness assertions. This is paced routing evidence, not a
+throughput claim; quota and concurrent financial cases remain separate checks.
 
 ### Kafka and Saga implementation candidate
 

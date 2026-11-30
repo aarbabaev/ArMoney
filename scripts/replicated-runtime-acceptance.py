@@ -50,8 +50,8 @@ def qa_checkpoint(phase):
     _QA_CONTEXT.phase=phase if phase in QA_PHASES else 'OTHER';_QA_CONTEXT.service='OTHER'
 def qa_service(service):_QA_CONTEXT.service=service if service in QA_SERVICES else 'OTHER'
 def validated_read_witness(value):
-    if type(value) is not dict or set(value)!={'stage','endpoint','gateway','iteration','status'}:return None
-    for key,allowed in (('stage',('BOTH_UP_INITIAL','SECONDARY_DOWN','READMITTED')),('endpoint',('AUTH_ME','USER_ME','WALLETS','PAYMENTS','WALLET_BALANCE')),('gateway',('G1','G2'))):
+    if type(value) is not dict or set(value)!={'stage','endpoint','gateway','iteration','status','response_code'}:return None
+    for key,allowed in (('stage',('BOTH_UP_INITIAL','SECONDARY_DOWN','READMITTED')),('endpoint',('AUTH_ME','USER_ME','WALLETS','PAYMENTS','WALLET_BALANCE')),('gateway',('G1','G2')),('response_code',('service_unavailable','auth_unavailable','OTHER','ABSENT'))):
         if type(value[key]) is not str or value[key] not in allowed:return None
     if type(value['iteration']) is not int or not 0<=value['iteration']<=15:return None
     if type(value['status']) is not int or not 100<=value['status']<=599:return None
@@ -411,8 +411,11 @@ class Run:
                            'psql', '-X', '-qAt', '-U', 'bank', '-d', 'bank', '-v', 'ON_ERROR_STOP=1',
                            data=statement).strip()
 
-    def http(self, gateway, method, path, token, body=None, key=None):
+    def http(self, gateway, method, path, token, body=None, key=None, deadline=None):
         need(gateway in ('gateway-g1', 'gateway-g2', 'edge'))
+        timeout=20
+        if deadline is not None:
+            remaining=deadline-time.monotonic();need(remaining>0);timeout=min(timeout,remaining)
         headers = {'Content-Type': 'application/json'}
         if token is not None:
             headers['Authorization'] = 'Bearer ' + token
@@ -422,7 +425,7 @@ class Run:
             need(self.edge_context is not None)
             need(path.startswith('/') and not path.startswith('//') and '\r' not in path and '\n' not in path)
             headers['Host'] = 'replica.fixture.local:8443'
-            connection = EdgeConnection('replica.fixture.local', 8443, timeout=20, context=self.edge_context)
+            connection = EdgeConnection('replica.fixture.local', 8443, timeout=timeout, context=self.edge_context)
             start = time.monotonic()
             try:
                 connection.request(method, path, body=None if body is None else json.dumps(body).encode(), headers=headers)
@@ -437,7 +440,7 @@ class Run:
                     data=None if body is None else json.dumps(body).encode(), headers=headers, method=method)
         start = time.monotonic()
         try:
-            response = urllib.request.build_opener(NoRedirect).open(request, timeout=20)
+            response = urllib.request.build_opener(NoRedirect).open(request, timeout=timeout)
         except urllib.error.HTTPError as error:
             response = error
         with response:
@@ -765,26 +768,38 @@ class Run:
             need(time.monotonic() < deadline)
             time.sleep(0.2)
 
-    def reads(self, count=8, stage='BOTH_UP_INITIAL'):
+    def reads(self, count=8, stage='BOTH_UP_INITIAL', pacing=None):
         sender = self.credentials['sender']
         paths = ('/v1/auth/me', '/v1/users/me', '/v1/wallets', '/v1/payments',
                  '/v1/wallets/' + canonical(sender['wallet_id']) + '/balance',
                  '/v1/wallets/' + canonical(sender['wallet_id']) + '/balance')
         for index in range(count):
             for path in paths:
-                code, _ = self.http(('gateway-g1', 'gateway-g2')[index % 2], 'GET', path, sender['tokens'][index % 2])
+                options={}
+                if pacing is not None:
+                    now=time.monotonic();need(now<pacing['deadline'])
+                    while now<pacing['next_at']:
+                        time.sleep(min(pacing['next_at']-now,pacing['deadline']-now))
+                        now=time.monotonic();need(now<pacing['deadline'])
+                    pacing['next_at']=now+0.5
+                    options['deadline']=pacing['deadline']
+                code, body = self.http(('gateway-g1', 'gateway-g2')[index % 2], 'GET', path, sender['tokens'][index % 2], **options)
                 try:
                     need(code == 200)
                 except Failed as error:
                     # Capture only the actual failed response, never a shared last request.
-                    error.qa_read_witness={'stage':stage,'endpoint':('AUTH_ME','USER_ME','WALLETS','PAYMENTS','WALLET_BALANCE','WALLET_BALANCE')[paths.index(path)],'gateway':('G1','G2')[index % 2],'iteration':index,'status':code}
+                    response_code=body.get('error') if type(body) is dict and 'error' in body else None
+                    response_code=('ABSENT' if type(body) is not dict or 'error' not in body else response_code if type(response_code) is str and response_code in ('service_unavailable','auth_unavailable') else 'OTHER')
+                    error.qa_read_witness={'response_code':response_code,'stage':stage,'endpoint':('AUTH_ME','USER_ME','WALLETS','PAYMENTS','WALLET_BALANCE','WALLET_BALANCE')[paths.index(path)],'gateway':('G1','G2')[index % 2],'iteration':index,'status':code}
                     raise
+                if pacing is not None:need(time.monotonic()<pacing['deadline'])
 
-    def eligibility(self):
+    def eligibility(self, deadline=None):
+        pacing=None if deadline is None else {'deadline':deadline,'next_at':time.monotonic()}
         self.sessions()
         self.wait(lambda: all(e['eligible'] for rows in self.snapshots().values() for e in rows.values()))
         before = self.snapshots()
-        self.reads(16)
+        self.reads(16, pacing=pacing)
         after = self.snapshots()
         need(all(after[alias][key]['started_attempts'] > entry['started_attempts']
                  for alias, rows in before.items() for key, entry in rows.items()))
@@ -798,7 +813,7 @@ class Run:
                 return snapshots if all(not entry['eligible'] and entry['lastSuccessAgeMs'] >= 5000
                     for rows in snapshots.values() for key, entry in rows.items() if '-b:' in key) else None
             removed_snapshot = self.wait(removed, 30)
-            self.reads(8, stage='SECONDARY_DOWN')
+            self.reads(8, stage='SECONDARY_DOWN', pacing=pacing)
             stable = self.snapshots(('gateway-g1', 'gateway-g2', 'wallet-a'))
             need(all(stable[alias][key]['started_attempts'] == entry['started_attempts']
                      for alias, rows in removed_snapshot.items() for key, entry in rows.items() if '-b:' in key))
@@ -807,7 +822,7 @@ class Run:
             self.docker('start', *stopped)
         self.wait(lambda: all(e['eligible'] for rows in self.snapshots().values() for e in rows.values()), 45)
         before = self.snapshots()
-        self.reads(16, stage='READMITTED')
+        self.reads(16, stage='READMITTED', pacing=pacing)
         after = self.snapshots()
         need(all(after[alias][key]['started_attempts'] > entry['started_attempts']
                  for alias, rows in before.items() for key, entry in rows.items()))
@@ -1128,7 +1143,7 @@ def main():
         passed='PASS' if args.phase=='full' else 'PASS_SCOPED'
         if args.phase in ('eligibility', 'legacy-complete', 'full'):
             qa_checkpoint('ELIGIBILITY')
-            result['eligibility_witnesses'] = run.eligibility()
+            result['eligibility_witnesses'] = run.eligibility(deadline=deadline) if args.phase=='full' else run.eligibility()
             result['cases']['replica-eligibility'] = passed
         if args.phase in ('financial', 'legacy-complete', 'full'):
             qa_checkpoint('FINANCIAL')

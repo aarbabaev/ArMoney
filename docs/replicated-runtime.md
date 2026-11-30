@@ -237,6 +237,26 @@ receipts retain their unverified managed-authority status. Quota bootstrap keeps
 its decimal-string wire format; the marker builder validates a canonical positive
 ASCII value and converts it to the integer required by the strict QA contract.
 
+Managed Full replica-eligibility reads verify sequential routing, retirement and
+readmission correctness, not throughput. They preserve all 240 requests (96 with
+both replicas up, 48 with secondaries stopped, 96 after readmission), gateway and
+token alternation, strict HTTP-200 checks, and endpoint-attempt/age assertions.
+Their first attempts are spaced at least 0.5 seconds apart to respect the
+existing shared Auth writer admission budget: a 20-credit burst and two credits
+per second across both Auth instances. No rejected request is retried, and no
+admission credit is reset or increased.
+
+Pacing and each read consume the original 1200-second QA managed-proof deadline,
+anchored before QA ReplicaLive/session/wallet preparation, after the parent's
+genuine-authority seal. Read timeouts are capped by its remaining
+time; expiry fails before another request. The minimum spacing costs 119.5
+seconds plus actual work, which must fit the remaining budget without an
+extension. Other modes, quota-flood tests and concurrent financial cases retain
+their behavior. Failed reads retain only closed stage, endpoint, gateway,
+iteration, status and same-response error-code categories. These observations
+do not prove that an earlier 503 was caused by admission exhaustion. Actual
+Full acceptance remains required.
+
 Native delivery failures may include closed diagnostic enums. V2 adds cached
 worker state and global fixture SMTP health; a missing worker observation does
 not prove that SQL never claimed the delivery. V3 also binds the actual request

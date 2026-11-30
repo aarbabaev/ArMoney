@@ -26,10 +26,10 @@ class ReplicaBuilder(unittest.TestCase):
         with self.assertRaises(RuntimeError):m.acceptance_receipt({'failure_metadata':value},'full','a'*40,'b'*64)
 
     def test_parent_read_failure_witness_is_strict_and_never_success(self):
-        witness=dict(stage='BOTH_UP_INITIAL',endpoint='USER_ME',gateway='G1',iteration=0,status=503)
+        witness=dict(stage='BOTH_UP_INITIAL',endpoint='USER_ME',gateway='G1',iteration=0,status=503,response_code='ABSENT')
         metadata=dict(phase='ELIGIBILITY',service='OTHER',exception_type='Failed',trace=[],read_witness=witness)
         m.validate_optional_qa_failure({'failure_metadata':metadata})
-        for changed in (dict(witness,status=True),dict(witness,raw='PRIVATE_CANARY'),dict(witness,gateway='PRIVATE_CANARY'),dict(witness,stage='UNKNOWN')):
+        for changed in (dict(witness,status=True),dict(witness,raw='PRIVATE_CANARY'),dict(witness,gateway='PRIVATE_CANARY'),dict(witness,stage='UNKNOWN'),dict(witness,response_code='PRIVATE_CANARY')):
             with self.assertRaises(RuntimeError):m.validate_optional_qa_failure({'failure_metadata':dict(metadata,read_witness=changed)})
         with self.assertRaises(RuntimeError):m.acceptance_receipt({'failure_metadata':metadata},'full','a'*40,'b'*64)
 

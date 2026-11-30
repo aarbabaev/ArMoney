@@ -249,7 +249,7 @@ class ReadDiagnostics(unittest.TestCase):
             else:self.fail('Non200 must still reject')
             runner.qa_checkpoint('FINAL_INVENTORY');runner.qa_service('edge')
             value=runner.failure_metadata(original)
-            self.assertEqual(value['phase'],'ELIGIBILITY');self.assertEqual(value['read_witness'],dict(stage=stage,endpoint=('AUTH_ME','USER_ME','WALLETS','PAYMENTS','WALLET_BALANCE','WALLET_BALANCE')[offset%6],gateway=('G1','G2')[(offset//6)%2],iteration=offset//6,status=status))
+            self.assertEqual(value['phase'],'ELIGIBILITY');self.assertEqual(value['read_witness'],dict(stage=stage,endpoint=('AUTH_ME','USER_ME','WALLETS','PAYMENTS','WALLET_BALANCE','WALLET_BALANCE')[offset%6],gateway=('G1','G2')[(offset//6)%2],iteration=offset//6,status=status,response_code='ABSENT'))
             self.assertEqual(len(calls),offset+1);self.assertNotIn('PRIVATE',json.dumps(value));self.assertNotIn('aaaa',json.dumps(value))
     def test_success_has_exact96_calls_order_and_no_later_stale_witness(self):
         calls=[];run=object.__new__(runner.Run);wallet='aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';run.credentials={'sender':{'wallet_id':wallet,'tokens':['TOKEN_A','TOKEN_B']}}
@@ -261,13 +261,75 @@ class ReadDiagnostics(unittest.TestCase):
         try:runner.need(False)
         except runner.Failed as error:self.assertNotIn('read_witness',runner.failure_metadata(error))
     def test_witness_schema_rejects_unknown_canary_boolean_bounds_and_wrong_phase(self):
-        witness=dict(stage='READMITTED',endpoint='PAYMENTS',gateway='G2',iteration=15,status=503)
+        witness=dict(stage='READMITTED',endpoint='PAYMENTS',gateway='G2',iteration=15,status=503,response_code='ABSENT')
         base=dict(phase='ELIGIBILITY',service='OTHER',exception_type='Failed',trace=[],read_witness=witness)
         self.assertEqual(runner.validated_failure_metadata(base)['read_witness'],witness)
         for key,bad in [('stage','PRIVATE_CANARY'),('endpoint','/private/path'),('gateway','unknown'),('iteration',True),('iteration',16),('status',True),('status',99),('status',600),('raw','PRIVATE_CANARY')]:
             changed=copy.deepcopy(base);changed['read_witness'][key]=bad;self.assertIsNone(runner.validated_failure_metadata(changed))
         self.assertIsNone(runner.validated_failure_metadata(dict(base,phase='FINANCIAL')))
         self.assertIsNone(runner.validated_failure_metadata(dict(base,read_witness=None)))
+
+class FullEligibilityPacing(unittest.TestCase):
+    def run_fixture(self):
+        run=object.__new__(runner.Run);run.credentials={'sender':{'wallet_id':'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa','tokens':['A','B']}}
+        run.marker={'resources':{'containers':{s:s for s in ('auth-b','user-b','wallet-b','payment-b','ledger-b')}}};return run
+    def test_actual_eligibility_all240_first_attempts_share_original_deadline_and_order(self):
+        run=self.run_fixture();clock=[0.0];calls=[];stopped=[False];frozen=[0]
+        def http(*args,**kw):calls.append((clock[0],args,kw));return 200,{}
+        def docker(verb,*args,**kw):
+            if verb=='stop':stopped[0]=True;frozen[0]=len(calls)
+            if verb=='start':stopped[0]=False
+        def snapshots(*args):
+            return {'pool':{'auth/auth-b:9090':dict(eligible=not stopped[0],lastSuccessAgeMs=5000,started_attempts=frozen[0]if stopped[0]else len(calls))}}
+        run.http=http;run.sessions=lambda:None;run.inventory=lambda:None;run.docker=docker;run.snapshots=snapshots
+        with patch.object(runner.time,'monotonic',side_effect=lambda:clock[0]),patch.object(runner.time,'sleep',side_effect=lambda delay:clock.__setitem__(0,clock[0]+delay)):
+            result=run.eligibility(deadline=1000)
+        self.assertTrue(result['both_up_business_client_starts']);self.assertEqual(len(calls),240)
+        self.assertEqual([t for t,_,_ in calls],[i*.5 for i in range(240)])
+        paths=('/v1/auth/me','/v1/users/me','/v1/wallets','/v1/payments','/v1/wallets/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa/balance','/v1/wallets/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa/balance')
+        expected=[(('gateway-g1','gateway-g2')[i%2],'GET',path,('A','B')[i%2])for count in (16,8,16)for i in range(count)for path in paths]
+        self.assertEqual([args for _,args,_ in calls],expected);self.assertTrue(all(kw=={'deadline':1000}for _,_,kw in calls))
+    def test_expired_deadline_and_expiry_during_spacing_never_dispatch(self):
+        for deadline,next_at in ((0,0),(.25,.5)):
+            run=self.run_fixture();clock=[0.0];calls=[];run.http=lambda *a,**k:calls.append(a)
+            with patch.object(runner.time,'monotonic',side_effect=lambda:clock[0]),patch.object(runner.time,'sleep',side_effect=lambda delay:clock.__setitem__(0,clock[0]+delay)):
+                with self.assertRaises(runner.Failed):run.reads(16,pacing={'deadline':deadline,'next_at':next_at})
+            self.assertEqual(calls,[]);self.assertLessEqual(clock[0],deadline)
+    def test_scoped_eligibility_has_same240_requests_without_pacing_or_deadline(self):
+        run=self.run_fixture();calls=[];stopped=[False];frozen=[0]
+        run.http=lambda *a,**k:(calls.append((a,k))or(200,{}));run.sessions=lambda:None;run.inventory=lambda:None
+        def docker(verb,*a,**k):
+            if verb=='stop':stopped[0]=True;frozen[0]=len(calls)
+            if verb=='start':stopped[0]=False
+        run.docker=docker;run.snapshots=lambda *a:{'p':{'auth/auth-b:9090':dict(eligible=not stopped[0],lastSuccessAgeMs=5000,started_attempts=frozen[0]if stopped[0]else len(calls))}}
+        with patch.object(runner.time,'sleep',side_effect=AssertionError('Scoped must not pace')):run.eligibility()
+        self.assertEqual(len(calls),240);self.assertTrue(all(not kw for _,kw in calls))
+    def test_http_default20_and_original_deadline_cap_and_expiry_no_network(self):
+        class Response(io.BytesIO):status=200
+        run=self.run_fixture();run.samples=[]
+        for deadline,expected in ((None,20),(105,5)):
+            opener=SimpleNamespace(open=lambda *a,**kw:Response(b'{}'))
+            with patch.object(runner.time,'monotonic',return_value=100),patch.object(runner.urllib.request,'build_opener',return_value=opener):
+                with patch.object(opener,'open',side_effect=opener.open)as opened:run.http('gateway-g1','GET','/v1/auth/me','TOKEN',deadline=deadline);self.assertEqual(opened.call_args.kwargs['timeout'],expected)
+        with patch.object(runner.time,'monotonic',return_value=100),patch.object(runner.urllib.request,'build_opener')as opened:
+            with self.assertRaises(runner.Failed):run.http('gateway-g1','GET','/v1/auth/me','TOKEN',deadline=100)
+            opened.assert_not_called()
+    def test_full_only_uses_original_managed_deadline_without_new_window(self):
+        import inspect
+        source=inspect.getsource(runner.main)
+        self.assertEqual(source.count('deadline=time.monotonic()+1200'),1)
+        self.assertLess(source.index('deadline=time.monotonic()+1200'),source.index('managed.ReplicaLive'))
+        self.assertLess(source.index('managed.purpose_isolation'),source.index('run.eligibility(deadline=deadline)'))
+        self.assertIn("run.eligibility(deadline=deadline) if args.phase=='full' else run.eligibility()",source)
+
+    def test_response_code_uses_only_actual_same_failure_payload_and_closed_enum(self):
+        for body,expected in (({'error':'service_unavailable'},'service_unavailable'),({'error':'auth_unavailable'},'auth_unavailable'),({'error':'PRIVATE_CANARY'},'OTHER'),({'error':None},'OTHER'),({},'ABSENT'),(None,'ABSENT')):
+            run=self.run_fixture();run.http=lambda *a,**k:(503,body);runner.qa_checkpoint('ELIGIBILITY')
+            try:run.reads()
+            except runner.Failed as error:value=runner.failure_metadata(error)
+            self.assertEqual(value['read_witness']['response_code'],expected);self.assertNotIn('PRIVATE_CANARY',json.dumps(value))
+        witness=dict(stage='READMITTED',endpoint='PAYMENTS',gateway='G2',iteration=0,status=503,response_code='PRIVATE_CANARY')
+        self.assertIsNone(runner.validated_read_witness(witness))
 
 if __name__ == '__main__':
     unittest.main()
