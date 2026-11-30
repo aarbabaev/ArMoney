@@ -16,6 +16,32 @@ spec.loader.exec_module(W)
 
 
 class Witness(unittest.TestCase):
+    def test_initial_migration_same_wire_status_original_exception_once_and_context_reset(self):
+        core,_=W.drivers()
+        for status in (502,503,404):
+            observation={};factory=W.migration_initial_status_factory(core,observation);wire=factory.__new__(factory)
+            originals=[]
+            def operation():
+                response=wire.request('https://fixture.local:8443/migration/legacy')
+                try:core.expected_status(response[0],200)
+                except core.Rejected as error:originals.append(error);raise
+            with patch.object(core.Wire,'request',return_value=(status,{'private':'PRIVATE_CANARY'},b'PRIVATE_CANARY')) as request:
+                with self.assertRaises(core.Rejected) as caught:W.with_initial_migration_status(operation,observation)
+            self.assertIs(originals[0],caught.exception);request.assert_called_once()
+            value=W.failure_diagnostic(caught.exception,'migration');self.assertEqual(status,value['http_status']);self.assertNotIn('PRIVATE',json.dumps(value));self.assertEqual({},observation)
+    def test_initial_migration_success_and_other_requests_never_annotate_or_reuse_status(self):
+        core,_=W.drivers()
+        for status,url,kwargs in ((200,'https://fixture.local:8443/migration/legacy',{}),(503,'https://fixture.local:8443/other',{}),(503,'https://fixture.local:8443/migration/legacy',{'document':{}})):
+            observation={'status':502};factory=W.migration_initial_status_factory(core,observation);wire=factory.__new__(factory);original=core.Rejected('private')
+            def operation():wire.request(url,**kwargs);raise original
+            with patch.object(core.Wire,'request',return_value=(status,{},object())) as request:
+                with self.assertRaises(core.Rejected):W.with_initial_migration_status(operation,observation)
+            self.assertFalse(hasattr(original,'migration_initial_http_status'));self.assertEqual({},observation);request.assert_called_once()
+        observation={'status':503};factory=W.migration_initial_status_factory(core,observation);wire=factory.__new__(factory)
+        with patch.object(core.Wire,'request',side_effect=TimeoutError('PRIVATE_CANARY')):
+            with self.assertRaises(TimeoutError) as caught:W.with_initial_migration_status(lambda:wire.request('https://fixture.local:8443/migration/legacy'),observation)
+        self.assertFalse(hasattr(caught.exception,'migration_initial_http_status'));self.assertEqual({},observation)
+
     def test_v3_is_request_local_purpose_bound_and_keeps_original503(self):
         core,_=W.drivers()
         value={'diagnostic':'NATIVE_DELIVERY_READ_V3','read_stage':'CAPTURE','failure_kind':'DEADLINE','worker_state':'CAPTURED','smtp_health':'HEALTHY','read_purpose':'REGISTRATION_PHONE','challenge_state':'OPEN','outbox_state':'ACCEPTED','attempt_bucket':'NONZERO'}

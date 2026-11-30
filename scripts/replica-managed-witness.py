@@ -102,6 +102,28 @@ def native_delivery_wire(core,data):
     return NativeDeliveryWire(data)
 
 
+def migration_initial_status_factory(core,observation):
+    class InitialMigrationWire(core.Wire):
+        def request(self,url,**kwargs):
+            observation.clear()
+            response=super().request(url,**kwargs)
+            if url=='https://fixture.local:8443/migration/legacy' and not kwargs:
+                status=response[0]
+                if type(status) is int and 100<=status<=599:observation['status']=status
+            return response
+    return InitialMigrationWire
+
+
+def with_initial_migration_status(operation,observation):
+    try:return operation()
+    except Exception as error:
+        error.__dict__.pop('migration_initial_http_status',None)
+        status=observation.get('status')
+        if type(status) is int and 100<=status<=599 and status!=200:error.migration_initial_http_status=status
+        raise
+    finally:observation.clear()
+
+
 def profile_inputs(value):
     require(type(value) is dict and value.get('version') == 1 and type(value['version']) is int
             and value.get('profile') == 'replica')
@@ -611,7 +633,9 @@ def prepare_phase(profile, phase, original=None, barrier=None):
                'email': original['legacy_login'], 'phone': original['phone_number']}
     require(ports.migration_control('bind_migration_context', binding, deadline) == {'state': 'bound'})
     initialize_migration_provider(core, target, profile['provision'], deadline, profile['provider_email'])
-    migration.witness_until_decision(migration.PrivateContext(original), target, ports, deadline)
+    initial_response={}
+    factory=migration_initial_status_factory(core,initial_response)
+    with_initial_migration_status(lambda:migration.witness_until_decision(migration.PrivateContext(original), target, ports, deadline,factory=factory),initial_response)
     captured = ports.capture_queries(original['original_owner'], original['original_profile'], deadline)
     migration.canonical_queries(captured, original)
     return {'original': original, 'captured': captured}
@@ -639,6 +663,8 @@ def failure_diagnostic(error, phase):
                         frames.append({'module':label,'function':code.co_name,'line':tb.tb_lineno});break
         tb=tb.tb_next
     status=error.code if isinstance(error,urllib.error.HTTPError) else None
+    initial_status=getattr(error,'migration_initial_http_status',None)
+    if phase=='migration' and type(initial_status) is int and 100<=initial_status<=599 and initial_status!=200:status=initial_status
     control_status=getattr(error,'native_control_http_status',None)
     if type(control_status) is int and 100<=control_status<=599 and control_status!=200:status=control_status
     result={'phase':phase if phase in phases else 'OTHER','exception_type':type(error).__name__ if type(error).__name__ in names else 'OTHER',
