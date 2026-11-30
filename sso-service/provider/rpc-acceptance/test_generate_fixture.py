@@ -12,6 +12,20 @@ SPEC.loader.exec_module(G)
 
 
 class BundleTests(unittest.TestCase):
+    def test_historical_disabled_migration_removes_exact_production_settings_only(self):
+        keys=('MIGRATION_PUBLIC_ORIGIN', 'MIGRATION_EDGE_TO_GATEWAY_KEY', 'MIGRATION_GATEWAY_TO_AUTH_KEY', 'MIGRATION_LEGACY_AUTHORIZATION_ENDPOINT', 'MIGRATION_LEGACY_CLIENT_ID', 'MIGRATION_MANAGED_AUTHORIZATION_ENDPOINT', 'MIGRATION_MANAGED_CLIENT_ID')
+        normal=G.environment(G.material(self.receipts())['gateway.env'])
+        historical=G.environment(G.material(self.receipts(),historical=True)['gateway.env'])
+        self.assertEqual(normal['GATEWAY_MIGRATION_BROWSER_ENABLED'],'true')
+        self.assertEqual(historical['GATEWAY_MIGRATION_BROWSER_ENABLED'],'false')
+        for key in keys:self.assertIn(key,normal);self.assertNotIn(key,historical)
+        self.assertEqual({key:value for key,value in normal.items() if key not in keys and key!='GATEWAY_MIGRATION_BROWSER_ENABLED'}.keys(),
+                         {key:value for key,value in historical.items() if key!='GATEWAY_MIGRATION_BROWSER_ENABLED'}.keys())
+        production=(HERE.parents[2]/'app-gateway/src/main/java/com/arman/bank/appgateway/MigrationBrowserConfiguration.java').read_text()
+        section=production.split('var names = List.of(',1)[1].split(');',1)[0]
+        import re
+        self.assertEqual(tuple(re.findall(r'"([A-Z_]+)"',section)),keys)
+
     def test_historical_mode_uses_actual_auth_and_independent_notice_authorities(self):
         output=G.material(self.receipts(),historical=True)
         manifest=G.strict(output['manifest.json'])

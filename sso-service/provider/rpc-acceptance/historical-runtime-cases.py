@@ -25,6 +25,7 @@ ORIGIN='https://fixture.local:8443'
 SELECTED='com.armoney.android:/oauth/callback'
 UNSELECTED=ORIGIN+'/oauth/callback'
 HISTORICAL_STAGES={50: 'HISTORICAL_ADMISSION', 51: 'HISTORICAL_CONFIGURATION', 52: 'HISTORICAL_PROFILE_SETUP', 53: 'HISTORICAL_PROVIDER_USER', 54: 'HISTORICAL_SMTP_SETUP', 55: 'HISTORICAL_CONTROLLER_BIND', 56: 'HISTORICAL_CONTROLLER_OBSERVE', 57: 'HISTORICAL_CONTROLLER_OUTCOMES', 58: 'HISTORICAL_WITNESS', 59: 'HISTORICAL_AUTHORIZATION', 60: 'HISTORICAL_COOKIE_AUTHORIZATION', 61: 'HISTORICAL_UNSELECTED_AUTHORIZATION', 62: 'HISTORICAL_AUTH_RESTART', 63: 'HISTORICAL_CONTACT_CHANGE', 64: 'HISTORICAL_CONTACT_UNVERIFY', 65: 'HISTORICAL_POLICY_DISABLE', 66: 'HISTORICAL_POLICY_RESTORE', 67: 'HISTORICAL_SMTP_BLOCK', 68: 'HISTORICAL_SMTP_RESTORE', 69: 'HISTORICAL_SMTP_REFUSAL', 70: 'HISTORICAL_COMPLETE_ACK'}
+HISTORICAL_STAGES.update({81: 'HISTORICAL_PUBLIC_SSO', 82: 'HISTORICAL_PUBLIC_ME', 83: 'HISTORICAL_PUBLIC_LOGOUT', 84: 'HISTORICAL_TOKEN', 85: 'HISTORICAL_INTROSPECTION'})
 HISTORICAL_HTTP_STATUSES={0,200,201,202,204,302,303,400,401,403,404,409,415,422,429,500,502,503,504}
 HISTORICAL_CORE_LABELS={'http_status':42,'token_schema':43,'inactive_token':44,'unexpected_proof':45,'missing_proof':46,
     'proof_event':47,'proof_value':48,'jwt':49,'id_nonce':50,'id_binding':51,'id_proof':52,'missing_form':9,
@@ -44,6 +45,11 @@ def observe_wire(wire):
     request=wire.request
     def observed(*args,**kwargs):
         global historical_http_status
+        endpoints={ORIGIN+'/v1/auth/sso':81,ORIGIN+'/v1/auth/me':82,ORIGIN+'/v1/auth/logout':83,
+            ORIGIN+'/sso/realms/armoney/protocol/openid-connect/token':84,
+            ORIGIN+'/sso/realms/armoney/protocol/openid-connect/token/introspect':85}
+        url=args[0] if args else kwargs.get('url')
+        if type(url) is str and url in endpoints:checkpoint(endpoints[url])
         response=request(*args,**kwargs);status=response[0]
         historical_http_status=status if type(status) is int and status in HISTORICAL_HTTP_STATUSES else 0
         return response

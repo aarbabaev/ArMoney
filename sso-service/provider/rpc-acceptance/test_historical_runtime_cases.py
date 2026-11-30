@@ -9,6 +9,18 @@ spec=importlib.util.spec_from_file_location('historical_live_ports',HERE/'histor
 H=importlib.util.module_from_spec(spec);spec.loader.exec_module(H)
 
 class PortTests(unittest.TestCase):
+    def test_current_public_call_replaces_stale_controller_stage_without_retaining_url(self):
+        response=(502,{},b'PRIVATE_CANARY');wire=Mock();wire.request.return_value=response
+        observed=H.observe_wire(wire)
+        for suffix,stage in (('/v1/auth/sso',81),('/v1/auth/me',82),('/v1/auth/logout',83),
+                ('/sso/realms/armoney/protocol/openid-connect/token',84),('/sso/realms/armoney/protocol/openid-connect/token/introspect',85)):
+            H.checkpoint(57);answer=observed.request(H.ORIGIN+suffix,document={})
+            self.assertIs(answer,response)
+            self.assertEqual(H.failure_frame(RuntimeError('PRIVATE_CANARY')),('FAIL %d 2 0 502\n'%stage).encode())
+        for url in ('https://private.invalid/v1/auth/sso',H.ORIGIN+'/v1/auth/sso?PRIVATE_CANARY'):
+            H.checkpoint(57);observed.request(url)
+            self.assertEqual(H.failure_frame(RuntimeError('PRIVATE_CANARY')),b'FAIL 57 2 0 502\n')
+
     def test_main_failure_is_a_bounded_integer_frame_not_private_json(self):
         import io
         from types import SimpleNamespace

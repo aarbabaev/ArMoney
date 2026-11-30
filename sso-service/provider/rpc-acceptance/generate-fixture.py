@@ -275,6 +275,7 @@ def historical_material(output,fresh):
     for name in ('RPC_TLS_TRUSTSTORE_PASSWORD','RPC_TLS_KEYSTORE_PASSWORD'):
         secondary[name]=previous_secondary[name]
     gateway=environment(output['gateway.env']);gateway['GATEWAY_MIGRATION_BROWSER_ENABLED']='false'
+    for name in ('MIGRATION_PUBLIC_ORIGIN', 'MIGRATION_EDGE_TO_GATEWAY_KEY', 'MIGRATION_GATEWAY_TO_AUTH_KEY', 'MIGRATION_LEGACY_AUTHORIZATION_ENDPOINT', 'MIGRATION_LEGACY_CLIENT_ID', 'MIGRATION_MANAGED_AUTHORIZATION_ENDPOINT', 'MIGRATION_MANAGED_CLIENT_ID'):gateway.pop(name,None)
     user=environment(output['user.env']);user['USER_MIGRATION_BASELINE_ENABLED']='false'
     target=strict(output['acceptance.json'])
     target.update(email='historical-a@fixture.test',password=fresh())
