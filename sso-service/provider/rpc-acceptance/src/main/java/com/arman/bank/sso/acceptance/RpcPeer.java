@@ -310,6 +310,11 @@ final class RpcPeer implements BindableService,AutoCloseable {
         }
         String document(){return "{\"diagnostic\":\"PURPOSE_OUTAGE_V1\",\"step\":\""+step.name()+"\",\"grpc_code\":\""+code+"\"}";}
     }
+    // Only the physical-primary-stop witness uses this transport classification.
+    // Each call retains its existing 3s cap within the original request anchor.
+    static boolean stoppedPrimaryTransportFailure(Status.Code code){
+        return code==Status.Code.UNAVAILABLE||code==Status.Code.DEADLINE_EXCEEDED;
+    }
     private synchronized void migrationOutage()throws Exception{
         OutageStep step=OutageStep.CONTEXT;
         try{
@@ -318,9 +323,9 @@ final class RpcPeer implements BindableService,AutoCloseable {
             try(var channel=migrationChannel()){
                 var stub=AuthMigrationRpcGrpc.newBlockingStub(channel.channel());
                 step=OutageStep.DECISION;
-                try{RpcCalls.boundedPurpose(stub,Duration.ofSeconds(3)).getDecision(decisionRequest(w));throw DriverSettings.refused();}catch(StatusRuntimeException error){if(error.getStatus().getCode()!=Status.Code.UNAVAILABLE)throw error;}
+                try{RpcCalls.boundedPurpose(stub,Duration.ofSeconds(3)).getDecision(decisionRequest(w));throw DriverSettings.refused();}catch(StatusRuntimeException error){if(!stoppedPrimaryTransportFailure(error.getStatus().getCode()))throw error;}
                 step=OutageStep.EVIDENCE;
-                try{RpcCalls.boundedPurpose(stub,Duration.ofSeconds(3)).getPublicationEvidence(evidenceRequest(w));throw DriverSettings.refused();}catch(StatusRuntimeException error){if(error.getStatus().getCode()!=Status.Code.UNAVAILABLE)throw error;}
+                try{RpcCalls.boundedPurpose(stub,Duration.ofSeconds(3)).getPublicationEvidence(evidenceRequest(w));throw DriverSettings.refused();}catch(StatusRuntimeException error){if(!stoppedPrimaryTransportFailure(error.getStatus().getCode()))throw error;}
                 step=OutageStep.CHANNEL_CLOSE;
             }
             step=OutageStep.ORDINARY_AFTER;ordinaryHealthy();

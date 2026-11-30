@@ -16,6 +16,18 @@ final class RpcPeerPackagedTest {
         for(var code:Status.Code.values())assertTrue(new RpcPeer.OutageFailure(RpcPeer.OutageStep.ORDINARY_BEFORE,code.toStatus().asRuntimeException()).document().contains("\"grpc_code\":\""+code.name()+"\""));
     }
 
+    @Test void stoppedPrimaryAcceptsOnlyUnavailableOrDeadlineAcrossAllSeventeenCodes(){
+        assertEquals(17,Status.Code.values().length);
+        int accepted=0;
+        for(var code:Status.Code.values()){
+            boolean expected=code==Status.Code.UNAVAILABLE||code==Status.Code.DEADLINE_EXCEEDED;
+            assertEquals(expected,RpcPeer.stoppedPrimaryTransportFailure(code),code.name());
+            if(expected)accepted++;
+            var safe=new RpcPeer.OutageFailure(RpcPeer.OutageStep.EVIDENCE,code.toStatus().asRuntimeException());
+            assertTrue(safe.document().contains("\"grpc_code\":\""+code.name()+"\""));
+        }
+        assertEquals(2,accepted);
+    }
     private SessionBinding binding(String sid){return SessionBinding.newBuilder().setIssuer("https://fixture.local:8443/sso/realms/armoney")
         .setSubject("synthetic-subject").setClientId("armoney-android").setUserSessionId(sid).build();}
     @Test void captureIsArmedOnceAndRetainsFirstActualAcknowledgedBinding(){
