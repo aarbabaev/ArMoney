@@ -7,6 +7,7 @@ import com.arman.bank.userservice.domain.LiveUserRevision
 import com.arman.bank.userservice.domain.MigrationPublicationEvidence
 import com.arman.bank.userservice.infrastructure.*
 import io.grpc.Context
+import com.sun.net.httpserver.HttpServer
 import io.grpc.Status
 import io.grpc.health.v1.HealthGrpc
 import io.grpc.stub.StreamObserver
@@ -22,6 +23,9 @@ class GrpcAuthMigrationClientsSpec extends Specification {
     static final String DECISION='user-to-auth-synthetic-decision-key-12345'
     static final String MUTATION='user-to-auth-synthetic-mutation-key-12345'
     RpcServerHost server
+    HttpServer httpTrap
+    AtomicInteger httpCalls=new AtomicInteger()
+    Map<String,String> environment
     GrpcPrimaryMigrationDecisionClient reads
     GrpcUserMutationSuspension mutation
     Closure decisionHandler,evidenceHandler,mutationHandler
@@ -50,13 +54,20 @@ class GrpcAuthMigrationClientsSpec extends Specification {
             (AuthMigrationRpcGrpc.getGetPublicationEvidenceMethod().fullMethodName):decisionPolicy,
             (AuthMigrationRpcGrpc.getSuspendUserMutationMethod().fullMethodName):mutationPolicy,
             (HealthGrpc.getCheckMethod().fullMethodName):decisionPolicy])
-        def environment=new HashMap(certificates.environment('client',[:]))
+        httpTrap=HttpServer.create(new InetSocketAddress('127.0.0.1',0),0)
+        httpTrap.createContext('/') { exchange ->
+            httpCalls.incrementAndGet()
+            exchange.sendResponseHeaders(503,-1)
+            exchange.close()
+        }
+        httpTrap.start()
+        environment=new HashMap(certificates.environment('client',[:]))
         environment.remove('INTERNAL_AUTH_KEY') // Purpose clients must not require or attach a shared business key.
         environment.AUTH_PRIMARY_GRPC_TARGET="localhost:${server.port()}".toString()
-        reads=new GrpcPrimaryMigrationDecisionClient(new MigrationBaselineConfiguration(true,[auth:['synthetic-stage-purpose-key-at-least-32']],[auth:['synthetic-publication-purpose-key-at-least-32']],new URI('http://localhost:8080'),DECISION),environment)
+        reads=new GrpcPrimaryMigrationDecisionClient(new MigrationBaselineConfiguration(true,[auth:['synthetic-stage-purpose-key-at-least-32']],[auth:['synthetic-publication-purpose-key-at-least-32']],new URI("http://localhost:${httpTrap.address.port}"),DECISION),environment)
         mutation=new GrpcUserMutationSuspension(new LiveUserRevisionConfiguration(true,[auth:['synthetic-current-purpose-key-at-least-32']],new URI('http://localhost:8080'),'user',MUTATION),environment)
     }
-    def cleanup() { mutation?.close();reads?.close();server?.close() }
+    def cleanup() { mutation?.close();reads?.close();server?.close();httpTrap?.stop(0) }
     def validDecision() {
         MigrationDecision.newBuilder().setDecisionId(command.text('decision_id')).setMigrationId(stage.text('migration_id'))
             .setStageOperationId(stage.text('stage_operation_id')).setPayloadHash(stage.text('payload_hash'))
@@ -90,6 +101,94 @@ class GrpcAuthMigrationClientsSpec extends Specification {
         mutation.suspend('user',request(),System.nanoTime()).outcome=='NOT_MIG'
         decisionCalls.get()==1 && evidenceCalls.get()==1 && mutationCalls.get()==1
     }
+    def 'wire #failure.code on #method maps to 503 without redispatch or HTTP fallback'() {
+        given:
+        decisionHandler={ request,observer -> observer.onError(failure.asRuntimeException()) }
+        evidenceHandler=decisionHandler
+        when:
+        primaryRead(method)
+        then:
+        def rejected=thrown(MigrationBaselineStore.Rejected)
+        rejected.status()==503
+        decisionCalls.get()==(method=='decision'?1:0)
+        evidenceCalls.get()==(method=='evidence'?1:0)
+        mutationCalls.get()==0
+        httpCalls.get()==0
+        where:
+        [method,failure] << [['decision','evidence'],[Status.UNAVAILABLE,Status.DEADLINE_EXCEEDED]].combinations()
+    }
+
+    def 'expired original request budget prevents dispatch for #method'() {
+        when:
+        primaryRead(method,System.nanoTime()-4_000_000_000L)
+        then:
+        def rejected=thrown(MigrationBaselineStore.Rejected)
+        rejected.status()==503
+        decisionCalls.get()==0
+        evidenceCalls.get()==0
+        httpCalls.get()==0
+        where:
+        method << ['decision','evidence']
+    }
+
+    def 'wrong purpose credential cannot grant authority for #method'() {
+        given:
+        reads.close()
+        reads=new GrpcPrimaryMigrationDecisionClient(new MigrationBaselineConfiguration(true,
+            [auth:['synthetic-stage-purpose-key-at-least-32']],[auth:['synthetic-publication-purpose-key-at-least-32']],
+            new URI("http://localhost:${httpTrap.address.port}"),'wrong-synthetic-decision-key-at-least-32'),environment)
+        when:
+        primaryRead(method)
+        then:
+        def rejected=thrown(MigrationBaselineStore.Rejected)
+        rejected.status()==503
+        decisionCalls.get()==0
+        evidenceCalls.get()==0
+        httpCalls.get()==0
+        where:
+        method << ['decision','evidence']
+    }
+
+    def 'hanging #method read respects cap and remaining original budget after #elapsed nanoseconds'() {
+        given:
+        // Warm TLS before the timing assertion; subsequent handlers deliberately never reply.
+        reads.decision(stage)
+        decisionCalls.set(0)
+        def entered=new CountDownLatch(1)
+        def cancelled=new CountDownLatch(1)
+        decisionHandler={ request,observer ->
+            Context.current().addListener({ ignored -> cancelled.countDown() } as Context.CancellationListener,
+                { runnable -> runnable.run() } as Executor)
+            entered.countDown()
+        }
+        evidenceHandler=decisionHandler
+        long invoked=System.nanoTime()
+        long original=invoked-elapsed
+        when:
+        primaryRead(method,original)
+        then:
+        def rejected=thrown(MigrationBaselineStore.Rejected)
+        rejected.status()==503
+        long duration=System.nanoTime()-invoked
+        entered.await(1,TimeUnit.SECONDS)
+        cancelled.await(1,TimeUnit.SECONDS)
+        // A fresh request caps at three seconds; an aged request has only one second left.
+        duration>=minimum && duration<maximum
+        decisionCalls.get()==(method=='decision'?1:0)
+        evidenceCalls.get()==(method=='evidence'?1:0)
+        httpCalls.get()==0
+        where:
+        method     | elapsed        | minimum        | maximum
+        'decision' | 0L             | 2_500_000_000L | 3_800_000_000L
+        'evidence' | 0L             | 2_500_000_000L | 3_800_000_000L
+        'decision' | 3_000_000_000L | 500_000_000L   | 2_500_000_000L
+        'evidence' | 3_000_000_000L | 500_000_000L   | 2_500_000_000L
+    }
+
+    private Object primaryRead(String method,long started=System.nanoTime()) {
+        method=='decision'?reads.decision(stage,started):reads.evidence(stage,command,started)
+    }
+
     def 'absent unknown enum wrong echo and typed rejection never establish decision authority'() {
         given:
         decisionHandler={ request,observer -> observer.onNext(reply);observer.onCompleted() }
