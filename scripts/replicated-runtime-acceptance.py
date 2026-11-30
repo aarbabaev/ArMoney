@@ -43,7 +43,7 @@ CASES = ('financial-failover', 'replica-eligibility', 'shared-auth-quota',
 
 QA_PHASES=frozenset(('SOURCE','INVENTORY','MANAGED_AUTHORITY','PURPOSE','ELIGIBILITY','FINANCIAL','AUTH_QUOTA','ASSISTANT_QUOTA','DRAIN_ORIGIN','REDIS_FAULTS','REDIS_CAPACITY','FINAL_INVENTORY','OTHER'))
 QA_SERVICES=frozenset((*PRIMARY,*SECONDARY,'edge','sso-service','redis-quota','auth-db','user-db','wallet-db','ledger-db','payment-db','sso-db','assistant-db','fault-gateway','fault-assistant','replica-proof-probe','sso-auth-peer','production-controller','sms-sandbox','rpc-probe','provider-email-receiver','OTHER'))
-QA_FUNCTIONS=frozenset(('main','need','inventory','sql','http','command','docker','sessions','financial','eligibility','public_quotas','quota','capacity','snapshots','drain_origin','redis_faults','fault_config','rule','address','wait','reads','no_starts','owning_database_contract','private_file','load','marker_contract','full_complete','scoped_complete','canonical','managed_edge_origins','edge_closure','owner_http','owner_pair','owner_sessions','eligibility_reads','wait_wallet_readmission'))
+QA_FUNCTIONS=frozenset(('main','need','inventory','sql','http','command','docker','sessions','financial','eligibility','public_quotas','quota','capacity','snapshots','drain_origin','redis_faults','fault_config','rule','address','wait','reads','no_starts','owning_database_contract','private_file','load','marker_contract','full_complete','scoped_complete','canonical','managed_edge_origins','edge_closure','owner_http','owner_pair','owner_sessions','eligibility_reads','wait_wallet_readmission','negative_payment_requests','negative_payment_response','negative_payment_effects'))
 QA_EXCEPTIONS=frozenset(('Failed','QuotaRejected','ValueError','TypeError','KeyError','OSError','TimeoutExpired','CalledProcessError','JSONDecodeError','KeyboardInterrupt','AssertionError','OTHER'))
 _QA_CONTEXT=threading.local()
 def qa_checkpoint(phase):
@@ -121,11 +121,28 @@ def financial_io_failure(error,context,stage,status,timeout,start,now):
     value['timing_capped']=capped;value['close_failed']=False
     return validated_financial_io(value)
 
+NEGATIVE_PAYMENT_SCOPES=('SELF_RECIPIENT','FOREIGN_SOURCE_WALLET')
+NEGATIVE_PAYMENT_ERRORS=('invalid_request','not_found','service_unavailable','auth_unavailable','request_rejected','OTHER','ABSENT')
+def validated_negative_response(value):
+    if type(value)is not dict or set(value)!={'scope','status','error_code'}:return None
+    if type(value['scope'])is not str or value['scope']not in NEGATIVE_PAYMENT_SCOPES:return None
+    if type(value['error_code'])is not str or value['error_code']not in NEGATIVE_PAYMENT_ERRORS:return None
+    if value['status']is not None and (type(value['status'])is not int or not 100<=value['status']<=599):return None
+    return dict(value)
+
+# Immutable identity projections only. Publication leases/attempts/timestamps may legitimately advance.
+NEGATIVE_EFFECT_TABLES={
+    'payment-db':(('payments','id,requester_id,idempotency_key,request_hash','id'),('payment_sagas','payment_id,saga_id,contract_version,command_event_id,correlation_id,admission_id','payment_id'),('payment_message_outbox','event_id,payment_id,payload_hash','event_id'),('payment_message_inbox','handler,event_id,payment_id,payload_hash','handler,event_id'),('payment_message_quarantine','id,payload_hash,reason','id'),('notifications','id,payment_id,owner_id,type,amount_minor','id')),
+    'ledger-db':(('transfers','payment_id,debit_account_id,credit_account_id,currency,amount_minor','payment_id'),('transfer_requests','payment_id,requester_id,debit_account_id,credit_account_id,currency,amount_minor,outcome','payment_id'),('accounts','id,balance_minor','id'),('ledger_command_inbox','event_id,payment_id,payload_hash','event_id'),('ledger_result_outbox','event_id,payment_id,payload_hash','event_id'),('ledger_command_quarantine','topic,partition_id,record_offset,payload_hash,reason','topic,partition_id,record_offset,payload_hash,reason'),('postings','payment_id,account_id,currency,amount_minor','payment_id,account_id')),
+}
+NEGATIVE_EFFECT_QUERIES={service:'SELECT json_build_array('+','.join("(SELECT coalesce(json_agg(json_build_array("+columns+") ORDER BY "+order+"),'[]'::json) FROM "+table+")"for table,columns,order in tables)+')::text;'for service,tables in NEGATIVE_EFFECT_TABLES.items()}
+
 def validated_failure_metadata(value):
-    if type(value) is not dict or set(value) not in ({'phase','service','exception_type','trace'},{'phase','service','exception_type','trace','read_witness'},{'phase','service','exception_type','trace','metrics_witness'},{'phase','service','exception_type','trace','financial_io'}):return None
+    if type(value) is not dict or set(value) not in ({'phase','service','exception_type','trace'},{'phase','service','exception_type','trace','read_witness'},{'phase','service','exception_type','trace','metrics_witness'},{'phase','service','exception_type','trace','financial_io'},{'phase','service','exception_type','trace','negative_response'}):return None
     if 'read_witness' in value and (value['phase']!='ELIGIBILITY' or validated_read_witness(value['read_witness']) is None):return None
     if 'metrics_witness' in value and (value['phase']!='ELIGIBILITY' or validated_metrics_witness(value['metrics_witness']) is None or value['service']!=value['metrics_witness']['service']):return None
     if 'financial_io' in value and (value['phase']!='FINANCIAL' or value['service']!='edge' or validated_financial_io(value['financial_io']) is None):return None
+    if 'negative_response' in value and (value['phase']!='FINANCIAL' or value['service']!='gateway-g2' or validated_negative_response(value['negative_response']) is None):return None
     for key,allowed in (('phase',QA_PHASES),('service',QA_SERVICES),('exception_type',QA_EXCEPTIONS)):
         if type(value[key]) is not str or value[key] not in allowed:return None
     if type(value['trace']) is not list or len(value['trace'])>6:return None
@@ -136,6 +153,7 @@ def validated_failure_metadata(value):
     if 'read_witness' in value:result['read_witness']=validated_read_witness(value['read_witness'])
     if 'metrics_witness' in value:result['metrics_witness']=validated_metrics_witness(value['metrics_witness'])
     if 'financial_io' in value:result['financial_io']=validated_financial_io(value['financial_io'])
+    if 'negative_response' in value:result['negative_response']=validated_negative_response(value['negative_response'])
     return result
 def failure_metadata(error):
     context=getattr(error,'qa_context',None)
@@ -149,6 +167,7 @@ def failure_metadata(error):
     if hasattr(error,'qa_read_witness'):value['read_witness']=error.qa_read_witness
     if hasattr(error,'qa_metrics_witness'):value['metrics_witness']=error.qa_metrics_witness
     if hasattr(error,'qa_financial_io'):value['financial_io']=error.qa_financial_io
+    if hasattr(error,'qa_negative_response'):value['negative_response']=error.qa_negative_response
     return validated_failure_metadata(value)
 
 
@@ -583,6 +602,38 @@ class Run:
                     status, body = self.http(gateway, 'GET', '/v1/auth/me', token)
                     need(status == 200 and body['id'] == fixture['identity_id'])
 
+    def negative_payment_effects(self, owner, key):
+        owner=canonical(owner);need(type(key)is str and re.fullmatch('[a-f0-9]{32}',key))
+        need(self.sql('payment-db',f"SELECT count(*) FROM payments WHERE requester_id='{owner}' AND idempotency_key='{key}';")=='0')
+        snapshots=[]
+        for service in ('payment-db','ledger-db'):
+            value=json.loads(self.sql(service,NEGATIVE_EFFECT_QUERIES[service]))
+            need(type(value)is list and len(value)==len(NEGATIVE_EFFECT_TABLES[service])and all(type(rows)is list for rows in value))
+            snapshots.append(value)
+        return snapshots
+
+    def negative_payment_response(self, code, body, scope, before, owner, key):
+        try:
+            if scope=='SELF_RECIPIENT':need(code==400)
+            else:
+                need(scope=='FOREIGN_SOURCE_WALLET');need(code==404)
+            need(self.negative_payment_effects(owner,key)==before)
+        except Failed as error:
+            kind=body.get('error')if type(body)is dict and 'error'in body else None
+            kind='ABSENT'if type(body)is not dict or 'error'not in body else kind if type(kind)is str and kind in NEGATIVE_PAYMENT_ERRORS[:-2]else'OTHER'
+            witness=validated_negative_response({'scope':scope,'status':code if type(code)is int and 100<=code<=599 else None,'error_code':kind})
+            if witness is not None:error.qa_negative_response=witness;error.qa_context={'phase':'FINANCIAL','service':'gateway-g2'}
+            raise
+
+    def negative_payment_requests(self, sender, recipient, payload, key):
+        # Same requester/key must remain completely unreserved for the later legitimate reverse transfer.
+        before=self.negative_payment_effects(recipient['identity_id'],key)
+        code,body=self.owner_http('gateway-g2','POST','/v1/payments',role='recipient',body=payload,key=key)
+        self.negative_payment_response(code,body,'SELF_RECIPIENT',before,recipient['identity_id'],key)
+        foreign=dict(payload,recipient_id=sender['identity_id'],recipient_phone=sender['phone_number'])
+        code,body=self.owner_http('gateway-g2','POST','/v1/payments',role='recipient',body=foreign,key=key)
+        self.negative_payment_response(code,body,'FOREIGN_SOURCE_WALLET',before,recipient['identity_id'],key)
+
     def financial(self):
         need(self.edge_context is not None)
         self.owner_sessions()
@@ -663,8 +714,7 @@ class Run:
         need(code == 409)
         code, _ = self.owner_http('gateway-g2', 'GET', '/v1/wallets/' + sender['wallet_id'] + '/balance', role='recipient')
         need(code == 404)
-        code, _ = self.owner_http('gateway-g2', 'POST', '/v1/payments', role='recipient', body=payload, key=key)
-        need(code == 404)
+        self.negative_payment_requests(sender,recipient,payload,key)
         # Source IDs are canonical, generated or round-tripped; no arbitrary SQL fragments enter here.
         need(self.sql('ledger-db', f"SELECT count(*) FROM transfers WHERE payment_id='{payment}';") == '1')
         need(self.sql('ledger-db', f"SELECT count(*) FROM transfers WHERE payment_id='{payment}' AND currency='AED' AND amount_minor=125;") == '1')
@@ -739,6 +789,7 @@ class Run:
                 'payment_b_client_start_delta': payment_b_starts,
                 'payment_b_winning_admission_instance': 'NOT_CLAIMED',
                 'new_accounts_start_zero': True, 'foreign_wallet_rejected': True,
+                'self_recipient_invalid_request_rejected': True, 'negative_payment_and_ledger_effects_unchanged': True,
                 'insufficient_funds_no_posting_sender_notice_only': True,
                 'fault_window': 'both ledger handlers stopped before durable PENDING; Payment B stopped before ledger recovery'}
 

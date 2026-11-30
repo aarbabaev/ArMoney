@@ -579,5 +579,79 @@ class FinancialIOWitness(unittest.TestCase):
         with self.assertRaises(RuntimeError):parent.validate_optional_qa_failure({'failure_metadata':dict(value,financial_io=dict(w,raw='PRIVATE_CANARY'))})
         with self.assertRaises(RuntimeError):parent.acceptance_receipt({'failure_metadata':value},'full','a'*40,'b'*64)
 
+class ForeignWalletNegativeFixtures(unittest.TestCase):
+    def fixture(self,responses=None,mutation=None,reserved=False):
+        run=object.__new__(runner.Run);runner.qa_checkpoint('FINANCIAL');requests=[];queries=[]
+        sender=dict(identity_id='11111111-1111-1111-1111-111111111111',phone_number='+971580000000',wallet_id='aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa')
+        recipient=dict(identity_id='22222222-2222-2222-2222-222222222222',phone_number='+971580000001',wallet_id='bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb')
+        payload=dict(source_wallet_id=sender['wallet_id'],recipient_id=recipient['identity_id'],recipient_phone=recipient['phone_number'],currency='AED',amount_minor=125)
+        baseline={role:[[['stable-'+str(i)]]for i in range(len(tables))]for role,tables in runner.NEGATIVE_EFFECT_TABLES.items()}
+        replies=responses or[(400,{'error':'invalid_request'}),(404,{'error':'not_found'})]
+        def http(*args,**kwargs):requests.append((args,copy.deepcopy(kwargs)));return replies[len(requests)-1]
+        def sql(service,query):
+            queries.append((service,query));self.assertTrue(query.startswith('SELECT '));self.assertNotIn('FOR UPDATE',query)
+            if query.startswith('SELECT count(*) FROM payments WHERE'):return '1'if reserved else'0'
+            self.assertEqual(query,runner.NEGATIVE_EFFECT_QUERIES[service]);value=copy.deepcopy(baseline[service])
+            if mutation is not None and len(requests)>=mutation[0]and service==mutation[1]:value[mutation[2]][0]=['PRIVATE_EFFECT_CANARY']
+            return json.dumps(value)
+        run.owner_http=http;run.sql=sql
+        return run,sender,recipient,payload,requests,queries
+    def test_strict_self400_and_genuine_foreign404_use_original_key_without_mutating_payload(self):
+        run,sender,recipient,payload,requests,queries=self.fixture();original=copy.deepcopy(payload);key='a'*32
+        run.negative_payment_requests(sender,recipient,payload,key)
+        self.assertEqual(len(requests),2);self.assertEqual(payload,original)
+        for args,kwargs in requests:self.assertEqual(args,('gateway-g2','POST','/v1/payments'));self.assertEqual(kwargs['role'],'recipient');self.assertEqual(kwargs['key'],key)
+        self.assertEqual(requests[0][1]['body'],original);self.assertEqual(requests[0][1]['body']['recipient_id'],recipient['identity_id'])
+        foreign=requests[1][1]['body'];self.assertNotEqual(foreign['recipient_id'],recipient['identity_id']);self.assertEqual(foreign['recipient_id'],sender['identity_id']);self.assertEqual(foreign['recipient_phone'],sender['phone_number']);self.assertEqual(foreign['source_wallet_id'],sender['wallet_id'])
+        self.assertEqual({k:v for k,v in foreign.items()if k not in('recipient_id','recipient_phone')},{k:v for k,v in original.items()if k not in('recipient_id','recipient_phone')})
+        self.assertEqual(len(queries),9);self.assertEqual(sum(query.startswith('SELECT count(*) FROM payments WHERE')for _,query in queries),3)
+    def test_no_union_status_or_retry_and_actual_response_witness_is_sanitized(self):
+        for stage,status in [('self',v)for v in(200,401,404,409,503)]+[('foreign',v)for v in(200,400,401,409,503)]:
+            responses=[(400,{'error':'invalid_request'}),(404,{'error':'not_found'})];responses[0 if stage=='self'else 1]=(status,{'error':'PRIVATE_CANARY'})
+            run,sender,recipient,payload,requests,queries=self.fixture(responses)
+            try:run.negative_payment_requests(sender,recipient,payload,'a'*32)
+            except runner.Failed as error:original=error
+            else:self.fail('Unexpected status cannot pass')
+            runner.qa_checkpoint('FINAL_INVENTORY');value=runner.failure_metadata(original)
+            self.assertEqual(value['phase'],'FINANCIAL');self.assertEqual(value['service'],'gateway-g2');self.assertEqual(value['negative_response'],dict(scope='SELF_RECIPIENT'if stage=='self'else'FOREIGN_SOURCE_WALLET',status=status,error_code='OTHER'));self.assertNotIn('PRIVATE',json.dumps(value));self.assertEqual(len(requests),1 if stage=='self'else 2)
+    def test_each_immutable_projection_replacement_detected_after_each_negative_without_export(self):
+        for negative in(1,2):
+            for service,tables in runner.NEGATIVE_EFFECT_TABLES.items():
+                for index in range(len(tables)):
+                    run,sender,recipient,payload,requests,queries=self.fixture(mutation=(negative,service,index))
+                    try:run.negative_payment_requests(sender,recipient,payload,'a'*32)
+                    except runner.Failed as error:value=runner.failure_metadata(error)
+                    else:self.fail('Equal row count must not hide replacement')
+                    self.assertEqual(len(requests),negative);self.assertEqual(value['negative_response']['status'],400 if negative==1 else 404);self.assertNotIn('PRIVATE_EFFECT_CANARY',json.dumps(value))
+    def test_recipient_key_reservation_fails_before_request_and_queries_avoid_delivery_mutability(self):
+        run,sender,recipient,payload,requests,queries=self.fixture(reserved=True)
+        with self.assertRaises(runner.Failed):run.negative_payment_requests(sender,recipient,payload,'a'*32)
+        self.assertEqual(requests,[])
+        for query in runner.NEGATIVE_EFFECT_QUERIES.values():
+            self.assertTrue(query.startswith('SELECT json_build_array('))
+            for field in('lease_token','lease_until','next_attempt_at','published_at','delivered_at','attempts'):self.assertNotIn(field,query)
+            self.assertNotIn('UPDATE ',query);self.assertNotIn('INSERT ',query);self.assertNotIn('DELETE ',query)
+        for key in("bad'key",'PRIVATE_CANARY'):
+            run,sender,recipient,payload,requests,queries=self.fixture()
+            with self.assertRaises(runner.Failed):run.negative_payment_requests(sender,recipient,payload,key)
+            self.assertEqual(queries,[]);self.assertEqual(requests,[])
+    def test_negative_response_schema_error_enums_and_parent_strict_import(self):
+        run,sender,recipient,payload,requests,queries=self.fixture()
+        before=run.negative_payment_effects(recipient['identity_id'],'a'*32)
+        for body,expected in ((None,'ABSENT'),({},'ABSENT'),({'error':None},'OTHER'),({'error':'service_unavailable'},'service_unavailable'),({'error':'auth_unavailable'},'auth_unavailable')):
+            runner.qa_checkpoint('FINANCIAL')
+            try:run.negative_payment_response(503,body,'FOREIGN_SOURCE_WALLET',before,recipient['identity_id'],'a'*32)
+            except runner.Failed as error:value=runner.failure_metadata(error)
+            self.assertEqual(value['negative_response']['error_code'],expected)
+        base=dict(phase='FINANCIAL',service='gateway-g2',exception_type='Failed',trace=[],negative_response=dict(scope='FOREIGN_SOURCE_WALLET',status=503,error_code='service_unavailable'))
+        self.assertIsNotNone(runner.validated_failure_metadata(base))
+        for key,bad in(('raw','PRIVATE_CANARY'),('status',True),('status',99),('scope','UNKNOWN'),('error_code','PRIVATE_CANARY')):
+            changed=copy.deepcopy(base);changed['negative_response'][key]=bad;self.assertIsNone(runner.validated_failure_metadata(changed))
+        self.assertIsNone(runner.validated_failure_metadata(dict(base,phase='ELIGIBILITY')));self.assertIsNone(runner.validated_failure_metadata(dict(base,financial_io={})))
+        spec=importlib.util.spec_from_file_location('negative_payment_parent',SOURCE.with_name('prepare-replica-process.py'));parent=importlib.util.module_from_spec(spec);spec.loader.exec_module(parent)
+        parent.validate_optional_qa_failure({'failure_metadata':base})
+        with self.assertRaises(RuntimeError):parent.validate_optional_qa_failure({'failure_metadata':dict(base,negative_response=dict(base['negative_response'],raw='PRIVATE_CANARY'))})
+        with self.assertRaises(RuntimeError):parent.acceptance_receipt({'failure_metadata':base},'full','a'*40,'b'*64)
+
 if __name__ == '__main__':
     unittest.main()
