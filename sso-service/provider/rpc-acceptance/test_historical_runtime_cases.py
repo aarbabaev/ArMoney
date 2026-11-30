@@ -9,6 +9,39 @@ spec=importlib.util.spec_from_file_location('historical_live_ports',HERE/'histor
 H=importlib.util.module_from_spec(spec);spec.loader.exec_module(H)
 
 class PortTests(unittest.TestCase):
+    def test_mixed_controller_posts_share_one_original_phase_pacer_before_four_second_cap(self):
+        clock=[100.0];pauses=[];calls=[];phase=1300.0;wire=Mock()
+        wire.data={'origin':H.ORIGIN,'controller_key':'synthetic-control'};wire.deadline=360.0
+        def pause(seconds):pauses.append(seconds);clock[0]+=seconds
+        real_pacer=H.C.ControlPacer
+        def make(deadline):
+            self.assertEqual(deadline,phase)
+            return real_pacer(deadline,clock=lambda:clock[0],pause=pause)
+        def request(url,**kwargs):
+            calls.append((clock[0],wire.deadline,url.rsplit('/',1)[-1]))
+            return 200,{},b'{}'
+        wire.request.side_effect=request
+        with patch.object(H.C,'ControlPacer',side_effect=make) as factory,patch.object(H.time,'monotonic',side_effect=lambda:clock[0]),patch.object(H.os,'environ',{'CI':'true','ARMONEY_DISPOSABLE_CI':'true'}):
+            ports=H.HistoricalPorts(wire,{'recipient':'a@fixture.test','changed_recipient':'b@fixture.test'},Mock(),{},Mock(),'synthetic',phase)
+            for operation in ('bind','observe-token','outcomes','outcomes'):ports.controller(operation,{},phase)
+            factory.assert_called_once_with(phase)
+        self.assertEqual([item[2] for item in calls],['bind','observe-token','outcomes','outcomes'])
+        for previous,current in zip(calls,calls[1:]):self.assertGreaterEqual(current[0]-previous[0],.55-1e-10)
+        for now,cap,_ in calls:self.assertEqual(cap,now+4)
+        self.assertEqual(wire.deadline,360.0);self.assertEqual(len(pauses),3)
+    def test_phase_expiry_prevents_controller_http_and_429_is_not_retried(self):
+        ports=self.ports();clock=[100.0]
+        ports.deadline=100.5;ports.wire.deadline=100.5
+        ports.control_pacer=H.C.ControlPacer(100.5,clock=lambda:clock[0],pause=lambda seconds:clock.__setitem__(0,clock[0]+seconds))
+        ports.wire.request.return_value=(200,{},b'{}')
+        with patch.object(H.time,'monotonic',side_effect=lambda:clock[0]):
+            ports.controller('bind',{},100.5)
+            with self.assertRaises(H.C.Rejected):ports.controller('outcomes',{},100.5)
+        self.assertEqual(ports.wire.request.call_count,1)
+        ports=self.ports();ports.wire.request.return_value=(429,{},b'PRIVATE_CANARY')
+        with self.assertRaises(H.HistoricalRejected):ports.controller('outcomes',{},ports.deadline)
+        ports.wire.request.assert_called_once();ports.control_pacer.before_post.assert_called_once()
+
     def test_current_public_call_replaces_stale_controller_stage_without_retaining_url(self):
         response=(502,{},b'PRIVATE_CANARY');wire=Mock();wire.request.return_value=response
         observed=H.observe_wire(wire)
@@ -47,7 +80,7 @@ class PortTests(unittest.TestCase):
         ports.deadline=time.monotonic()+10;ports.wire=Mock();ports.wire.data={'origin':H.ORIGIN,'controller_key':'synthetic-control'}
         ports.wire.deadline=ports.deadline;ports.require_custody=Mock();ports.subject='fixed-subject'
         ports.recipient='a@fixture.test';ports.changed_recipient='b@fixture.test';ports.current=ports.recipient
-        ports.sink=Mock();ports.admin=Mock();ports.admin.P.REALM='/sso/admin/realms/armoney';return ports
+        ports.control_pacer=Mock();ports.sink=Mock();ports.admin=Mock();ports.admin.P.REALM='/sso/admin/realms/armoney';return ports
     def test_original_phase_cannot_reset_or_overshoot(self):
         now=time.monotonic();H.phase_bound(now-20,now+100)
         for started,end in ((now+1,now+2),(now-1201,now+1),(now-10,now-1)):

@@ -123,6 +123,7 @@ class HistoricalPorts:
         self.recipient=settings['recipient'];self.changed_recipient=settings['changed_recipient'];self.current=self.recipient
         self.capabilities=frozenset(('smtp_restart_logout','contact_changed','contact_unverified','initially_unverified','policy_removal','unselected_redirect'))
         self.refusal_origin=None
+        self.control_pacer=C.ControlPacer(deadline)
     def require_custody(self,deadline):
         require(deadline<=self.deadline and time.monotonic()<deadline and os.environ.get('CI')=='true'
             and os.environ.get('ARMONEY_DISPOSABLE_CI')=='true' and self.wire.data['origin']==ORIGIN)
@@ -131,6 +132,8 @@ class HistoricalPorts:
         checkpoint({'bind':55,'observe-token':56,'outcomes':57}.get(operation,50))
         self.require_custody(deadline);require(operation in ('bind','observe-token','outcomes'))
         require(len(json.dumps(payload,separators=(',',':')).encode('ascii'))<=2048)
+        self.control_pacer.before_post()
+        self.require_custody(deadline)
         original=self.wire.deadline
         try:
             self.wire.deadline=min(deadline,time.monotonic()+4)
