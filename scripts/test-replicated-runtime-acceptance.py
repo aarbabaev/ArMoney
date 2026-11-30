@@ -561,15 +561,46 @@ class FinancialIOWitness(unittest.TestCase):
         for attempt in (True,0,-1,1001):self.assertIsNone(runner.financial_io_context(attempt,100,80,1200))
         for case in (None,True,float('inf'),float('nan')):self.assertIsNone(runner.financial_io_context(1,case,80,1200))
         context=runner.financial_io_context(1,100,80,1200)
-        for timeout,start,now in ((0,10,11),(-1,10,11),(21,10,11),(20,10,float('nan')),(20,10,9)):
+        for timeout,start,now in ((0,10,11),(-1,10,11),(31,10,11),(20,10,float('nan')),(20,10,9)):
             self.assertIsNone(runner.financial_io_failure(TimeoutError(),context,'RESPONSE_HEADERS',None,timeout,start,now))
+
+    def test_replay_wait_exact_managed_sender_scope_and_original_deadline_caps(self):
+        from unittest.mock import Mock
+        for case_end,lease_end,global_end,expected in ((190,100,1200,30),(25,100,1200,15),(190,23,1200,11),(190,100,17,7)):
+            run=self.fixture();run.marker={'capabilities':{'managed_sso':True}}
+            lease=dict(role='sender',expires_at=lease_end)
+            run.owner_pair=Mock(return_value=lease)
+            run.owner_leases=SimpleNamespace(deadline=global_end,end=lambda end:end,before_request=Mock(),token=lambda *a:('token',min(case_end,lease_end-2,global_end)))
+            connection=Mock();primary=TimeoutError('PRIVATE_CANARY');connection.getresponse.side_effect=primary
+            with patch.object(runner,'EdgeConnection',return_value=connection)as factory,patch.object(runner.time,'monotonic',return_value=10):
+                with self.assertRaises(TimeoutError)as actual:run.owner_http('edge','POST','/v1/payments',body={},key='same',deadline=case_end,io_attempt=1)
+            self.assertIs(actual.exception,primary);self.assertEqual(factory.call_args.kwargs['timeout'],expected);connection.request.assert_called_once()
+            self.assertEqual(runner.failure_metadata(primary)['financial_io']['timeout_ms'],expected*1000)
+        for role,managed in (('recipient',True),('sender',False)):
+            run=self.fixture();run.marker={'capabilities':{'managed_sso':managed}};lease=dict(role=role,expires_at=100)
+            run.owner_pair=Mock(return_value=lease);run.owner_leases=SimpleNamespace(deadline=1200,end=lambda end:end,before_request=Mock(),token=lambda *a:('token',98))
+            connection=Mock();connection.getresponse.return_value=Mock(status=503,read=Mock(return_value=b'{"error":"service_unavailable"}'))
+            with patch.object(runner,'EdgeConnection',return_value=connection)as factory,patch.object(runner.time,'monotonic',return_value=10):
+                self.assertEqual(run.owner_http('edge','POST','/v1/payments',role=role,body={},key='same',deadline=190,io_attempt=1)[0],503)
+            self.assertEqual(factory.call_args.kwargs['timeout'],20);connection.request.assert_called_once()
+        run=self.fixture();run.marker={'capabilities':{'managed_sso':True}};run.owner_leases=object()
+        context=runner.financial_io_context(1,190,100,1200)
+        for method,path,phase,ctx,flag in (('GET','/v1/payments','FINANCIAL',context,True),('POST','/v1/other','FINANCIAL',context,True),('POST','/v1/payments','ELIGIBILITY',context,True),('POST','/v1/payments','FINANCIAL',{'private':'CANARY'},True),('POST','/v1/payments','FINANCIAL',context,False)):
+            runner.qa_checkpoint(phase);connection=Mock();connection.getresponse.return_value=Mock(status=503,read=Mock(return_value=b'{"error":"service_unavailable"}'))
+            with patch.object(runner,'EdgeConnection',return_value=connection)as factory,patch.object(runner.time,'monotonic',return_value=10):
+                self.assertEqual(run.http('edge',method,path,'held',{},'same',financial_io=ctx,replay_wait=flag)[0],503)
+            self.assertEqual(factory.call_args.kwargs['timeout'],20);connection.request.assert_called_once()
+        runner.qa_checkpoint('FINANCIAL')
+        with patch.object(runner,'EdgeConnection')as factory,patch.object(runner.time,'monotonic',return_value=10):
+            with self.assertRaises(runner.Failed):run.http('edge','POST','/v1/payments','held',{},'same',financial_io=runner.financial_io_context(1,190,11,1200),replay_wait=True)
+        factory.assert_not_called()
 
     def test_strict_schema_timing_bounds_and_parent_imports_reject_malformed_or_failed(self):
         context=runner.financial_io_context(1,100,80,1200);w=runner.financial_io_failure(TimeoutError('PRIVATE_CANARY'),context,'RESPONSE_HEADERS',None,20,10,11)
         self.assertIsNotNone(w);self.assertEqual(w['elapsed_ms'],1000)
         value=dict(phase='FINANCIAL',service='edge',exception_type='OTHER',trace=[],financial_io=w)
         self.assertIsNotNone(runner.validated_failure_metadata(value))
-        for key,bad in (('raw','PRIVATE_CANARY'),('attempt',True),('attempt',-1),('timeout_ms',20001),('elapsed_ms',-1),('lease_remaining_ms',float('inf')),('stage','PRIVATE_CANARY'),('exception_type','PRIVATE_CANARY'),('close_failed',1)):
+        for key,bad in (('raw','PRIVATE_CANARY'),('attempt',True),('attempt',-1),('timeout_ms',30001),('timeout_ms',True),('elapsed_ms',-1),('lease_remaining_ms',float('inf')),('stage','PRIVATE_CANARY'),('exception_type','PRIVATE_CANARY'),('close_failed',1)):
             changed=copy.deepcopy(value);changed['financial_io'][key]=bad;self.assertIsNone(runner.validated_failure_metadata(changed))
         self.assertIsNone(runner.validated_failure_metadata(dict(value,phase='ELIGIBILITY')));self.assertIsNone(runner.validated_failure_metadata(dict(value,service='app-gateway')));self.assertIsNone(runner.validated_failure_metadata(dict(value,read_witness={})))
         self.assertIsNone(runner.financial_io_context(1,float('nan'),80,1200));self.assertIsNone(runner.financial_io_context(True,100,80,1200));self.assertIsNone(runner.financial_io_failure(TimeoutError(),context,'RESPONSE_HEADERS',None,20,10,9))

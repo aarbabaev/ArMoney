@@ -101,14 +101,14 @@ def validated_financial_io(value):
     for key in('timeout_ms','elapsed_ms','case_remaining_ms','lease_remaining_ms','global_remaining_ms'):
         number=value[key]
         if number is None and key in('lease_remaining_ms','global_remaining_ms'):continue
-        if type(number)is not int or not 0<=number<=(20000 if key=='timeout_ms'else 3600000):return None
+        if type(number)is not int or not 0<=number<=(30000 if key=='timeout_ms'else 3600000):return None
     return dict(value)
 
 def financial_io_failure(error,context,stage,status,timeout,start,now):
     if type(context)is not dict or set(context)!={'attempt','case_deadline','lease_deadline','global_deadline'}:return None
     if financial_io_context(context['attempt'],context['case_deadline'],context['lease_deadline'],context['global_deadline']) is None:return None
     if any(type(number)not in(int,float)or not math.isfinite(number)for number in(timeout,start,now)):return None
-    if timeout<=0 or timeout>20 or now<start:return None
+    if timeout<=0 or timeout>30 or now<start:return None
     capped=False
     def milliseconds(seconds):
         nonlocal capped
@@ -500,9 +500,17 @@ class Run:
                            'psql', '-X', '-qAt', '-U', 'bank', '-d', 'bank', '-v', 'ON_ERROR_STOP=1',
                            data=statement).strip()
 
-    def http(self, gateway, method, path, token, body=None, key=None, deadline=None, financial_io=None):
+    def http(self, gateway, method, path, token, body=None, key=None, deadline=None, financial_io=None, replay_wait=False):
         need(gateway in ('gateway-g1', 'gateway-g2', 'edge'))
         timeout=20
+        if (replay_wait is True and gateway=='edge' and method=='POST' and path=='/v1/payments'
+                and getattr(_QA_CONTEXT,'phase','OTHER')=='FINANCIAL'
+                and getattr(self,'marker',{}).get('capabilities',{}).get('managed_sso') is True
+                and type(financial_io)is dict and set(financial_io)=={'attempt','case_deadline','lease_deadline','global_deadline'}
+                and financial_io_context(financial_io['attempt'],financial_io['case_deadline'],financial_io['lease_deadline'],financial_io['global_deadline']) is not None
+                and all(financial_io[k] is not None for k in ('case_deadline','lease_deadline','global_deadline'))):
+            timeout=30
+            deadline=min(deadline if deadline is not None else financial_io['case_deadline'],financial_io['case_deadline'],financial_io['lease_deadline']-2,financial_io['global_deadline'])
         if deadline is not None:
             remaining=deadline-time.monotonic();need(remaining>0);timeout=min(timeout,remaining)
         headers = {'Content-Type': 'application/json'}
@@ -574,7 +582,9 @@ class Run:
         options={}
         if io_attempt is not None:
             context=financial_io_context(io_attempt,deadline,selected['expires_at'],leases.deadline)
-            if context is not None:options['financial_io']=context
+            if context is not None:
+                options['financial_io']=context
+                if role=='sender':options['replay_wait']=True
         result=self.http(gateway,method,path,token,body,key,deadline=end,**options)
         if method=='GET' and result[0]==200:leases.observe(role,path,result[1])
         return result
