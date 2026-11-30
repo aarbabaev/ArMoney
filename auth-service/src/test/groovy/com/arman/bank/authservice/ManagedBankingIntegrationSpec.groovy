@@ -361,6 +361,46 @@ class ManagedBankingIntegrationSpec extends Specification {
         }).exchange('empty.provider.lease',principal(input))
         then:thrown(L.Failure);row('verification_authorities')==before;count('managed_banking_sessions')==0;count('managed_banking_completions')==0
     }
+    def 'natural original proof expiry rejects held session before provider without changing stored effects'(){
+        given:
+        def input=confirmed() // Existing native-registration proof lifetime stays exactly 120 seconds.
+        def calls=new java.util.concurrent.atomic.AtomicInteger()
+        def service=consumer({binding,start->calls.incrementAndGet();committedFacts(binding)})
+        def session=service.exchange('natural.original.expiry',principal(input))
+        def sessionDigest=AuthService.digest(session.accessToken())
+        def storedProof=row('sso_login_proofs')
+        def storedSession=row('managed_banking_sessions')
+        boolean nativeSource=storedSession.eligibility_source=='REGISTRATION_DUAL_CONTACT'
+        boolean originalBound=session.expiresAt()==input.expiresAt() &&
+            storedProof.expires_at.toInstant()==input.expiresAt() && storedSession.expires_at.toInstant()==input.expiresAt()
+        assert nativeSource && originalBound
+        assert service.validate('Bearer '+session.accessToken())!=null
+        int beforeCalls=calls.get()
+        def beforeAuthority=row('verification_authorities')
+        def beforeProofs=snapshots()
+        def beforeCounts=['managed_banking_sessions','managed_banking_event_consumptions','managed_banking_operations','managed_banking_completions'].collectEntries{table->[(table):count(table)]}
+        long limit=System.nanoTime()+TimeUnit.SECONDS.toNanos(125)
+        boolean expired=false
+        while(!expired){
+            expired=database.transaction{sql->sql.fetchOne('''select p.expires_at<=clock_timestamp() and s.expires_at<=clock_timestamp()
+                from managed_banking_sessions s join sso_login_proofs p on p.id=s.proof_id where s.token_hash=?''',sessionDigest).get(0,Boolean)}
+            if(!expired){assert System.nanoTime()<limit:'original proof deadline did not elapse within fixture bound';Thread.sleep(100)}
+        }
+        when:service.validate('Bearer '+session.accessToken())
+        then:
+        def failure=thrown(L.Failure)
+        failure.error()==L.Error.UNAVAILABLE
+        calls.get()==beforeCalls
+        count('managed_banking_sessions')==1
+        count('managed_banking_event_consumptions')==1
+        ['managed_banking_sessions','managed_banking_event_consumptions','managed_banking_operations','managed_banking_completions'].every{table->count(table)==beforeCounts[table]}
+        boolean sessionUnchanged=row('managed_banking_sessions')==storedSession
+        boolean authorityUnchanged=row('verification_authorities')==beforeAuthority
+        boolean proofRowsUnchanged=snapshots()==beforeProofs
+        sessionUnchanged
+        authorityUnchanged
+        proofRowsUnchanged
+    }
     def 'local invalidation after session creation blocks validation before provider and cannot revive'(){
         given:def input=confirmed();def service=consumer();def session=service.exchange('session.current',principal(input))
         execute("update verification_authorities set state='SUSPENDED',verification_epoch=verification_epoch+1,revision=revision+1")
