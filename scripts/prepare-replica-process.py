@@ -137,6 +137,7 @@ def private_failure(error):
 
 RUNTIME_STEPS=('COMPOSE','CONTAINER_IDENTITY','RESOURCE_IDENTITY','ROW_IMAGE','ROW_CAPABILITIES','ROW_NETWORK','ROW_ALIASES','ROW_USER','ROW_ENVIRONMENT','ROW_COMMAND','ROW_MOUNTS','ROW_BINDS','ROW_TMPFS','RESOURCE_GRAPH','FIXTURE_IMAGE_VOLUMES','TOOL_ADMIT','TOOL_START','TOOL_EXIT','CLEANUP_INVENTORY','CLEANUP_CONTAINERS','CLEANUP_RESOURCES')
 MANAGED_SUBPHASES=('historical','provision','sso_ready','managed_sender','probe','enroll_sender','managed_recipient','enroll_recipient','migration_delivery','migration','seal')
+managed_readiness_role=None
 managed_subphase=None
 runtime_step=None
 RUNTIME_ROLES=frozenset((*JAVA,'gateway-g2','auth-b','user-b','wallet-b','payment-b','ledger-b','ai-assistant-service','assistant-b','edge','sso-service','sso-auth-peer','production-controller','rpc-probe','provider-email-receiver','sms-sandbox','replica-proof-probe','redis-quota','fault-gateway','fault-assistant','auth-db','user-db','wallet-db','payment-db','ledger-db','assistant-db','sso-db'))
@@ -150,7 +151,7 @@ def runtime_checkpoint(step,role=None):
 def runtime_failure(error):
     # Source locations only: no exception messages, source text, locals or arguments.
     names={'RuntimeError','KeyError','ValueError','TypeError','OSError','PermissionError','FileNotFoundError','TimeoutExpired','CalledProcessError','KeyboardInterrupt','AssertionError'}
-    functions={'need','main','dc','inventory','admit_row','resources','cleanup','checked_command','runtime_checkpoint','runtime_failure','admit_process','compose_process','argv','__init__','tool','add_fault_helpers','wait_probe_exit','prepare_model','prepare_profile_readers','cover_fixture_image_volumes','renderer_preflight','tool_capabilities','admit_tool_capabilities','raise_tool_failure','prepare_managed_authority','phase'}
+    functions={'need','main','dc','inventory','admit_row','resources','cleanup','checked_command','runtime_checkpoint','runtime_failure','admit_process','compose_process','argv','__init__','tool','add_fault_helpers','wait_probe_exit','prepare_model','prepare_profile_readers','cover_fixture_image_volumes','renderer_preflight','tool_capabilities','admit_tool_capabilities','raise_tool_failure','prepare_managed_authority','phase','managed_ready'}
     frames=[];tb=error.__traceback__
     while tb is not None:
         code=tb.tb_frame.f_code
@@ -166,6 +167,14 @@ def runtime_failure(error):
             'exit_code':exit_code if type(exit_code) is int and -2147483648<=exit_code<=2147483647 else None,
             'trace':frames[-8:]}
     if managed_subphase in MANAGED_SUBPHASES:result['managed_subphase']=managed_subphase
+    if managed_readiness_role in ('auth-service','auth-b','production-controller','sso-service','sms-sandbox'):result['managed_readiness_role']=managed_readiness_role
+    state=getattr(error,'proof_readiness_state',None)
+    if state=={'available':False}:result['readiness_role_state']={'available':False}
+    elif type(state) is dict and set(state)=={'available','status','exit_code','oom_killed'} and state['available'] is True and state['status'] in ('created','running','paused','restarting','removing','exited','dead') and type(state['exit_code']) is int and -2147483648<=state['exit_code']<=2147483647 and type(state['oom_killed']) is bool:result['readiness_role_state']=dict(state)
+    ready=getattr(error,'proof_readiness_failure',None)
+    if ready is not None:
+        ready=readiness_failure_metadata(json.dumps({'readiness_failure':ready}))
+        if ready is not None:result['readiness_failure']=ready
     child=getattr(error,'proof_managed_failure',None)
     if child is not None:
         checked=managed_failure_metadata(json.dumps({'managed_failure':child})+'\nManaged replica preparation non-PASS; private diagnostics withheld')
@@ -803,6 +812,21 @@ def managed_failure_metadata(stderr):
     return value
 
 
+def readiness_failure_metadata(stderr):
+    if type(stderr) is not str or len(stderr)>2048:return None
+    try:outer=json.loads(stderr)
+    except (TypeError,ValueError):return None
+    if type(outer) is not dict or set(outer)!={'readiness_failure'}:return None
+    value=outer['readiness_failure']
+    if type(value) is not dict or set(value)!={'role','gate','http_status','exception_type'}:return None
+    if value['role'] not in ('auth-service','auth-b','production-controller','sso-service','sms-sandbox'):return None
+    if value['gate'] not in ('HTTP','TCP'):return None
+    if value['exception_type'] not in ('NONE','OTHER','HTTPError','URLError','TimeoutError','ConnectionError','ConnectionRefusedError','OSError'):return None
+    status=value['http_status']
+    if status is not None and (type(status) is not int or not 100<=status<=599):return None
+    return value
+
+
 def raise_tool_failure(cli_exit_code,container_exit_code,stderr):
     text=stderr.lower() if type(stderr) is str else ''
     patterns=(('EXEC_PERMISSION',('operation not permitted',)),('FILE_PERMISSION',('permission denied',)),
@@ -810,6 +834,7 @@ def raise_tool_failure(cli_exit_code,container_exit_code,stderr):
               ('CADDY_CONFIG',('unrecognized directive','parsing caddyfile','adapting config')))
     category=next((name for name,markers in patterns if any(marker in text for marker in markers)),'OTHER')
     error=RuntimeError('Replica one-off tool failed; private details withheld')
+    error.proof_readiness_failure=readiness_failure_metadata(stderr)
     error.proof_managed_failure=managed_failure_metadata(stderr)
     error.proof_tool_failure={'cli_exit_code':cli_exit_code,'container_exit_code':container_exit_code,'category':category}
     raise error
@@ -912,6 +937,8 @@ def managed_mounts(profile):
     return [(ROOT,str(ROOT),True)]+[(Path(path),str(path),True) for path in dict.fromkeys(paths)]
 
 def managed_ready(runtime,probe,role,environment,mounts):
+    global managed_readiness_role
+    managed_readiness_role=role
     need(role in ('auth-service','auth-b','production-controller','sso-service','sso-auth-peer','sms-sandbox'))
     path='/sso/realms/master' if role=='sso-service' else '/health/ready'
     # Auth uses ServiceRuntime /health/ready. The controller uses the TCP gate
@@ -920,10 +947,31 @@ def managed_ready(runtime,probe,role,environment,mounts):
     port=8092 if role=='production-controller' else 8080
     script=("import time,urllib.request\nu=urllib.request.build_opener(urllib.request.ProxyHandler({}))\nend=time.monotonic()+150\nwhile True:\n try:\n  r=u.open("+repr('http://'+role+':'+str(port)+path)+",timeout=2);ok=r.status==200;r.close()\n  if ok:break\n except Exception:pass\n if time.monotonic()>end:raise SystemExit(1)\n time.sleep(.5)\n")
     if role=='sso-service' and runtime.model['services'][role]['environment'].get('INTERNAL_GRPC_ENABLED')=='true':
-        script+="import socket\nwhile True:\n try:\n  s=socket.create_connection(('sso-service',9090),timeout=2);s.close();break\n except OSError:pass\n if time.monotonic()>end:raise SystemExit(1)\n time.sleep(.5)\n"
+        script+="gate='TCP';last_status=None\nimport socket\nwhile True:\n try:\n  s=socket.create_connection(('sso-service',9090),timeout=2);s.close();break\n except OSError:pass\n if time.monotonic()>end:raise SystemExit(1)\n time.sleep(.5)\n"
     if role=='production-controller':
         script="import socket,time\nend=time.monotonic()+150\nwhile True:\n try:\n  s=socket.create_connection(('production-controller',8092),timeout=2);s.close();break\n except OSError:\n  if time.monotonic()>end:raise SystemExit(1)\n  time.sleep(.5)\n"
-    tool(runtime,probe,('python3','-B','-c',script),mounts,environment=environment,timeout=170)
+    # Fixed metadata only; no URL, body, credentials or exception text.
+    prefix=("import json,sys\nlast_status=None;last_exception='NONE';gate='"+('TCP' if role=='production-controller' else 'HTTP')+"'\ndef failed():\n print(json.dumps({'readiness_failure':{'role':"+repr(role)+",'gate':gate,'http_status':last_status,'exception_type':last_exception}},separators=(',',':')),file=sys.stderr);raise SystemExit(1)\n")
+    script=script.replace('raise SystemExit(1)','failed()')
+    script=script.replace('ok=r.status==200;r.close()',"ok=r.status==200;last_status=r.status;last_exception='NONE';r.close()")
+    script=script.replace('except Exception:pass',"except Exception as failure:\n  last_exception=type(failure).__name__ if type(failure).__name__ in ('HTTPError','URLError','TimeoutError','ConnectionError','OSError') else 'OTHER'\n  last_status=failure.code if isinstance(failure,urllib.error.HTTPError) else None")
+    script=script.replace('except OSError:',"except OSError as failure:\n  last_exception=type(failure).__name__ if type(failure).__name__ in ('TimeoutError','ConnectionRefusedError','OSError') else 'OTHER'\n ")
+    script=prefix+script
+    try:
+        tool(runtime,probe,('python3','-B','-c',script),mounts,environment=environment,timeout=170)
+    except BaseException as error:
+        error.proof_readiness_state={'available':False}
+        try:
+            runtime.inventory()
+            identity=runtime.ids[role]
+            row=json.loads(docker('inspect',identity))[0]
+            need(row['Id']==identity and row['Config']['Labels'].get(LABEL)==runtime.nonce and row['Config']['Labels'].get('com.docker.compose.service')==role)
+            state=row['State'];status=state.get('Status');code=state.get('ExitCode')
+            need(status in ('created','running','paused','restarting','removing','exited','dead') and type(code) is int and -2147483648<=code<=2147483647 and type(state.get('OOMKilled')) is bool)
+            error.proof_readiness_state={'available':True,'status':status,'exit_code':code,'oom_killed':state['OOMKilled']}
+        except BaseException:pass
+        raise
+    managed_readiness_role=None
 
 def prepare_managed_authority(runtime,profile,images,directory,helper_env):
     """Same DBs, real historical APIs/registration OTPs/DECISION; no funding."""

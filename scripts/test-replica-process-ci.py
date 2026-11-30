@@ -18,6 +18,36 @@ spec=importlib.util.spec_from_file_location('replica_builder',ROOT/'scripts/prep
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 
 class ReplicaBuilder(unittest.TestCase):
+    def test_readiness_role_state_is_captured_without_replacing_primary_failure(self):
+        for unavailable in (False,True):
+            runtime=SimpleNamespace(nonce='owned',ids={'auth-service':'a'*64},inventory=lambda:None)
+            primary=RuntimeError('primary-private')
+            row={'Id':'a'*64,'Config':{'Labels':{m.LABEL:'owned','com.docker.compose.service':'auth-service'}},'State':{'Status':'exited','ExitCode':7,'OOMKilled':False}}
+            with patch.object(m,'tool',side_effect=primary),patch.object(m,'docker',side_effect=RuntimeError('private-inspect') if unavailable else None,return_value=json.dumps([row]),create=True):
+                with self.assertRaises(RuntimeError) as caught:m.managed_ready(runtime,'probe','auth-service','env',[])
+            self.assertIs(caught.exception,primary)
+            expected={'available':False} if unavailable else {'available':True,'status':'exited','exit_code':7,'oom_killed':False}
+            self.assertEqual(m.runtime_failure(primary)['readiness_role_state'],expected)
+
+    def test_readiness_failure_actual_subprocess_is_closed_role_status_and_nonzero(self):
+        import sys
+        for role in ('auth-service','auth-b','production-controller'):
+            with patch.object(m,'tool') as tool:
+                m.managed_ready('owned-runtime','probe',role,'private-env',[])
+            script=tool.call_args.args[2][-1].replace('time.monotonic()+150','time.monotonic()-1')
+            if role=='production-controller':
+                setup="import socket\ndef denied(*a,**k):raise ConnectionRefusedError('private-token')\nsocket.create_connection=denied\n"
+            else:
+                setup="import urllib.request,urllib.error\nclass Denied:\n def open(self,*a,**k):raise urllib.error.HTTPError('https://private.invalid',503,'private-token',{},None)\nurllib.request.build_opener=lambda *a:Denied()\n"
+            result=subprocess.run([sys.executable,'-B','-c',setup+script],capture_output=True,text=True,timeout=5)
+            self.assertEqual(result.returncode,1);value=m.readiness_failure_metadata(result.stderr)
+            self.assertEqual(value['role'],role);self.assertEqual(value['gate'],'TCP' if role=='production-controller' else 'HTTP')
+            self.assertEqual(value['http_status'],None if role=='production-controller' else 503)
+            self.assertNotIn('private',result.stderr)
+            with self.assertRaises(RuntimeError) as raised:m.raise_tool_failure(1,1,result.stderr)
+            self.assertEqual(m.runtime_failure(raised.exception)['readiness_failure'],value)
+            self.assertIsNone(m.readiness_failure_metadata(json.dumps({'readiness_failure':dict(value,raw='private')})))
+
     def test_provision_metadata_requires_exact_stage_and_keeps_original_180_second_budget(self):
         value={'phase':'provision','exception_type':'OTHER','http_status':409,'trace':[],'provision_stage':'create'}
         def envelope(v):return json.dumps({'managed_failure':v})+'\nManaged replica preparation non-PASS; private diagnostics withheld'
