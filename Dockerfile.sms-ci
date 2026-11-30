@@ -1,0 +1,13 @@
+# CI packages the SMS distribution produced by the preceding checked Gradle invocation.
+FROM eclipse-temurin:21-jre
+ARG CI_SOURCE_REVISION
+RUN groupadd --system bank && useradd --system --gid bank bank && mkdir /data && chown bank:bank /data && chmod 700 /data
+WORKDIR /opt/service
+COPY .gradle/ci-bank-source-revision /tmp/ci-bank-source-revision
+RUN test "${#CI_SOURCE_REVISION}" -eq 40 && test "$(cat /tmp/ci-bank-source-revision)" = "$CI_SOURCE_REVISION" && rm /tmp/ci-bank-source-revision
+COPY --chown=bank:bank sms-sandbox/build/install/sms-sandbox/ ./
+COPY infra/runtime/java-security.properties /opt/service/java-security.properties
+ENV JAVA_TOOL_OPTIONS="-Djava.security.properties=/opt/service/java-security.properties"
+USER bank
+EXPOSE 8080
+ENTRYPOINT ["/opt/service/bin/sms-sandbox"]

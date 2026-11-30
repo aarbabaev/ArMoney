@@ -78,5 +78,62 @@ class Packaging(unittest.TestCase):
         self.assertIn('./gradlew --no-daemon', (ROOT / 'Dockerfile').read_text())
         self.assertNotIn('gradlew', (ROOT / 'Dockerfile.ci').read_text())
 
+    def test_sms_only_packages_explicit_distribution_with_provenance(self):
+        with tempfile.TemporaryDirectory() as temp:
+            marker = Path(temp) / 'source-revision'
+            with patch.object(m, 'MARKER', marker), patch.object(m, 'assert_revision') as revision:
+                with patch.object(m.subprocess, 'run') as gradle, patch.object(m.Path, 'is_file', return_value=True) as artifact:
+                    m.run('["sms-sandbox"]', 'false', 'Dockerfile.ci', REVISION, 'true')
+                self.assertEqual(gradle.call_args.args[0], ['./gradlew', '--no-daemon', ':sms-sandbox:check', ':sms-sandbox:installDist'])
+                artifact.assert_called_once()
+                self.assertEqual(revision.call_args_list, [unittest.mock.call(REVISION), unittest.mock.call(REVISION)])
+                self.assertEqual(marker.read_text(), REVISION + '\n')
+
+    def test_sms_missing_failed_or_drifted_distribution_never_gets_marker(self):
+        for failure in ('missing', 'gradle', 'drift'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temp:
+                marker = Path(temp) / 'source-revision'
+                marker.write_text('stale')
+                revisions = [None, ValueError('source changed')] if failure == 'drift' else [None, None]
+                build_error = subprocess.CalledProcessError(1, 'gradle') if failure == 'gradle' else None
+                with patch.object(m, 'MARKER', marker), patch.object(m, 'assert_revision', side_effect=revisions):
+                    with patch.object(m.subprocess, 'run', side_effect=build_error), patch.object(m.Path, 'is_file', return_value=failure != 'missing'):
+                        with self.assertRaises((ValueError, subprocess.CalledProcessError)):
+                            m.run('[]', 'false', 'Dockerfile.ci', REVISION, 'true')
+                self.assertFalse(marker.exists())
+
+    def test_sms_selection_is_strict_and_combines_with_bank_distributions(self):
+        with self.assertRaises(ValueError):
+            m.command('[]', 'false', 'yes')
+        combined = m.command('[]', 'true', 'true')
+        self.assertEqual(combined.count(':sms-sandbox:installDist'), 1)
+        self.assertEqual(len([task for task in combined if task.endswith(':installDist')]), 7)
+
+    def test_sms_context_provenance_and_runtime_preserve_normal_sandbox(self):
+        rules = (ROOT / 'Dockerfile.sms-ci.dockerignore').read_text().splitlines()
+        self.assertEqual(rules, ['**', '!.gradle/', '!.gradle/ci-bank-source-revision',
+            '!infra/', '!infra/runtime/', '!infra/runtime/java-security.properties',
+            '!sms-sandbox/', '!sms-sandbox/build/', '!sms-sandbox/build/install/',
+            '!sms-sandbox/build/install/sms-sandbox/', '!sms-sandbox/build/install/sms-sandbox/**'])
+        packaged = (ROOT / 'Dockerfile.sms-ci').read_text()
+        normal = (ROOT / 'sms-sandbox/Dockerfile').read_text().split('FROM eclipse-temurin:21-jre\n', 1)[1]
+        for line in normal.splitlines():
+            if line and not line.startswith('COPY --from=build'):
+                self.assertIn(line, packaged)
+        self.assertIn('COPY --chown=bank:bank sms-sandbox/build/install/sms-sandbox/ ./', packaged)
+        self.assertIn('test "${#CI_SOURCE_REVISION}" -eq 40', packaged)
+        self.assertIn('test "$(cat /tmp/ci-bank-source-revision)" = "$CI_SOURCE_REVISION"', packaged)
+        self.assertNotIn('gradlew', packaged)
+        compose = (ROOT / 'compose.sms.yaml').read_text()
+        self.assertIn('dockerfile: ${SMS_SANDBOX_DOCKERFILE:-sms-sandbox/Dockerfile}', compose)
+        self.assertIn('CI_SOURCE_REVISION: ${BANK_SOURCE_REVISION:-}', compose)
+        self.assertIn('test: ["CMD", "/opt/service/bin/sms-sandbox", "health"]', compose)
+        workflow = (ROOT / '.github/workflows/ci.yml').read_text()
+        self.assertIn('SMS_SANDBOX_DOCKERFILE: Dockerfile.sms-ci', workflow)
+        self.assertIn('NEED_SMS_IMAGE: ${{ needs.impact.outputs.sms }}', workflow)
+        self.assertIn('docker compose -p "$project" -f compose.sms.yaml up --build -d', workflow)
+        self.assertIn('python3 scripts/sms-sandbox-smoke.py --project "$project" --base-url http://127.0.0.1:18026', workflow)
+        self.assertIn('docker compose -p "$SMS_TEST_PROJECT" -f compose.sms.yaml down --volumes', workflow)
+
 if __name__ == '__main__':
     unittest.main()

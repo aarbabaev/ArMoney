@@ -128,6 +128,7 @@ jobs:
     env:
       JAVA_TOOL_OPTIONS: -Dapi.version=1.44
       BANK_DOCKERFILE: Dockerfile.ci
+      SMS_SANDBOX_DOCKERFILE: Dockerfile.sms-ci
       BANK_SOURCE_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
     # GitHub all_external_contributors approval policy is the external-run gate.
     if: always() && !cancelled() && github.actor == 'aarbabaev' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
@@ -176,6 +177,7 @@ jobs:
           JAVA_TOOL_OPTIONS: -Dapi.version=1.44 -Darmoney.test.isolated.user.fixture=true
           AFFECTED_MODULES: ${{ needs.impact.outputs.modules }}
           NEED_BANK_IMAGES: ${{ needs.impact.outputs.bank_smoke == 'true' || needs.impact.outputs.sso == 'true' || needs.impact.outputs.sharding == 'true' || needs.impact.outputs.assistant_smoke == 'true' }}
+          NEED_SMS_IMAGE: ${{ needs.impact.outputs.sms }}
         run: python3 -B scripts/run-affected-gradle.py
       - name: Check and package disabled Keycloak provider
         if: needs.impact.outputs.sso == 'true'
