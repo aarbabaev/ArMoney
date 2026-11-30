@@ -1245,4 +1245,62 @@ class ReplicaBuilder(unittest.TestCase):
             m.probe_provenance(identity,Path(temp),nonce)
         engine.assert_not_called()
 
+class KafkaFormatDiagnostics(unittest.TestCase):
+    def setUp(self):
+        self.K=m.module(ROOT/'scripts/kafka-smoke.py','replica_kafka_format_unit')
+    def test_known_contract_matches_existing_kafka_formatter_without_service_edits(self):
+        K=self.K
+        self.assertEqual(tuple(K.NODES),m.KAFKA_FORMAT_NODES)
+        self.assertEqual(set(m.KAFKA_DIAG_OPERATIONS),K.OPERATIONS|{'unknown'})
+        self.assertEqual(set(m.KAFKA_DIAG_STAGES),K.FORMAT_STAGES|{'UNKNOWN'})
+        self.assertEqual(set(m.KAFKA_DIAG_REASONS),set(K.FORMAT_REASONS.values())|{'UNCLASSIFIED'})
+        self.assertEqual(m.KAFKA_DIAG_ERROR_TYPES,K.ERROR_TYPES)
+    def test_actual_static_guard_exception_retains_identity_clause_substep_and_own_trace(self):
+        K=self.K;events=[]
+        def inventory():
+            events.append('inventory');K.require(False,'Foreign network or member')
+        kafka=SimpleNamespace(project='synthetic',stage=lambda phase:events.append(('stage',phase)),inventory=inventory,compose=lambda *a:self.fail('No format after failed inventory'))
+        try:m.format_kafka_nodes(kafka,K)
+        except K.Failed as error:original=error
+        else:self.fail('Must preserve failure')
+        value=m.runtime_failure(original)['kafka_format_failure']
+        self.assertEqual(value['origin'],'GUARD');self.assertEqual(value['guard'],'FOREIGN_NETWORK_OR_MEMBER');self.assertEqual(value['substep'],'INVENTORY_BEFORE_FORMAT');self.assertEqual(value['format_node'],K.NODES[0]);self.assertEqual(value['trace'][-1]['function'],'require')
+        before=copy.deepcopy(original.proof_kafka_format)
+        try:K.require(False,'PRIVATE_CANARY cleanup error')
+        except K.Failed:pass
+        self.assertEqual(original.proof_kafka_format,before);self.assertEqual(events,[('stage','format'),'inventory'])
+    def test_real_formatter_nonzero_and_timeout_fields_survive_on_original_error(self):
+        K=self.K
+        for code,stdout,stderr,expected_stage,expected_category in ((137,'ARMONEY_KAFKA_FORMAT_STAGE=STORAGE_TOOL\nPRIVATE_CANARY','OutOfMemoryError','STORAGE_TOOL','OOM'),(-1,'','TimeoutException','UNKNOWN','UNKNOWN')):
+            events=[];holder={};kafka=SimpleNamespace(project='synthetic',phase='prepare')
+            kafka.stage=lambda phase:setattr(kafka,'phase',phase);kafka.inventory=lambda:events.append('inventory')
+            def compose(*args,**kwargs):
+                events.append(('compose',args,kwargs));message=K.safe_docker_failure(['compose',*args],subprocess.CompletedProcess([],code,stdout,stderr),kafka.phase,{'KAFKA_CLIENT_PRINCIPAL':'denied'})
+                holder['error']=K.Failed(message);raise holder['error']
+            kafka.compose=compose
+            with self.assertRaises(K.Failed)as raised:m.format_kafka_nodes(kafka,K)
+            self.assertIs(raised.exception,holder['error']);value=m.runtime_failure(raised.exception)
+            self.assertEqual(value['operation'],'DOCKER');self.assertEqual(value['exit_code'],code)
+            detail=value['kafka_format_failure'];self.assertEqual(detail['substep'],'FORMAT_NODE');self.assertEqual(detail['operation'],'compose');self.assertEqual(detail['format_stage'],expected_stage);self.assertEqual(detail['storage_category'],expected_category);self.assertNotIn('PRIVATE_CANARY',json.dumps(detail))
+            if code==-1:self.assertEqual(detail['errors'],['TimeoutException'])
+            self.assertEqual(events[0],'inventory');self.assertEqual(len(events),2)
+    def test_whole_grammar_private_canary_unknown_prefix_trailing_and_duplicates_reject(self):
+        K=self.K;message=K.safe_docker_failure(['compose','run',K.NODES[0]],subprocess.CompletedProcess([],1,'',''), 'format',{'KAFKA_CLIENT_PRINCIPAL':'denied'})
+        self.assertEqual(m.kafka_format_failure(K.Failed(message),'FORMAT_NODE',K.NODES[0],K)['origin'],'DOCKER')
+        for altered in (message+' PRIVATE_CANARY',message+'\n','PRIVATE_CANARY '+message,message.replace('principal=denied','principal=PRIVATE_CANARY'),message.replace('errors=unclassified','errors=TimeoutException,TimeoutException'),message.replace('exit=1','exit=01'),message.replace(K.NODES[0],K.NODES[1]),'Foreign network or member PRIVATE_CANARY','PRIVATE_CANARY'):
+            value=m.kafka_format_failure(K.Failed(altered),'FORMAT_NODE',K.NODES[0],K);self.assertEqual(value['origin'],'UNKNOWN');self.assertNotIn('PRIVATE_CANARY',json.dumps(value))
+        self.assertEqual(m.kafka_format_failure(RuntimeError(message),'FORMAT_NODE',K.NODES[0],K)['origin'],'UNKNOWN')
+    def test_success_preserves_exact_six_inventory_format_calls_order_arguments_and_budgets(self):
+        K=self.K;events=[]
+        kafka=SimpleNamespace(project='synthetic',stage=lambda phase:events.append(('stage',phase)),inventory=lambda:events.append(('inventory',)),compose=lambda *a,**kw:events.append(('compose',a,kw)))
+        m.format_kafka_nodes(kafka,K)
+        expected=[('stage','format')]
+        for node in K.NODES:expected.extend([('inventory',),('compose',('run','--rm','--no-deps','-T','--name','synthetic-probe',node,'bash','/opt/armoney/format.sh'),{})])
+        self.assertEqual(events,expected);self.assertEqual(kafka.phase,'prepare')
+    def test_closed_metadata_rejects_malformed_fields_and_six_frame_bound(self):
+        value=m.kafka_format_unknown('FORMAT_NODE',self.K.NODES[0]);self.assertIsNotNone(m.validated_kafka_format(value))
+        for bad in (dict(value,raw='PRIVATE_CANARY'),dict(value,exit_code=True),dict(value,errors=[{}]),dict(value,format_node='PRIVATE_CANARY'),dict(value,trace=[{'function':'PRIVATE_CANARY','line':1}]),dict(value,trace=[{'function':'require','line':True}]),dict(value,trace=[{'function':'require','line':1}]*7)):
+            self.assertIsNone(m.validated_kafka_format(bad))
+        original=RuntimeError('PRIVATE_CANARY');original.proof_kafka_format=dict(value,raw='PRIVATE_CANARY');self.assertNotIn('kafka_format_failure',m.runtime_failure(original));self.assertNotIn('PRIVATE_CANARY',json.dumps(m.runtime_failure(original)))
+
 if __name__=='__main__':unittest.main()

@@ -261,6 +261,13 @@ iteration, status and same-response error-code categories. These observations
 do not prove that an earlier 503 was caused by admission exhaustion. Actual
 Full acceptance remains required.
 
+Fresh Kafka preparation failures can include a bounded formatting diagnostic.
+It distinguishes inventory before formatting from the format command and
+retains only known node, phase, failure categories and allowlisted source
+frames. Unknown or malformed details remain unavailable; exception prose,
+commands, private paths and raw output are not retained. Diagnostics preserve the
+original failure and do not relax resource admission or retry formatting.
+
 The original managed proof expiry also caps its banking session. Full therefore
 acquires genuine fresh sessions for the same canonical owners at explicit
 positive-business boundaries. Eligibility uses ten fixed batches of 24 reads;

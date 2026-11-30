@@ -151,6 +151,68 @@ def runtime_checkpoint(step,role=None):
     need(step in RUNTIME_STEPS);runtime_step=step
     runtime_role=(role if role in RUNTIME_ROLES else 'OTHER') if role is not None else runtime_role if step.startswith('ROW_') else None
 
+KAFKA_FORMAT_NODES=tuple('kafka-'+role+'-'+str(n)for role in ('controller','broker')for n in (1,2,3))
+KAFKA_DIAG_OPERATIONS=('ps', 'inspect', 'volume', 'network', 'compose', 'create', 'start', 'stop', 'rm', 'unknown')
+KAFKA_DIAG_SUBCOMMANDS=('ls', 'inspect', 'rm', 'create', 'run', 'up', 'config', 'none')
+KAFKA_DIAG_ERROR_TYPES=('AuthorizationException', 'TopicAuthorizationException', 'GroupAuthorizationException', 'ClusterAuthorizationException', 'SSLHandshakeException', 'SslAuthenticationException', 'TimeoutException', 'NotEnoughReplicasException', 'NotEnoughReplicasAfterAppendException', 'ConfigException', 'IllegalArgumentException', 'AccessDeniedException')
+KAFKA_DIAG_STAGES=('CLUSTER_ID', 'CONFIG', 'EMPTY_ROOT', 'INITIAL_CONTROLLERS', 'METADATA', 'OWNERSHIP', 'STORAGE_TOOL', 'UNKNOWN')
+KAFKA_DIAG_REASONS=('CLUSTER_ID', 'EXISTING_IDENTITY', 'GROUP_NORMALIZATION', 'INITIAL_CONTROLLERS', 'KEYSTORE_ENCODING', 'NODE_CONFIGURATION', 'NODE_IDENTITY', 'NONEMPTY_STORAGE', 'NOT_DIRECTORY', 'OWNERSHIP', 'ROOT_INVENTORY', 'ROOT_REJECTED', 'UID_GID', 'UNCLASSIFIED')
+KAFKA_DIAG_STORAGE_CATEGORIES=('OOM', 'DISK', 'PERMISSION', 'UNSUPPORTED_FLAG', 'INVALID_CONFIG', 'JAVA_RUNTIME', 'IO', 'KAFKA', 'UNKNOWN')
+KAFKA_DIAG_GUARDS={'Container project mismatch': 'CONTAINER_PROJECT_MISMATCH', 'Unexpected service': 'UNEXPECTED_SERVICE', 'Unexpected container identity': 'UNEXPECTED_CONTAINER_IDENTITY', 'Unexpected Compose source': 'UNEXPECTED_COMPOSE_SOURCE', 'Invalid container ID': 'INVALID_CONTAINER_ID', 'Unsafe container configuration': 'UNSAFE_CONTAINER_CONFIGURATION', 'Unexpected persistent mount': 'UNEXPECTED_PERSISTENT_MOUNT', 'Foreign container network': 'FOREIGN_CONTAINER_NETWORK', 'Container replaced during acceptance': 'CONTAINER_REPLACED_DURING_ACCEPTANCE', 'Foreign data volume': 'FOREIGN_DATA_VOLUME', 'Read-only fixture bind required': 'READ_ONLY_FIXTURE_BIND_REQUIRED', 'Foreign source mount': 'FOREIGN_SOURCE_MOUNT', 'Foreign credentials mount': 'FOREIGN_CREDENTIALS_MOUNT', 'Project has not passed freshness check': 'PROJECT_HAS_NOT_PASSED_FRESHNESS_CHECK', 'Compose source changed during test': 'COMPOSE_SOURCE_CHANGED_DURING_TEST', 'Unknown fixture principal': 'UNKNOWN_FIXTURE_PRINCIPAL', 'Unexpected project volume': 'UNEXPECTED_PROJECT_VOLUME', 'Unexpected project network': 'UNEXPECTED_PROJECT_NETWORK', 'Foreign volume ownership/options': 'FOREIGN_VOLUME_OWNERSHIP_OPTIONS', 'Foreign network or member': 'FOREIGN_NETWORK_OR_MEMBER', 'Incomplete cluster resources': 'INCOMPLETE_CLUSTER_RESOURCES', 'Duplicate node': 'DUPLICATE_NODE'}
+
+def kafka_format_unknown(substep,node):
+    return {'substep':substep if substep in ('INVENTORY_BEFORE_FORMAT','FORMAT_NODE')else'UNKNOWN','format_node':node if node in KAFKA_FORMAT_NODES else'UNKNOWN','origin':'UNKNOWN','guard':'UNKNOWN','operation':'UNKNOWN','subcommand':'UNKNOWN','principal':'UNKNOWN','command_node':'UNKNOWN','exit_code':None,'errors':[],'format_stage':'UNKNOWN','format_reason':'UNKNOWN','storage_category':'UNKNOWN','trace':[]}
+
+def validated_kafka_format(value):
+    if type(value)is not dict or set(value)!=set(kafka_format_unknown('UNKNOWN','UNKNOWN')):return None
+    enums={'substep':('INVENTORY_BEFORE_FORMAT','FORMAT_NODE','UNKNOWN'),'format_node':(*KAFKA_FORMAT_NODES,'UNKNOWN'),'origin':('DOCKER','GUARD','UNKNOWN'),'guard':(*KAFKA_DIAG_GUARDS.values(),'UNKNOWN'),'operation':(*KAFKA_DIAG_OPERATIONS,'UNKNOWN'),'subcommand':(*KAFKA_DIAG_SUBCOMMANDS,'UNKNOWN'),'principal':('admin','payment','ledger','denied','none','UNKNOWN'),'command_node':(*KAFKA_FORMAT_NODES,'none','UNKNOWN'),'format_stage':KAFKA_DIAG_STAGES,'format_reason':(*KAFKA_DIAG_REASONS,'UNKNOWN'),'storage_category':KAFKA_DIAG_STORAGE_CATEGORIES}
+    if any(type(value[key])is not str or value[key]not in allowed for key,allowed in enums.items()):return None
+    if value['exit_code']is not None and (type(value['exit_code'])is not int or not -2147483648<=value['exit_code']<=2147483647):return None
+    if type(value['errors'])is not list or len(value['errors'])>len(KAFKA_DIAG_ERROR_TYPES)or any(type(v)is not str or v not in KAFKA_DIAG_ERROR_TYPES for v in value['errors'])or len(set(value['errors']))!=len(value['errors']):return None
+    if value['errors']!=[v for v in KAFKA_DIAG_ERROR_TYPES if v in value['errors']]:return None
+    if type(value['trace'])is not list or len(value['trace'])>6:return None
+    for frame in value['trace']:
+        if type(frame)is not dict or set(frame)!={'function','line'}or frame['function']not in ('require','check_container','inventory','resources','docker','compose')or type(frame['line'])is not int or not 0<frame['line']<=100000:return None
+    return dict(value,errors=list(value['errors']),trace=[dict(frame)for frame in value['trace']])
+
+def kafka_format_failure(error,substep,node,K):
+    value=kafka_format_unknown(substep,node);tb=error.__traceback__;frames=[]
+    while tb is not None:
+        code=tb.tb_frame.f_code
+        if code.co_filename==str(ROOT/'scripts/kafka-smoke.py')and code.co_name in ('require','check_container','inventory','resources','docker','compose')and 0<tb.tb_lineno<=100000:frames.append({'function':code.co_name,'line':tb.tb_lineno})
+        tb=tb.tb_next
+    value['trace']=frames[-6:]
+    if type(error)is not K.Failed or len(error.args)!=1 or type(error.args[0])is not str or len(error.args[0])>2048:return value
+    message=error.args[0]
+    if message in KAFKA_DIAG_GUARDS:value.update(origin='GUARD',guard=KAFKA_DIAG_GUARDS[message]);return value
+    choose=lambda values:'(?:'+'|'.join(re.escape(v)for v in values)+')'
+    pattern=('Docker failure: phase=format operation=(?P<operation>'+choose(KAFKA_DIAG_OPERATIONS)+') subcommand=(?P<subcommand>'+choose(KAFKA_DIAG_SUBCOMMANDS)+') principal=(?P<principal>admin|payment|ledger|denied|none) node=(?P<command_node>'+choose((*KAFKA_FORMAT_NODES,'none'))+') exit=(?P<exit>0|[1-9][0-9]{0,9}|-[1-9][0-9]{0,9}|unknown) errors=(?P<errors>unclassified|'+choose(KAFKA_DIAG_ERROR_TYPES)+'(?:,'+choose(KAFKA_DIAG_ERROR_TYPES)+')*) format_stage=(?P<format_stage>'+choose(KAFKA_DIAG_STAGES)+') format_reason=(?P<format_reason>'+choose(KAFKA_DIAG_REASONS)+')(?: storage_tool_category=(?P<storage_category>'+choose(KAFKA_DIAG_STORAGE_CATEGORIES)+'))?')
+    match=re.fullmatch(pattern,message)
+    if match is None:return value
+    fields=match.groupdict()
+    if substep=='FORMAT_NODE' and (fields['operation']!='compose' or fields['subcommand']!='run' or fields['command_node']!=node):return value
+    if (fields['format_stage']=='STORAGE_TOOL')!=(fields['storage_category']is not None):return value
+    candidate=dict(value,origin='DOCKER',operation=fields['operation'],subcommand=fields['subcommand'],principal=fields['principal'],command_node=fields['command_node'],exit_code=None if fields['exit']=='unknown'else int(fields['exit']),errors=[]if fields['errors']=='unclassified'else fields['errors'].split(','),format_stage=fields['format_stage'],format_reason=fields['format_reason'],storage_category=fields['storage_category']or'UNKNOWN')
+    return validated_kafka_format(candidate)or value
+
+def format_kafka_nodes(kafka,K):
+    previous_phase=getattr(kafka,'phase','prepare')
+    kafka.stage('format')
+    try:
+        for node in K.NODES:
+            substep='INVENTORY_BEFORE_FORMAT'
+            try:
+                kafka.inventory()
+                substep='FORMAT_NODE'
+                kafka.compose('run','--rm','--no-deps','-T','--name',kafka.project+'-probe',node,'bash','/opt/armoney/format.sh')
+            except (Exception,KeyboardInterrupt)as error:
+                try:error.proof_kafka_format=kafka_format_failure(error,substep,node,K)
+                except (Exception,KeyboardInterrupt):error.proof_kafka_format=kafka_format_unknown(substep,node)
+                raise
+    finally:
+        kafka.phase=previous_phase  # Do not label later startup/cleanup work as formatting.
+
+
 def runtime_failure(error):
     # Source locations only: no exception messages, source text, locals or arguments.
     names={'RuntimeError','KeyError','ValueError','TypeError','OSError','PermissionError','FileNotFoundError','TimeoutExpired','CalledProcessError','KeyboardInterrupt','AssertionError'}
@@ -169,6 +231,10 @@ def runtime_failure(error):
             'operation':operation if operation in ('PYTHON','GIT','BASH','DOCKER','SOURCE_GUARD','OTHER') else 'OTHER',
             'exit_code':exit_code if type(exit_code) is int and -2147483648<=exit_code<=2147483647 else None,
             'trace':frames[-8:]}
+    kafka_failure=validated_kafka_format(getattr(error,'proof_kafka_format',None))
+    if kafka_failure is not None:
+        result['kafka_format_failure']=kafka_failure
+        if kafka_failure['origin']=='DOCKER':result['operation']='DOCKER';result['exit_code']=kafka_failure['exit_code']
     probe_code=getattr(error,'proof_probe_exit_code',None)
     if type(probe_code) is int and -2**31<=probe_code<2**31:result['probe_exit_code']=probe_code
     if managed_subphase in MANAGED_SUBPHASES:result['managed_subphase']=managed_subphase
@@ -1500,8 +1566,7 @@ def main():
         K.guard('armoney-kafka-test-'+nonce,os.environ,ROOT)
         kafka=K.Smoke('armoney-kafka-test-'+nonce);kafka.prepare()
         kafka.compose('create',*K.NODES);_,_,_,kafka.known=kafka.inventory()
-        for node in K.NODES:
-            kafka.inventory();kafka.compose('run','--rm','--no-deps','-T','--name',kafka.project+'-probe',node,'bash','/opt/armoney/format.sh')
+        format_kafka_nodes(kafka,K)
         kafka.compose('up','-d','--wait','--wait-timeout','240',*K.NODES,timeout=300)
         kafka.compose('run','--rm','--no-deps','-T','--name',kafka.project+'-probe','kafka-init');kafka.wait_isr({'101','102','103'})
         for principal in ('payment','ledger'):
