@@ -65,6 +65,7 @@ public final class ProductionProviderAcceptanceController implements AutoCloseab
     private final byte[] key;
     private final String username;
     private final Operations operations;
+    private final Map<String,Operations> nativeTargets;
     private final Semaphore controls=new Semaphore(16);
     private final ThreadPoolExecutor executor=new ThreadPoolExecutor(0,16,10,TimeUnit.SECONDS,new SynchronousQueue<>(),
         Thread.ofPlatform().daemon(true).name("production-acceptance-control-",0).factory(),new ThreadPoolExecutor.AbortPolicy());
@@ -73,8 +74,11 @@ public final class ProductionProviderAcceptanceController implements AutoCloseab
     private long refilled=System.nanoTime();
     private int requests;
     private Javalin listener;
-    ProductionProviderAcceptanceController(String key,String username,Operations operations){
+    ProductionProviderAcceptanceController(String key,String username,Operations operations){this(key,username,operations,Map.of(username,operations));}
+    ProductionProviderAcceptanceController(String key,String username,Operations operations,Map<String,Operations> nativeTargets){
         this.key=LoginProofRoutes.credential(key);this.username=Objects.requireNonNull(username);this.operations=Objects.requireNonNull(operations);
+        if(nativeTargets==null||nativeTargets.isEmpty()||nativeTargets.size()>2||!nativeTargets.containsKey(username)||nativeTargets.entrySet().stream().anyMatch(e->e.getKey()==null||!e.getKey().matches("\\+9715[024568][0-9]{7}")||e.getValue()==null))throw new Rejected(503);
+        this.nativeTargets=Map.copyOf(nativeTargets);
         if(!username.matches("\\+9715[024568][0-9]{7}"))throw new Rejected(503);
     }
     void start(String host,int port){
@@ -101,7 +105,8 @@ public final class ProductionProviderAcceptanceController implements AutoCloseab
                     try{body=JSON.readTree(ProductionProviderAcceptanceTransport.strictUtf8(bytes));}catch(Exception invalid){throw new Rejected(400);}
                     Set<String> fields=switch(operation){case "historical_bind"->Set.of("issuer","client_id","subject");case "historical_observe"->Set.of("issuer","client_id","subject","sid","jti");case "read_delivery"->Set.of("username","purpose");case "migration_read_delivery"->Set.of("username","purpose","issue_command_id");case "bind_migration_context"->Set.of("owner_id","profile_id","email","phone");case "outcomes","notice_outcomes"->Set.of("username");default->Set.of();};
                     CodeIntentHttp.exact(body,fields);
-                    if(fields.contains("username")&&(!body.path("username").isTextual()||!username.equals(body.path("username").textValue())))throw new Rejected(400);
+                    if(fields.contains("username")&&(!body.path("username").isTextual()||!(migration!=null?username.equals(body.path("username").textValue()):nativeTargets.containsKey(body.path("username").textValue()))))throw new Rejected(400);
+                    Operations selected=fields.contains("username")&&migration==null?nativeTargets.get(body.path("username").textValue()):operations;
                     String purpose=fields.contains("purpose")?body.path("purpose").asText(""):"";
                     if(fields.contains("purpose")&&(!body.path("purpose").isTextual()||!(operation.equals("migration_read_delivery")?Set.of("LEGACY_MIGRATION_EMAIL","LEGACY_MIGRATION_PHONE"):Set.of("REGISTRATION_EMAIL","REGISTRATION_PHONE")).contains(purpose)))throw new Rejected(400);
                     Map<String,String> context=new LinkedHashMap<>();
@@ -110,13 +115,13 @@ public final class ProductionProviderAcceptanceController implements AutoCloseab
                     migrationReadAuthorized=operation.equals("migration_read_delivery");
                     pending=executor.submit(()->{deadline.remaining();return switch(operation){
                         case "capabilities"->Map.of("version",migration==null?2:3,"production_provider_only",true,"operations",migration==null?OPERATIONS:supported());
-                        case "read_delivery"->operations.delivery(purpose,deadline);
+                        case "read_delivery"->selected.delivery(purpose,deadline);
                         case "bind_migration_context"->migration.bind(Collections.unmodifiableMap(context),deadline);
                         case "migration_read_delivery"->migration.delivery(purpose,issue,deadline);
                         case "migration_journal"->migration.journal(deadline);
                         case "close_migration_delivery"->{migration.closeDelivery();yield Map.of("state","closed");}
-                        case "outcomes"->outcomes(operations.outcomes(deadline));
-                        case "notice_outcomes"->noticeOutcomes(operations.notices(deadline));
+                        case "outcomes"->outcomes(selected.outcomes(deadline));
+                        case "notice_outcomes"->noticeOutcomes(selected.notices(deadline));
                         case "historical_bind"->historical.bind(Collections.unmodifiableMap(context),deadline);
                         case "historical_observe"->historical.observe(Collections.unmodifiableMap(context),deadline);
                         case "historical_outcomes"->historicalOutcomes(historical.snapshot(deadline));

@@ -75,7 +75,7 @@ def build_profile(model,directory,images,source_revision,source_archive_sha256,c
     material=generated.material(receipt)
     env={name:generated.environment(value) for name,value in material.items() if name.endswith('.env')}
     # This fresh Full fixture provisions its ABSENT realm through the guarded
-    # production provisioner after legacy historical setup. Master-realm readiness
+    # production provisioner before historical banking mutations. Master-realm readiness
     # is sufficient before that; importing the normal realm would violate absence.
     sso_command=services['sso-service'].get('command')
     need(sso_command==['start','--import-realm'])
@@ -138,13 +138,18 @@ def build_profile(model,directory,images,source_revision,source_archive_sha256,c
     sender_controller=dict(env['controller.env'],RPC_TLS_KEYSTORE_LOCATION='/run/armoney-rpc/keystore.p12',RPC_TLS_TRUSTSTORE_LOCATION='/run/armoney-rpc/truststore.p12',
         RPC_TLS_KEYSTORE_PASSWORD=store,RPC_TLS_TRUSTSTORE_PASSWORD=trust,INTERNAL_GRPC_ENABLED='false',INTERNAL_RPC_TRANSPORT='grpc',SSO_GRPC_TARGET='sso-service:9090')
     sender_controller.update(AUTH_PRODUCTION_ACCEPTANCE_USERNAME=base['username'],AUTH_PRODUCTION_ACCEPTANCE_EMAIL=base['email'])
-    recipient_controller=dict(sender_controller,AUTH_PRODUCTION_ACCEPTANCE_USERNAME=recipient['username'],AUTH_PRODUCTION_ACCEPTANCE_EMAIL=recipient['email'])
+    sender_controller.update(AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_ENABLED='true',
+        AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_TARGETS=json.dumps(
+            [{'username':value['username'],'email':value['email']} for value in (base,recipient)],separators=(',',':')))
+    for name in ('AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_ENABLED','AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_TARGETS'):
+        env['controller-migration.env'].pop(name,None)
     historical_secondary=dict(env['auth-historical.env'],AUTH_REPLICA_ROLE='secondary')
     phases={
         'historical':{'auth-service':env['auth-historical.env'],'auth-b':historical_secondary},
         'sso_ready':{'sso-service':dict(env['sso.env'],INTERNAL_GRPC_ENABLED='true')},
-        'managed_sender':{'auth-service':env['auth-migration.env'],'auth-b':env['auth-migration-secondary.env'],'production-controller':sender_controller},
-        'managed_recipient':{'auth-service':env['auth-migration.env'],'auth-b':env['auth-migration-secondary.env'],'production-controller':recipient_controller},
+        'controller_ready':{'production-controller':sender_controller},
+        'managed_sender':{'auth-service':env['auth-migration.env'],'auth-b':env['auth-migration-secondary.env']},
+        'managed_recipient':{'auth-service':env['auth-migration.env'],'auth-b':env['auth-migration-secondary.env']},
         'migration_delivery':{'auth-service':env['auth-migration-primary-secondary.env'],'auth-b':env['auth-migration-secondary.env'],'production-controller':env['controller-migration.env']},
         'decision_primary':{'auth-service':env['auth-migration.env']}}
     for phase,rows in phases.items():

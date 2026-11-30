@@ -190,4 +190,27 @@ class ProductionProviderAcceptanceControllerSpec extends Specification {
         def response=client.send(request,HttpResponse.BodyHandlers.ofString())
         then:response.statusCode()==404;calls.get()==0
     }
+    def 'immutable declared native targets route readouts without last target authority or outsider fallback'(){
+        given:controller.close();def firstCalls=new AtomicInteger();def secondCalls=new AtomicInteger()
+        def operations={AtomicInteger counter->[delivery:{p,d->counter.incrementAndGet();throw new ProductionProviderAcceptanceController.Rejected(503)},
+            outcomes:{d->counter.incrementAndGet();[registration_active:false,projection_acknowledged:false,bank_session_count:0,confirmed_event_ids:[]]},
+            removePolicy:{d->},restorePolicy:{d->}] as ProductionProviderAcceptanceController.Operations}
+        def first=operations(firstCalls);def second=operations(secondCalls)
+        def declaration=[(USER):first,('+971521234567'):second]
+        controller=new ProductionProviderAcceptanceController(KEY,USER,first,declaration);declaration.clear();controller.start('127.0.0.1',0)
+        when:def one=post('outcomes',[username:USER]);def two=post('outcomes',[username:'+971521234567']);def again=post('outcomes',[username:USER])
+        then:one.statusCode()==200;two.statusCode()==200;again.statusCode()==200
+        firstCalls.get()==2;secondCalls.get()==1
+        when:
+        def executor=Executors.newFixedThreadPool(2)
+        def simultaneous=[USER,'+971521234567'].collect{phone->executor.submit({post('outcomes',[username:phone]).statusCode()} as Callable<Integer>)}
+        def statuses=simultaneous.collect{it.get(5,TimeUnit.SECONDS)}
+        then:statuses==[200,200];firstCalls.get()==3;secondCalls.get()==2
+        when:def outsider=post('outcomes',[username:'+971531234567']);def wrong=post('read_delivery',[username:'+971521234567',purpose:'LEGACY_MIGRATION_PHONE'])
+        def suppliedOwner=post('outcomes',[username:'+971521234567',owner_id:UUID.randomUUID().toString()])
+        then:outsider.statusCode()==400;wrong.statusCode()==400;suppliedOwner.statusCode()==400
+        firstCalls.get()==3;secondCalls.get()==2
+        cleanup:executor?.shutdownNow();executor?.awaitTermination(3,TimeUnit.SECONDS)
+    }
+
 }

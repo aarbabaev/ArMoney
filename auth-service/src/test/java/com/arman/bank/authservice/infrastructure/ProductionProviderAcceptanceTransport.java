@@ -41,7 +41,7 @@ final class ProductionProviderAcceptanceTransport {
         private final String username,password;
         private final OtpPurpose purpose;
         private final AtomicBoolean closed=new AtomicBoolean();
-        private final BlockingQueue<String> messages=new ArrayBlockingQueue<>(1);
+        private final Map<String,BlockingQueue<String>> messages=new HashMap<>();
         private volatile boolean failed;
         private String recipient;
         LocalSmtp(String username,String password) throws Exception {this(username,password,OtpPurpose.REGISTRATION);}
@@ -72,11 +72,15 @@ final class ProductionProviderAcceptanceTransport {
             server=Thread.ofPlatform().name("production-acceptance-local-smtp").daemon(true).start(this::serve);
         }
         int port(){return listener.getLocalPort();}
-        synchronized void recipient(String value){if(closed.get()||failed||recipient!=null||value==null)throw new Rejected(503);recipient=value;messages.clear();}
-        synchronized void release(String value){if(Objects.equals(value,recipient)){recipient=null;messages.clear();}}
+        synchronized void recipient(String value){if(closed.get()||failed||recipient!=null||!messages.isEmpty()||value==null)throw new Rejected(503);recipient=value;messages.put(value,new ArrayBlockingQueue<>(1));}
+        synchronized void recipients(Set<String> values){
+            if(closed.get()||failed||recipient!=null||!messages.isEmpty()||values==null||values.size()!=2||values.stream().anyMatch(v->v==null||!v.matches("[a-z0-9._+\\-]+@[a-z0-9.\\-]+\\.(test|invalid)")))throw new Rejected(503);
+            for(String value:Set.copyOf(values))messages.put(value,new ArrayBlockingQueue<>(1));
+        }
+        synchronized void release(String value){if(recipient!=null&&Objects.equals(value,recipient)){recipient=null;messages.clear();}}
         String code(String expected) throws InterruptedException {
-            synchronized(this){if(failed||closed.get()||!Objects.equals(expected,recipient))throw new Rejected(503);}
-            String value=messages.poll(100,TimeUnit.MILLISECONDS);if(value==null||!messages.isEmpty())throw new Rejected(503);return value;
+            BlockingQueue<String> inbox;synchronized(this){if(closed.get()||failed||(inbox=messages.get(expected))==null)throw new Rejected(503);}
+            String value=inbox.poll(100,TimeUnit.MILLISECONDS);if(value==null||value.isEmpty()||!inbox.isEmpty())throw new Rejected(503);return value;
         }
         private void serve(){
             while(!closed.get())try{
@@ -86,7 +90,7 @@ final class ProductionProviderAcceptanceTransport {
             finally{Socket socket=active;active=null;if(socket!=null)try{socket.close();}catch(IOException ignored){}}
         }
         private void conversation(Socket socket) throws Exception {
-            InputStream input=socket.getInputStream();OutputStream output=socket.getOutputStream();boolean tls=false,auth=false,acceptedRecipient=false;
+            InputStream input=socket.getInputStream();OutputStream output=socket.getOutputStream();boolean tls=false,auth=false,acceptedRecipient=false;String acceptedAddress=null;
             reply(output,"220 local SMTP test");
             while(!closed.get()){
                 String command=line(input,4096);if(command==null)return;
@@ -103,8 +107,9 @@ final class ProductionProviderAcceptanceTransport {
                     }finally{Arrays.fill(raw,(byte)0);}
                 }else if(command.startsWith("MAIL FROM:")&&auth)reply(output,"250 Sender accepted");
                 else if(command.startsWith("RCPT TO:")&&auth){
-                    String expected;synchronized(this){expected=recipient;}
-                    if(expected==null||!command.equalsIgnoreCase("RCPT TO:<"+expected+">"))throw new Rejected(503);
+                    String address=command.substring("RCPT TO:".length());String matched=null;
+                    synchronized(this){for(String allowed:messages.keySet())if(address.equalsIgnoreCase("<"+allowed+">"))matched=allowed;}
+                    if(matched==null)throw new Rejected(503);acceptedAddress=matched;
                     acceptedRecipient=true;reply(output,"250 Recipient accepted");
                 }else if(command.equals("DATA")&&auth&&acceptedRecipient){
                     reply(output,"354 Send content");var bytes=new ByteArrayOutputStream();
@@ -117,12 +122,11 @@ final class ProductionProviderAcceptanceTransport {
                     try{
                         var message=new MimeMessage(Session.getInstance(new Properties()),new ByteArrayInputStream(raw));
                         if(message.getAllRecipients()==null||message.getAllRecipients().length!=1)throw new Rejected(503);
-                        String expected;synchronized(this){expected=recipient;}
-                        if(!(message.getAllRecipients()[0] instanceof jakarta.mail.internet.InternetAddress address)||!Objects.equals(address.getAddress(),expected))throw new Rejected(503);
+                        if(!(message.getAllRecipients()[0] instanceof jakarta.mail.internet.InternetAddress address)||!Objects.equals(address.getAddress(),acceptedAddress))throw new Rejected(503);
                         Object content=message.getContent();String text=null;
                         if(content instanceof Multipart multipart){for(int n=0;n<multipart.getCount();n++){var part=multipart.getBodyPart(n);if(part.isMimeType("text/plain")){if(text!=null)throw new Rejected(503);text=part.getContent().toString();}}}
                         else if(message.isMimeType("text/plain"))text=content.toString();
-                        if(!messages.offer(otp(text,purpose)))throw new Rejected(503);
+                        synchronized(this){var inbox=messages.get(acceptedAddress);if(inbox==null||!inbox.offer(otp(text,purpose)))throw new Rejected(503);}
                     }finally{Arrays.fill(raw,(byte)0);bytes.reset();}
                     reply(output,"250 Accepted");
                 }else if(command.equals("QUIT")){reply(output,"221 Closed");return;}

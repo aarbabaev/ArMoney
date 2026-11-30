@@ -50,8 +50,18 @@ class ProfileTests(unittest.TestCase):
   with tempfile.TemporaryDirectory() as directory:
    profile,original=self.build(Path(directory))
    self.assertEqual(profile.roles,P.ROLES);self.assertEqual(profile.inputs['origins'],P.ORIGINS)
-   self.assertEqual(set(profile.phase_environments),{'historical','sso_ready','managed_sender','managed_recipient','migration_delivery','decision_primary'})
+   self.assertEqual(set(profile.phase_environments),{'historical','sso_ready','controller_ready','managed_sender','managed_recipient','migration_delivery','decision_primary'})
    self.assertEqual(set(profile.phase_environments['decision_primary']),{'auth-service'})
+   cohort=profile.phase_environments['controller_ready']['production-controller']
+   self.assertEqual(cohort['AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_ENABLED'],'true')
+   targets=json.loads(cohort['AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_TARGETS'])
+   acceptance=[json.loads(Path(profile.inputs['acceptance'][name]).read_text()) for name in ('sender','recipient')]
+   self.assertEqual(targets,[{'username':value['username'],'email':value['email']} for value in acceptance])
+   self.assertEqual((cohort['AUTH_PRODUCTION_ACCEPTANCE_USERNAME'],cohort['AUTH_PRODUCTION_ACCEPTANCE_EMAIL']),(targets[0]['username'],targets[0]['email']))
+   for phase in ('managed_sender','managed_recipient'):self.assertEqual(set(profile.phase_environments[phase]),{'auth-service','auth-b'})
+   for name in ('AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_ENABLED','AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_TARGETS'):
+    self.assertNotIn(name,profile.phase_environments['migration_delivery']['production-controller'])
+
    for phase,rows in profile.phase_environments.items():
     for name,env in rows.items():
      if name=='sso-service':

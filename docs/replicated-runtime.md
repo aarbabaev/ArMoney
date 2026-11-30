@@ -222,12 +222,34 @@ selecting gRPC does not bypass or broaden the HTTP destination allowlist.
 
 The Full fixture starts Keycloak with only the master realm and its private
 listener disabled. Its guarded provider provisioner creates the isolated ArMoney
-realm after historical public Auth setup. The fixed `sso_ready` phase then replaces
-only the owned SSO container, enabling the listener with the same database, image,
-PKI, secrets and networks. All five phase transitions must pass custody before
-the final model is sealed. Initial SSO readiness checks the master realm; after
-replacement, TCP availability is a prerequisite and the authenticated RPC probe
-must pass before enrollment. Ordinary Compose imports its configured realm.
+realm before any banking identity or session is created. The fixed `sso_ready`
+phase replaces only the owned SSO container, enabling the listener with the same
+database, image, PKI, secrets and networks. `controller_ready` then starts one
+controller for exactly two immutable native-registration recipients. Its global
+Auth freshness and empty SMS inbox checks run before historical public Auth setup.
+The sender and recipient phases replace only Auth A/B and retain the controller
+identity, configuration, single worker and original 600-second lifetime; they do
+not reset its budget or clear delivery evidence. Migration replaces it with the
+existing historical-owner-bound v3 controller and removes native cohort settings.
+All six transitions across the seven states must pass custody before sealing:
+
+```mermaid
+flowchart LR
+    H[historical] --> S[sso_ready]
+    S --> C[controller_ready]
+    C --> A[managed_sender]
+    A --> B[managed_recipient]
+    B --> M[migration_delivery]
+    M --> D[decision_primary]
+```
+
+The initial state names the legacy Auth configuration; its historical API calls
+run after `controller_ready`, while Auth still uses that configuration. Initial
+SSO readiness checks the master realm; after replacement, TCP availability is a
+prerequisite and the authenticated RPC probe must pass before enrollment. The
+optional cohort applies only to this disposable normal controller; the default
+single-recipient fixture is unchanged. Ordinary Compose imports its configured
+realm. This lifecycle is a source candidate, not a completed runtime receipt.
 
 The Full SSO fixture declares UID/GID 1000 explicitly before private reader
 preparation. Its dedicated public CA copy and leaf stores remain mode 0600

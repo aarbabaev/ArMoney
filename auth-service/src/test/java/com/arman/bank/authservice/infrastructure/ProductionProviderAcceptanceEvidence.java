@@ -64,6 +64,7 @@ final class ProductionProviderAcceptanceEvidence {
             return new Delivery(row.get("delivery_id",UUID.class),row.get("challenge_id",UUID.class),row.get("enrollment_id",UUID.class),row.get("pending_identity_id",UUID.class),purpose,row.get("contact_version",Integer.class),destination,row.get("expires_at",OffsetDateTime.class).toInstant());
         });
     }
+    boolean matchesEnrollment(UUID id,Deadline deadline){return read(deadline,sql->{Record e=enrollment(sql);return e!=null&&id.equals(e.get("id",UUID.class));});}
     /** Verify scope while the genuine worker owns its actual fenced lease. */
     UUID leaseOwner(PostgresVerificationStore.DeliveryLease lease,String destination,Deadline deadline){return read(deadline,sql->{
         Record e=enrollment(sql);if(e==null||!lease.enrollmentId().equals(e.get("id",UUID.class)))throw new Rejected(503);

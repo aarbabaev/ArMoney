@@ -18,6 +18,7 @@ final class ProductionProviderAcceptanceDelivery implements AutoCloseable {
     private final Map<UUID,Capture> captures=new LinkedHashMap<>();
     private final Set<UUID> acceptedFences=new HashSet<>();
     private final ProductionProviderAcceptanceEvidence evidence;
+    private final List<ProductionProviderAcceptanceEvidence> targets;
     private final ProductionProviderAcceptanceTransport.LocalSmtp smtp;
     private final VerificationDeliveryTransport transport;
     private final VerificationDeliveryWorker worker;
@@ -26,10 +27,16 @@ final class ProductionProviderAcceptanceDelivery implements AutoCloseable {
     private final URI smsOrigin;
     private final String readToken;
     private final AtomicBoolean closed=new AtomicBoolean();
-    ProductionProviderAcceptanceDelivery(Database database,ProductionProviderAcceptanceEvidence evidence,Map<String,String> env) throws Exception {
-        this.evidence=Objects.requireNonNull(evidence);
-        smsOrigin=URI.create(ProductionProviderAcceptanceTransport.required(env,"VERIFICATION_SMS_BASE_URL"));
-        if(!URI.create("http://sms-sandbox:8080").equals(smsOrigin))throw new Rejected(503);
+    ProductionProviderAcceptanceDelivery(Database database,ProductionProviderAcceptanceEvidence evidence,Map<String,String> env) throws Exception {this(database,List.of(evidence),env,null);}
+    ProductionProviderAcceptanceDelivery(Database database,List<ProductionProviderAcceptanceEvidence> targets,Map<String,String> env) throws Exception {this(database,targets,env,null);}
+    /** Package-private loopback contract-peer seam; never environment selectable. */
+    ProductionProviderAcceptanceDelivery(Database database,List<ProductionProviderAcceptanceEvidence> targets,Map<String,String> env,URI contractPeer) throws Exception {
+        if(targets==null||targets.isEmpty()||targets.size()>2||targets.stream().anyMatch(Objects::isNull))throw new Rejected(503);
+        this.targets=List.copyOf(targets);this.evidence=this.targets.getFirst();
+        if(this.targets.stream().map(t->t.username).distinct().count()!=this.targets.size()||this.targets.stream().map(t->t.email).distinct().count()!=this.targets.size()||this.targets.stream().anyMatch(t->!t.issuer.equals(evidence.issuer)))throw new Rejected(503);
+        smsOrigin=contractPeer==null?URI.create(ProductionProviderAcceptanceTransport.required(env,"VERIFICATION_SMS_BASE_URL")):contractPeer;
+        if(contractPeer==null){if(!URI.create("http://sms-sandbox:8080").equals(smsOrigin))throw new Rejected(503);}
+        else if(!"http".equals(smsOrigin.getScheme())||!"127.0.0.1".equals(smsOrigin.getHost())||smsOrigin.getPort()<1||smsOrigin.getRawUserInfo()!=null||smsOrigin.getRawQuery()!=null||smsOrigin.getRawFragment()!=null||!Set.of("","/").contains(smsOrigin.getRawPath()))throw new Rejected(503);
         readToken=ProductionProviderAcceptanceTransport.required(env,"SMS_SANDBOX_READ_TOKEN");
         String sendToken=ProductionProviderAcceptanceTransport.required(env,"VERIFICATION_SMS_SEND_TOKEN");
         if(!readToken.matches("[A-Za-z0-9_-]{32,128}")||!sendToken.matches("[A-Za-z0-9_-]{32,128}")||readToken.equals(sendToken))throw new Rejected(503);
@@ -39,9 +46,9 @@ final class ProductionProviderAcceptanceDelivery implements AutoCloseable {
         try{
             // Dedicated fresh sandbox inbox. Never erase or reuse pre-existing captures.
             if(!smsMessages(new Deadline()).isEmpty())throw new Rejected(503);
-            found=new ProductionProviderAcceptanceTransport.LocalSmtp(mail.smtpUsername,mail.smtpPassword);smtp=found;smtp.recipient(evidence.email);
+            found=new ProductionProviderAcceptanceTransport.LocalSmtp(mail.smtpUsername,mail.smtpPassword);smtp=found;if(this.targets.size()==1)smtp.recipient(evidence.email);else smtp.recipients(this.targets.stream().map(t->t.email).collect(java.util.stream.Collectors.toUnmodifiableSet()));
             var sender=new MailtrapSmtp(mail,"localhost",smtp.port(),smtp.clientTls.getSocketFactory(),3000);
-            foundTransport=new VerificationDeliveryTransport(sender::send,smsOrigin,sendToken,false);transport=foundTransport;
+            foundTransport=new VerificationDeliveryTransport(sender::send,smsOrigin,sendToken,contractPeer!=null);transport=foundTransport;
             String id=ProductionProviderAcceptanceTransport.required(env,"VERIFICATION_KEY_ID");
             byte[] otp=ProductionProviderAcceptanceTransport.key(env,"VERIFICATION_OTP_HMAC_KEY"),encryption=ProductionProviderAcceptanceTransport.key(env,"VERIFICATION_DELIVERY_ENCRYPTION_KEY");
             VerificationCrypto crypto;
@@ -60,18 +67,23 @@ final class ProductionProviderAcceptanceDelivery implements AutoCloseable {
             },crypto,new VerificationDeliveryWorker.Sender(){
                 public boolean send(PostgresVerificationStore.DeliveryLease lease,VerificationCrypto.DeliveryPayload payload) throws InterruptedException {
                     if(closed.get())return false;
-                    UUID owner=evidence.leaseOwner(lease,payload.destination(),new Deadline());
-                    synchronized(captures){if(captures.size()>=16||captures.values().stream().anyMatch(c->c.metadata.purpose().equals(lease.purpose().name())&&!c.metadata.deliveryId().equals(lease.deliveryId())))return false;}
+                    ProductionProviderAcceptanceEvidence selected=null;
+                    for(var target:ProductionProviderAcceptanceDelivery.this.targets)if(target.matchesEnrollment(lease.enrollmentId(),new Deadline())){if(selected!=null)throw new Rejected(503);selected=target;}
+                    if(selected==null)throw new Rejected(503);
+                    UUID owner=selected.leaseOwner(lease,payload.destination(),new Deadline());
+                    synchronized(captures){if(captures.size()>=16||captures.values().stream().anyMatch(c->c.metadata.enrollmentId().equals(lease.enrollmentId())&&c.metadata.purpose().equals(lease.purpose().name())&&!c.metadata.deliveryId().equals(lease.deliveryId())))return false;}
                     if(!transport.send(lease,payload))return false;
                     try{
                         // Read the received transport message, never return payload.code().
                         String code;
-                        if(lease.purpose()==Purpose.REGISTRATION_EMAIL)code=smtp.code(evidence.email);
+                        if(lease.purpose()==Purpose.REGISTRATION_EMAIL)code=smtp.code(selected.email);
                         else if(lease.purpose()==Purpose.REGISTRATION_PHONE){
                             var messages=smsMessages(new Deadline());
-                            if(messages.size()!=1)throw new Rejected(503);
-                            var message=messages.getFirst();
-                            if(!evidence.username.equals(message.path("destination").asText())||!"REGISTRATION_PHONE".equals(message.path("purpose").asText()))throw new Rejected(503);
+                            if(messages.stream().anyMatch(message->ProductionProviderAcceptanceDelivery.this.targets.stream().noneMatch(t->t.username.equals(message.path("destination").asText()))||!"REGISTRATION_PHONE".equals(message.path("purpose").asText())))throw new Rejected(503);
+                            var matching=messages.stream().filter(message->payload.destination().equals(message.path("destination").asText())).toList();
+                            if(matching.size()!=1)throw new Rejected(503);
+                            var message=matching.getFirst();
+                            if(!selected.username.equals(message.path("destination").asText())||!"REGISTRATION_PHONE".equals(message.path("purpose").asText()))throw new Rejected(503);
                             code=ProductionProviderAcceptanceTransport.otp(message.path("text").textValue());
                         }else return false;
                         if(!code.equals(payload.code())||closed.get())return false;
@@ -85,12 +97,15 @@ final class ProductionProviderAcceptanceDelivery implements AutoCloseable {
             },Clock.systemUTC());
         }catch(Exception failure){if(foundTransport!=null)foundTransport.close();if(found!=null)found.close();reader.shutdownNow();throw new Rejected(503);}
     }
+    void tick()throws InterruptedException{worker.tick();}
     void start(){if(closed.get())throw new Rejected(503);worker.start();}
-    Map<String,?> read(String purpose,Deadline deadline){
+    Map<String,?> read(String purpose,Deadline deadline){return read(evidence.username,purpose,deadline);}
+    Map<String,?> read(String username,String purpose,Deadline deadline){
+        var selected=targets.stream().filter(t->t.username.equals(username)).findFirst().orElseThrow(()->new Rejected(400));
         while(true){
             deadline.remaining();if(closed.get())throw new Rejected(503);
             try{
-                var current=evidence.currentDelivery(purpose,deadline);
+                var current=selected.currentDelivery(purpose,deadline);
                 synchronized(captures){
                     Capture capture=captures.get(current.deliveryId());
                     if(capture==null||!capture.metadata.equals(current)||!acceptedFences.contains(capture.fence))throw new Rejected(503);

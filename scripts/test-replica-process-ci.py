@@ -18,6 +18,43 @@ spec=importlib.util.spec_from_file_location('replica_builder',ROOT/'scripts/prep
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 
 class ReplicaBuilder(unittest.TestCase):
+    def test_actual_managed_preparation_orders_provision_controller_historical_and_retains_cohort(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as temporary:
+            directory=Path(temporary);provision=directory/'provision.json';provision.write_text('{}')
+            (directory/'purpose-context.json').write_text('{}')
+            profile=SimpleNamespace(inputs={'provision':str(provision)})
+            events=[];runtime=SimpleNamespace(ids={'production-controller':'initial','rpc-probe':'probe'},
+                model={'services':{'production-controller':{'environment':{'cohort':'immutable'}}}},inventory=lambda:None)
+            def transition(name):
+                events.append(name)
+                if name=='controller_ready':runtime.ids['production-controller']='cohort'
+                if name=='migration_delivery':runtime.ids['production-controller']='migration'
+            runtime.transition_managed_phase=transition;runtime.dc=lambda *a,**k:None
+            runtime.seal_managed=lambda:events.append('seal')
+            def tool(runtime,image,args,mounts,**kwargs):
+                phase=args[args.index('--phase')+1];events.append(phase)
+                if phase=='historical':
+                    self.assertEqual(runtime.ids['production-controller'],'cohort');return None,json.dumps({'original_owner':'private-synthetic-owner'})
+                if phase in ('enroll_sender','enroll_recipient'):
+                    self.assertEqual(runtime.ids['production-controller'],'cohort')
+                    self.assertEqual(runtime.model['services']['production-controller']['environment'],{'cohort':'immutable'})
+                    return None,json.dumps({'state':'genuine_registration_complete'})
+                if phase=='migration':
+                    barrier=Path(args[args.index('--barrier')+1]);(barrier/'request.json').write_text(json.dumps({'phase':'decision_primary','delivery':'closed'}))
+                    kwargs['barrier'](SimpleNamespace(poll=lambda:None),m.time.monotonic()+2)
+                    return None,'{}'
+                self.assertEqual(phase,'provision');return None,json.dumps({'state':'provider_configured'})
+            def docker(*args,**kwargs):return '0' if args[0]=='wait' else json.dumps([{'State':{'Running':False,'ExitCode':0}}])
+            with patch.object(m,'managed_mounts',return_value=[]),patch.object(m,'managed_ready',side_effect=lambda runtime,image,role,*a:events.append('ready-'+role)),patch.object(m,'private_input',side_effect=lambda p:Path(p)),patch.object(m,'tool',side_effect=tool),patch.object(m,'docker',side_effect=docker,create=True):
+                m.prepare_managed_authority(runtime,profile,{'probe':'immutable-image'},directory,'private-env')
+            self.assertLess(events.index('provision'),events.index('sso_ready'))
+            self.assertLess(events.index('ready-production-controller'),events.index('historical'))
+            self.assertLess(events.index('historical'),events.index('managed_sender'))
+            self.assertLess(events.index('enroll_sender'),events.index('managed_recipient'))
+            self.assertLess(events.index('enroll_recipient'),events.index('migration_delivery'))
+            self.assertEqual(events.count('controller_ready'),1);self.assertEqual(events[-1],'seal')
+
     def test_cleanup_requires_full_ids_and_exact_owned_actor_set_before_removal(self):
         for enumerated,accepted in ((['a'*64],True),(['a'*12],False),([],False),(['a'*64,'b'*64],False),(['a'*64,'a'*64],False)):
             runtime=m.OwnedRuntime.__new__(m.OwnedRuntime);runtime.project='synthetic';runtime.nonce='owned'
@@ -257,14 +294,17 @@ class ReplicaBuilder(unittest.TestCase):
         runtime.path=directory/'model.json';runtime.model={'services':{
             name:{'environment':{},'image':'sha256:'+'c'*64} for name in ('auth-service','auth-b','production-controller','sso-service')}}
         runtime.model['services']['sso-service']['environment']={'INTERNAL_GRPC_ENABLED':'false'}
+        runtime.model['services']['production-controller']['environment']={'PHASE':'cohort'}
         runtime.path.write_text(json.dumps(runtime.model));runtime.hash='initial'
         runtime.ids={name:f'{index+1:064x}' for index,name in enumerate(runtime.model['services'])}
         runtime.volumes={'owned':{'created_at':'initial'}};runtime.networks={'owned':'a'*64};runtime.project='synthetic'
         runtime.inventory=lambda:None
         phases={'historical':{name:{} for name in ('auth-service','auth-b')},
                 'sso_ready':{'sso-service':{'INTERNAL_GRPC_ENABLED':'true'}},
-                **{phase:{name:{'PHASE':phase} for name in ('auth-service','auth-b','production-controller')}
-                   for phase in ('managed_sender','managed_recipient','migration_delivery')},
+                'controller_ready':{'production-controller':{'PHASE':'cohort'}},
+                **{phase:{name:{'PHASE':phase} for name in ('auth-service','auth-b')}
+                   for phase in ('managed_sender','managed_recipient')},
+                'migration_delivery':{name:{'PHASE':'migration_delivery'} for name in ('auth-service','auth-b','production-controller')},
                 'decision_primary':{'auth-service':{'PHASE':'decision_primary'}}}
         runtime.configure_managed_phases(phases)
         def dc(*args,**kw):
@@ -282,15 +322,31 @@ class ReplicaBuilder(unittest.TestCase):
                 else:runtime.managed_phases['sso_ready']['sso-service']['INTERNAL_GRPC_ENABLED']='false'
                 with self.assertRaises(RuntimeError):runtime.transition_managed_phase('sso_ready')
 
+    def test_controller_ready_rejects_changed_cohort_and_registration_replacement(self):
+        for mutation in ('cohort_env','sender_controller'):
+            with tempfile.TemporaryDirectory() as temp:
+                runtime=self.phase_runtime(Path(temp))
+                with patch.object(m,'docker',return_value='',create=True),patch.object(m,'validate_database_scopes'):
+                    runtime.transition_managed_phase('sso_ready')
+                    if mutation=='cohort_env':
+                        runtime.managed_phases['controller_ready']['production-controller']['PHASE']='changed'
+                        with self.assertRaises(RuntimeError):runtime.transition_managed_phase('controller_ready')
+                    else:
+                        runtime.transition_managed_phase('controller_ready')
+                        runtime.managed_phases['managed_sender']['production-controller']={'PHASE':'changed'}
+                        with self.assertRaises(RuntimeError):runtime.transition_managed_phase('managed_sender')
+
     def test_preseal_phases_are_fenced_and_seal_forbids_more_replacements(self):
         with tempfile.TemporaryDirectory() as temp:
             runtime=self.phase_runtime(Path(temp))
             with patch.object(m,'docker',return_value='',create=True),patch.object(m,'validate_database_scopes'):
                 with self.assertRaises(RuntimeError):runtime.transition_managed_phase('migration_delivery')
-                for phase in ('sso_ready','managed_sender','managed_recipient','migration_delivery','decision_primary'):
+                for phase in ('sso_ready','controller_ready','managed_sender','managed_recipient','migration_delivery','decision_primary'):
+                    before_controller=runtime.ids['production-controller']
                     runtime.transition_managed_phase(phase)
+                    if phase in ('managed_sender','managed_recipient'):self.assertEqual(runtime.ids['production-controller'],before_controller)
                 runtime.seal_managed()
-                self.assertEqual(len(runtime.phase_evidence),5)
+                self.assertEqual(len(runtime.phase_evidence),6)
                 self.assertEqual(set(runtime.phase_evidence[-1]['retired_ids']),{'auth-service'})
                 with self.assertRaises(RuntimeError):runtime.transition_managed_phase('managed_sender')
             self.assertEqual(runtime.volumes,{'owned':{'created_at':'initial'}})

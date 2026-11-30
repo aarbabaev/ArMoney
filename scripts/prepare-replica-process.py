@@ -136,7 +136,7 @@ def private_failure(error):
     return result
 
 RUNTIME_STEPS=('MANAGED_READINESS','COMPOSE','CONTAINER_IDENTITY','RESOURCE_IDENTITY','ROW_IMAGE','ROW_CAPABILITIES','ROW_NETWORK','ROW_ALIASES','ROW_USER','ROW_ENVIRONMENT','ROW_COMMAND','ROW_MOUNTS','ROW_BINDS','ROW_TMPFS','RESOURCE_GRAPH','FIXTURE_IMAGE_VOLUMES','TOOL_ADMIT','TOOL_START','TOOL_EXIT','CLEANUP_INVENTORY','CLEANUP_CONTAINERS','CLEANUP_RESOURCES')
-MANAGED_SUBPHASES=('historical','provision','sso_ready','managed_sender','probe','enroll_sender','managed_recipient','enroll_recipient','migration_delivery','migration','seal')
+MANAGED_SUBPHASES=('historical','provision','sso_ready','controller_ready','managed_sender','probe','enroll_sender','managed_recipient','enroll_recipient','migration_delivery','migration','seal')
 managed_readiness_role=None
 managed_subphase=None
 runtime_step=None
@@ -503,14 +503,17 @@ class OwnedRuntime:
 
     def configure_managed_phases(self, phases):
         need(not hasattr(self,'managed_phases'))
-        names=('historical','sso_ready','managed_sender','managed_recipient','migration_delivery','decision_primary')
+        names=('historical','sso_ready','controller_ready','managed_sender','managed_recipient','migration_delivery','decision_primary')
         need(set(phases)==set(names))
         need(set(phases['historical'])=={'auth-service','auth-b'})
         need(set(phases['sso_ready'])=={'sso-service'})
         initial=self.model['services']['sso-service']['environment']
         need(initial.get('INTERNAL_GRPC_ENABLED')=='false')
         need(phases['sso_ready']['sso-service']==dict(initial,INTERNAL_GRPC_ENABLED='true'))
-        for phase in names[2:-1]:need(set(phases[phase])=={'auth-service','auth-b','production-controller'})
+        need(set(phases['controller_ready'])=={'production-controller'})
+        need(phases['controller_ready']['production-controller']==self.model['services']['production-controller']['environment'])
+        for phase in ('managed_sender','managed_recipient'):need(set(phases[phase])=={'auth-service','auth-b'})
+        need(set(phases['migration_delivery'])=={'auth-service','auth-b','production-controller'})
         need(set(phases['decision_primary'])=={'auth-service'})
         self.managed_phases=json.loads(json.dumps(phases));self.managed_phase='historical';self.phase_evidence=[]
         self.managed_sealed=False
@@ -518,16 +521,21 @@ class OwnedRuntime:
     def transition_managed_phase(self, phase):
         """Exact fenced pre-seal replacements, preserving images, mounts and DBs."""
         need(not self.managed_sealed)
-        order=('historical','sso_ready','managed_sender','managed_recipient','migration_delivery','decision_primary')
+        order=('historical','sso_ready','controller_ready','managed_sender','managed_recipient','migration_delivery','decision_primary')
         need(phase in order and order.index(phase)==order.index(self.managed_phase)+1)
         self.inventory();before_volumes=dict(self.volumes);before_networks=dict(self.networks)
         expected=self.managed_phases[phase];roles=tuple(expected)
+        required={'sso_ready':{'sso-service'},'controller_ready':{'production-controller'},'managed_sender':{'auth-service','auth-b'},'managed_recipient':{'auth-service','auth-b'},'migration_delivery':{'auth-service','auth-b','production-controller'},'decision_primary':{'auth-service'}}
+        need(set(roles)==required[phase])
+        if phase=='controller_ready':need(expected['production-controller']==self.model['services']['production-controller']['environment'])
         if phase=='sso_ready':
             need(set(expected)=={'sso-service'} and expected['sso-service']==dict(self.model['services']['sso-service']['environment'],INTERNAL_GRPC_ENABLED='true'))
         retired={role:self.ids[role] for role in roles}
         self.dc('stop','--timeout','35',*roles,timeout=90)
         self.dc('rm','--force',*roles,timeout=60)
-        actual=set(docker('ps','-aq','--filter','label=com.docker.compose.project='+self.project).split())
+        actual_rows=docker('ps','-aq','--no-trunc','--filter','label=com.docker.compose.project='+self.project).split()
+        need(all(re.fullmatch('[a-f0-9]{64}',identity) is not None for identity in actual_rows))
+        actual=set(actual_rows)
         need(not set(retired.values())&actual)
         for role in roles:
             self.ids.pop(role)
@@ -543,7 +551,7 @@ class OwnedRuntime:
         self.managed_phase=phase
 
     def seal_managed(self):
-        need(self.managed_phase=='decision_primary' and len(self.phase_evidence)==5 and not self.managed_sealed)
+        need(self.managed_phase=='decision_primary' and len(self.phase_evidence)==6 and not self.managed_sealed)
         self.inventory();self.managed_sealed=True
 
     def add_fault_helpers(self, image_id):
@@ -1000,17 +1008,23 @@ def prepare_managed_authority(runtime,profile,images,directory,helper_env):
                 private(barrier/'ack.json',{'phase':'decision_primary','ready':True})
         _,raw=tool(runtime,images['probe'],args,current,environment=helper_env,timeout=180 if name=='provision' else 360,barrier=callback)
         need(len(raw)<=131072);return json.loads(raw)
-    historical=private(directory/'historical-context.json',phase('historical'))
-    need('original_session' not in json.loads(historical.read_text()))
     # Provider realm provisioning creates no banking grants or bank sessions.
     # The actual provisioner runs inside the admitted network helper.
     need(phase('provision')=={'state':'provider_configured'})
     managed_subphase='sso_ready'
     runtime.transition_managed_phase('sso_ready')
     managed_ready(runtime,images['probe'],'sso-service',helper_env,mounts)
+    managed_subphase='controller_ready'
+    runtime.transition_managed_phase('controller_ready')
+    managed_ready(runtime,images['probe'],'production-controller',helper_env,mounts)
+    cohort_id=runtime.ids['production-controller']
+    cohort_environment=json.loads(json.dumps(runtime.model['services']['production-controller']['environment']))
+    historical=private(directory/'historical-context.json',phase('historical'))
+    need('original_session' not in json.loads(historical.read_text()))
     managed_subphase='managed_sender'
     runtime.transition_managed_phase('managed_sender')
-    for role in ('auth-service','auth-b','production-controller'):managed_ready(runtime,images['probe'],role,helper_env,mounts)
+    need(runtime.ids['production-controller']==cohort_id and runtime.model['services']['production-controller']['environment']==cohort_environment)
+    for role in ('auth-service','auth-b'):managed_ready(runtime,images['probe'],role,helper_env,mounts)
     managed_subphase='probe'
     runtime.dc('start','rpc-probe')
     runtime.inventory()
@@ -1020,7 +1034,8 @@ def prepare_managed_authority(runtime,profile,images,directory,helper_env):
     need(phase('enroll_sender')=={'state':'genuine_registration_complete'})
     managed_subphase='managed_recipient'
     runtime.transition_managed_phase('managed_recipient')
-    for role in ('auth-service','auth-b','production-controller'):managed_ready(runtime,images['probe'],role,helper_env,mounts)
+    need(runtime.ids['production-controller']==cohort_id and runtime.model['services']['production-controller']['environment']==cohort_environment)
+    for role in ('auth-service','auth-b'):managed_ready(runtime,images['probe'],role,helper_env,mounts)
     need(phase('enroll_recipient')=={'state':'genuine_registration_complete'})
     managed_subphase='migration_delivery'
     runtime.transition_managed_phase('migration_delivery')

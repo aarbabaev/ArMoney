@@ -207,4 +207,23 @@ class ProductionProviderAcceptanceTransportSpec extends Specification {
         cleanup:transport?.close();relay?.close();peer?.close()
     }
 
+    def 'one admitted native SMTP inbox retains independent received codes for exactly two immutable recipients'(){
+        given:def mail=configuration();def smtp=new ProductionProviderAcceptanceTransport.LocalSmtp(mail.smtpUsername,mail.smtpPassword)
+        smtp.recipients([ADDRESS,'second@example.test'] as Set)
+        def sender=new MailtrapSmtp(mail,'localhost',smtp.port(),smtp.clientTls.socketFactory,3000)
+        def message=VerificationEmail.render(CODE)
+        when:def first=sender.send(ADDRESS,message.subject(),message.text(),message.html())
+        then:first==Result.ACCEPTED
+        when:smtp.code('second@example.test')
+        then:thrown(ProductionProviderAcceptanceController.Rejected)
+        when:boolean firstRetained=smtp.code(ADDRESS).equals(CODE)
+        def second=sender.send('second@example.test',message.subject(),message.text(),message.html());boolean secondBound=smtp.code('second@example.test').equals(CODE)
+        then:firstRetained;second==Result.ACCEPTED;secondBound
+        when:smtp.recipients([ADDRESS,'other@example.test'] as Set)
+        then:thrown(ProductionProviderAcceptanceController.Rejected)
+        when:smtp.code('outsider@example.test')
+        then:thrown(ProductionProviderAcceptanceController.Rejected)
+        cleanup:smtp?.close()
+    }
+
 }
