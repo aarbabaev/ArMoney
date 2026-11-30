@@ -1220,6 +1220,25 @@ class Runner:
         self.tools('-c', code, timeout=280 if deadline is None else min(280,max(0.001,deadline-time.monotonic())))
         self.current_operation=None
 
+    def restoration_ready(self, deadline):
+        require(time.monotonic()<deadline)
+        tools=self.cid('tools',deadline=deadline)
+        remaining=lambda:max(0.001,deadline-time.monotonic())
+        running=self.call(['docker','inspect','--format','{{.State.Running}}',tools],timeout=min(3,remaining())).strip()
+        require(running in (b'true',b'false'))
+        if running==b'true':
+            return self.ready('http://auth-backend:8080/health/ready',deadline)
+        peer=self.cid('auth-service',deadline=deadline)
+        row=json.loads(self.call(['docker','inspect',peer],timeout=min(3,remaining())))
+        require(type(row) is list and len(row)==1)
+        row=row[0]
+        require(row.get('Id')==peer and row.get('Image')==self.data['images']['DRIVER'])
+        require(row.get('Config',{}).get('Labels',{}).get('com.docker.compose.project')==self.project)
+        require(row.get('Config',{}).get('Labels',{}).get('com.docker.compose.service')=='auth-service')
+        require(row.get('State',{}).get('Running') is True)
+        require(time.monotonic()<deadline)
+        self.call(['docker','exec','--user','1000:1000',peer,'java','-cp','/opt/rpc-driver/lib/*',
+            'com.arman.bank.sso.acceptance.PrimaryAuthReadinessProbe',str(max(1,min(120000,int(remaining()*1000))))],timeout=remaining())
     def restart_phase(self, name, services, deadline):
         require(name in ('managed','migration_delivery','decision_primary'))
         require(time.monotonic()<deadline)
@@ -1241,7 +1260,9 @@ class Runner:
         for service in services:
             self.inject(service,self.data['inject'][service]);self.release(service)
         for service in services:
-            if service in ('auth-backend','auth-secondary'):self.ready('http://'+service+':8080/health/ready',deadline)
+            if service in ('auth-backend','auth-secondary'):
+                if name=='decision_primary':self.restoration_ready(deadline)
+                else:self.ready('http://'+service+':8080/health/ready',deadline)
         require(time.monotonic()<deadline)
 
     def execute(self):

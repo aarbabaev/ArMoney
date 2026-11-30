@@ -21,6 +21,32 @@ R = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(R)
 
 
+class RestorationProbeTests(unittest.TestCase):
+    def runner(self, wrong=False):
+        runner=R.Runner.__new__(R.Runner);runner.project='owned';runner.data={'images':{'DRIVER':'sha256:'+'b'*64}}
+        runner.cid=lambda role,**kwargs:'a'*64 if role=='auth-service' else 'c'*64
+        row={'Id':'a'*64,'Image':runner.data['images']['DRIVER'],'Config':{'Labels':{'com.docker.compose.project':'owned','com.docker.compose.service':'other' if wrong else 'auth-service'}},'State':{'Running':True}}
+        runner.call=Mock(side_effect=[b'false',json.dumps([row]).encode(),b''])
+        return runner
+    def test_stopped_tools_uses_only_owned_live_driver_with_original_deadline(self):
+        runner=self.runner();deadline=R.time.monotonic()+5;runner.restoration_ready(deadline)
+        call=runner.call.call_args_list[-1];args=call.args[0]
+        self.assertEqual(args[:5],['docker','exec','--user','1000:1000','a'*64])
+        self.assertIn('com.arman.bank.sso.acceptance.PrimaryAuthReadinessProbe',args)
+        self.assertLessEqual(call.kwargs['timeout'],5)
+        self.assertFalse(any('http' in part for part in args))
+    def test_wrong_actor_never_executes(self):
+        runner=self.runner(True)
+        with self.assertRaises(Exception):runner.restoration_ready(R.time.monotonic()+5)
+        self.assertEqual(2,runner.call.call_count)
+    def test_expired_deadline_never_calls_daemon(self):
+        runner=self.runner()
+        with self.assertRaises(Exception):runner.restoration_ready(R.time.monotonic()-1)
+        runner.call.assert_not_called()
+    def test_live_tools_preserves_existing_probe(self):
+        runner=self.runner();runner.call=Mock(return_value=b'true');runner.ready=Mock()
+        deadline=R.time.monotonic()+5;runner.restoration_ready(deadline)
+        runner.ready.assert_called_once_with('http://auth-backend:8080/health/ready',deadline)
 class HistoricalLogTests(unittest.TestCase):
     def test_dns_contexts_bind_only_the_same_structured_entry(self):
         entries=[{'msg':'dial tcp: lookup app-gateway on PRIVATE_IP: no such host','request':{'uri':'/v1/auth/sso?PRIVATE_TOKEN'}},
