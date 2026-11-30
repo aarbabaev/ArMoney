@@ -49,15 +49,26 @@ _QA_CONTEXT=threading.local()
 def qa_checkpoint(phase):
     _QA_CONTEXT.phase=phase if phase in QA_PHASES else 'OTHER';_QA_CONTEXT.service='OTHER'
 def qa_service(service):_QA_CONTEXT.service=service if service in QA_SERVICES else 'OTHER'
+def validated_read_witness(value):
+    if type(value) is not dict or set(value)!={'stage','endpoint','gateway','iteration','status'}:return None
+    for key,allowed in (('stage',('BOTH_UP_INITIAL','SECONDARY_DOWN','READMITTED')),('endpoint',('AUTH_ME','USER_ME','WALLETS','PAYMENTS','WALLET_BALANCE')),('gateway',('G1','G2'))):
+        if type(value[key]) is not str or value[key] not in allowed:return None
+    if type(value['iteration']) is not int or not 0<=value['iteration']<=15:return None
+    if type(value['status']) is not int or not 100<=value['status']<=599:return None
+    return dict(value)
+
 def validated_failure_metadata(value):
-    if type(value) is not dict or set(value)!={'phase','service','exception_type','trace'}:return None
+    if type(value) is not dict or set(value) not in ({'phase','service','exception_type','trace'},{'phase','service','exception_type','trace','read_witness'}):return None
+    if 'read_witness' in value and (value['phase']!='ELIGIBILITY' or validated_read_witness(value['read_witness']) is None):return None
     for key,allowed in (('phase',QA_PHASES),('service',QA_SERVICES),('exception_type',QA_EXCEPTIONS)):
         if type(value[key]) is not str or value[key] not in allowed:return None
     if type(value['trace']) is not list or len(value['trace'])>6:return None
     for frame in value['trace']:
         if type(frame) is not dict or set(frame)!={'function','line'}:return None
         if type(frame['function']) is not str or frame['function'] not in QA_FUNCTIONS or type(frame['line']) is not int or not 0<frame['line']<=100000:return None
-    return {'phase':value['phase'],'service':value['service'],'exception_type':value['exception_type'],'trace':[dict(f) for f in value['trace']]}
+    result={'phase':value['phase'],'service':value['service'],'exception_type':value['exception_type'],'trace':[dict(f) for f in value['trace']]}
+    if 'read_witness' in value:result['read_witness']=validated_read_witness(value['read_witness'])
+    return result
 def failure_metadata(error):
     context=getattr(error,'qa_context',None)
     if type(context) is not dict or set(context)!={'phase','service'}:context={'phase':getattr(_QA_CONTEXT,'phase','OTHER'),'service':'OTHER'}
@@ -67,6 +78,7 @@ def failure_metadata(error):
         if code.co_filename==__file__ and code.co_name in QA_FUNCTIONS and 0<tb.tb_lineno<=100000:frames.append({'function':code.co_name,'line':tb.tb_lineno})
         tb=tb.tb_next
     value={'phase':phase if type(phase) is str and phase in QA_PHASES else 'OTHER','service':service if type(service) is str and service in QA_SERVICES else 'OTHER','exception_type':type(error).__name__ if type(error).__name__ in QA_EXCEPTIONS else 'OTHER','trace':frames[-6:]}
+    if hasattr(error,'qa_read_witness'):value['read_witness']=error.qa_read_witness
     return validated_failure_metadata(value)
 
 
@@ -753,7 +765,7 @@ class Run:
             need(time.monotonic() < deadline)
             time.sleep(0.2)
 
-    def reads(self, count=8):
+    def reads(self, count=8, stage='BOTH_UP_INITIAL'):
         sender = self.credentials['sender']
         paths = ('/v1/auth/me', '/v1/users/me', '/v1/wallets', '/v1/payments',
                  '/v1/wallets/' + canonical(sender['wallet_id']) + '/balance',
@@ -761,7 +773,12 @@ class Run:
         for index in range(count):
             for path in paths:
                 code, _ = self.http(('gateway-g1', 'gateway-g2')[index % 2], 'GET', path, sender['tokens'][index % 2])
-                need(code == 200)
+                try:
+                    need(code == 200)
+                except Failed as error:
+                    # Capture only the actual failed response, never a shared last request.
+                    error.qa_read_witness={'stage':stage,'endpoint':('AUTH_ME','USER_ME','WALLETS','PAYMENTS','WALLET_BALANCE','WALLET_BALANCE')[paths.index(path)],'gateway':('G1','G2')[index % 2],'iteration':index,'status':code}
+                    raise
 
     def eligibility(self):
         self.sessions()
@@ -781,7 +798,7 @@ class Run:
                 return snapshots if all(not entry['eligible'] and entry['lastSuccessAgeMs'] >= 5000
                     for rows in snapshots.values() for key, entry in rows.items() if '-b:' in key) else None
             removed_snapshot = self.wait(removed, 30)
-            self.reads(8)
+            self.reads(8, stage='SECONDARY_DOWN')
             stable = self.snapshots(('gateway-g1', 'gateway-g2', 'wallet-a'))
             need(all(stable[alias][key]['started_attempts'] == entry['started_attempts']
                      for alias, rows in removed_snapshot.items() for key, entry in rows.items() if '-b:' in key))
@@ -790,7 +807,7 @@ class Run:
             self.docker('start', *stopped)
         self.wait(lambda: all(e['eligible'] for rows in self.snapshots().values() for e in rows.values()), 45)
         before = self.snapshots()
-        self.reads(16)
+        self.reads(16, stage='READMITTED')
         after = self.snapshots()
         need(all(after[alias][key]['started_attempts'] > entry['started_attempts']
                  for alias, rows in before.items() for key, entry in rows.items()))

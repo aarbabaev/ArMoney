@@ -235,5 +235,39 @@ class Guards(unittest.TestCase):
                 runner.owning_database_contract('payment-service', good, dict(good, **{field: value}), containers)
 
 
+class ReadDiagnostics(unittest.TestCase):
+    def test_actual_non200_read_captures_closed_witness_and_survives_cleanup(self):
+        for status,offset,stage in ((503,0,'BOTH_UP_INITIAL'),(401,7,'SECONDARY_DOWN'),(404,15,'READMITTED')):
+            calls=[]
+            def http(*args):
+                calls.append(args)
+                return (status if len(calls)==offset+1 else 200), {'private':'PRIVATE_CANARY'}
+            run=object.__new__(runner.Run);run.credentials={'sender':{'wallet_id':'a'*8+'-aaaa-aaaa-aaaa-'+'a'*12,'tokens':['PRIVATE_TOKEN_A','PRIVATE_TOKEN_B']}};run.http=http
+            runner.qa_checkpoint('ELIGIBILITY')
+            try:run.reads(16,stage=stage)
+            except runner.Failed as error:original=error
+            else:self.fail('Non200 must still reject')
+            runner.qa_checkpoint('FINAL_INVENTORY');runner.qa_service('edge')
+            value=runner.failure_metadata(original)
+            self.assertEqual(value['phase'],'ELIGIBILITY');self.assertEqual(value['read_witness'],dict(stage=stage,endpoint=('AUTH_ME','USER_ME','WALLETS','PAYMENTS','WALLET_BALANCE','WALLET_BALANCE')[offset%6],gateway=('G1','G2')[(offset//6)%2],iteration=offset//6,status=status))
+            self.assertEqual(len(calls),offset+1);self.assertNotIn('PRIVATE',json.dumps(value));self.assertNotIn('aaaa',json.dumps(value))
+    def test_success_has_exact96_calls_order_and_no_later_stale_witness(self):
+        calls=[];run=object.__new__(runner.Run);wallet='aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';run.credentials={'sender':{'wallet_id':wallet,'tokens':['TOKEN_A','TOKEN_B']}}
+        run.http=lambda *args:(calls.append(args)or(200,{}))
+        run.reads(16)
+        paths=('/v1/auth/me','/v1/users/me','/v1/wallets','/v1/payments','/v1/wallets/'+wallet+'/balance','/v1/wallets/'+wallet+'/balance')
+        self.assertEqual(calls,[(('gateway-g1','gateway-g2')[i%2],'GET',path,('TOKEN_A','TOKEN_B')[i%2])for i in range(16)for path in paths])
+        runner.qa_checkpoint('ELIGIBILITY')
+        try:runner.need(False)
+        except runner.Failed as error:self.assertNotIn('read_witness',runner.failure_metadata(error))
+    def test_witness_schema_rejects_unknown_canary_boolean_bounds_and_wrong_phase(self):
+        witness=dict(stage='READMITTED',endpoint='PAYMENTS',gateway='G2',iteration=15,status=503)
+        base=dict(phase='ELIGIBILITY',service='OTHER',exception_type='Failed',trace=[],read_witness=witness)
+        self.assertEqual(runner.validated_failure_metadata(base)['read_witness'],witness)
+        for key,bad in [('stage','PRIVATE_CANARY'),('endpoint','/private/path'),('gateway','unknown'),('iteration',True),('iteration',16),('status',True),('status',99),('status',600),('raw','PRIVATE_CANARY')]:
+            changed=copy.deepcopy(base);changed['read_witness'][key]=bad;self.assertIsNone(runner.validated_failure_metadata(changed))
+        self.assertIsNone(runner.validated_failure_metadata(dict(base,phase='FINANCIAL')))
+        self.assertIsNone(runner.validated_failure_metadata(dict(base,read_witness=None)))
+
 if __name__ == '__main__':
     unittest.main()

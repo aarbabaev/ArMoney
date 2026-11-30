@@ -25,6 +25,14 @@ class ReplicaBuilder(unittest.TestCase):
             with self.assertRaises(RuntimeError):m.validate_optional_qa_failure({'failure_metadata':changed})
         with self.assertRaises(RuntimeError):m.acceptance_receipt({'failure_metadata':value},'full','a'*40,'b'*64)
 
+    def test_parent_read_failure_witness_is_strict_and_never_success(self):
+        witness=dict(stage='BOTH_UP_INITIAL',endpoint='USER_ME',gateway='G1',iteration=0,status=503)
+        metadata=dict(phase='ELIGIBILITY',service='OTHER',exception_type='Failed',trace=[],read_witness=witness)
+        m.validate_optional_qa_failure({'failure_metadata':metadata})
+        for changed in (dict(witness,status=True),dict(witness,raw='PRIVATE_CANARY'),dict(witness,gateway='PRIVATE_CANARY'),dict(witness,stage='UNKNOWN')):
+            with self.assertRaises(RuntimeError):m.validate_optional_qa_failure({'failure_metadata':dict(metadata,read_witness=changed)})
+        with self.assertRaises(RuntimeError):m.acceptance_receipt({'failure_metadata':metadata},'full','a'*40,'b'*64)
+
     def test_probe_exit_failure_checkpoint_overrides_successful_tmpfs_admission(self):
         identity='a'*64;project='armoney-replicated-test-'+'b'*32
         runtime=SimpleNamespace(ids={'replica-proof-probe':identity},project=project,nonce='b'*32,model={'services':{'replica-proof-probe':{}}},admit_row=lambda row,spec:m.runtime_checkpoint('ROW_TMPFS','replica-proof-probe'))
