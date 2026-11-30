@@ -8,6 +8,26 @@ HERE=Path(__file__).parent
 spec=importlib.util.spec_from_file_location('historical_live_ports',HERE/'historical-runtime-cases.py')
 H=importlib.util.module_from_spec(spec);spec.loader.exec_module(H)
 
+class PinnedFormPostTests(unittest.TestCase):
+    def template(self,extra='<NOSCRIPT><INPUT name="continue" TYPE="SUBMIT" VALUE="CONTINUE" /></NOSCRIPT>'):
+        return '<HTML><BODY><FORM METHOD="POST" ACTION="'+H.UNSELECTED+'"><INPUT TYPE="HIDDEN" NAME="state" VALUE="fixed-state" /><INPUT TYPE="HIDDEN" NAME="code" VALUE="fixed-code" />'+extra+'</FORM></BODY></HTML>'
+    def test_pinned_stock_continue_is_not_a_protocol_field(self):
+        form=H.pinned_form_post(self.template())
+        self.assertEqual(H.UNSELECTED,form.action)
+        self.assertEqual({'state':'fixed-state','code':'fixed-code'},form.fields)
+    def test_only_exact_single_context_bound_continue_is_ignored(self):
+        for extra in ('<INPUT name="continue" TYPE="HIDDEN" VALUE="CONTINUE" />',
+            '<NOSCRIPT><INPUT name="other" TYPE="SUBMIT" VALUE="CONTINUE" /></NOSCRIPT>',
+            '<NOSCRIPT><INPUT name="continue" TYPE="SUBMIT" VALUE="other" /></NOSCRIPT>',
+            '<INPUT name="continue" TYPE="SUBMIT" VALUE="CONTINUE" />',
+            '<NOSCRIPT><INPUT name="continue" TYPE="button" VALUE="CONTINUE" /></NOSCRIPT>',
+            '<NOSCRIPT><INPUT name="continue" TYPE="SUBMIT" VALUE="CONTINUE" /><INPUT name="continue" TYPE="SUBMIT" VALUE="CONTINUE" /></NOSCRIPT>',
+            '<INPUT TYPE="HIDDEN" NAME="private-canary" VALUE="PRIVATE_CANARY" />',
+            '<INPUT TYPE="HIDDEN" NAME="state" VALUE="duplicate" />'):
+            with self.subTest(extra=extra),self.assertRaises(Exception):H.pinned_form_post(self.template(extra))
+        for html in (self.template()+'<INPUT name="continue" TYPE="SUBMIT" VALUE="CONTINUE" />',self.template()+self.template(),self.template().replace('</FORM>','')):
+            with self.assertRaises(Exception):H.pinned_form_post(html)
+
 class PortTests(unittest.TestCase):
     def test_drain_accepts_no_terminal_outcome_as_proof_and_frozen_check_still_rejects_sent_or_exhaustion(self):
         import json

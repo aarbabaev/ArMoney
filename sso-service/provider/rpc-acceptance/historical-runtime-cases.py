@@ -157,6 +157,34 @@ def install_profile(deadline):
             and detail.get('priority')==priorities[execution['providerId']])
     admin.call('PUT',realm,204,{'browserFlow':alias,'registrationAllowed':False},False)
 
+def pinned_form_post(html):
+    """Only Keycloak 26.7.4's exact noscript submit is non-protocol input."""
+    from html.parser import HTMLParser
+    class Form(HTMLParser):
+        def __init__(self):
+            super().__init__();self.action=None;self.fields={};self.inside=False;self.noscript=False;self.continue_seen=False
+        def handle_starttag(self,tag,attrs):
+            row=dict(attrs);require(len(row)==len(attrs))
+            if tag=='form':
+                require(self.action is None and not self.inside and row.get('method','').lower()=='post')
+                self.action=row.get('action');require(type(self.action) is str);self.inside=True
+            elif tag=='noscript':
+                require(self.inside and not self.noscript);self.noscript=True
+            elif tag=='input':
+                require(self.inside)
+                if row.get('type','').lower()=='submit':
+                    require(self.noscript and not self.continue_seen and row=={'name':'continue','type':row['type'],'value':'CONTINUE'})
+                    self.continue_seen=True
+                else:
+                    require(row.get('type','').lower()=='hidden' and not self.noscript)
+                    name=row.get('name');require(name in {'state','session_state','iss','code'} and name not in self.fields)
+                    self.fields[name]=row.get('value','')
+        def handle_endtag(self,tag):
+            if tag=='noscript':require(self.noscript);self.noscript=False
+            elif tag=='form':require(self.inside and not self.noscript);self.inside=False
+    form=Form();form.feed(html);form.close();require(form.action is not None and not form.inside and not form.noscript)
+    return form
+
 class HistoricalPorts:
     def __init__(self,wire,settings,sink,mailboxes,admin,subject,deadline):
         self.wire,self.settings,self.sink,self.mailboxes,self.admin,self.subject,self.deadline=wire,settings,sink,mailboxes,admin,subject,deadline
@@ -260,14 +288,7 @@ class HistoricalPorts:
         if not cookie:page=C.follow(wire,C.submit(wire,page,'kc-form-login',{'username':wire.data['username'],'password':wire.data['password']}))
         if unselected:
             require(page[0]==200)
-            from html.parser import HTMLParser
-            class Form(HTMLParser):
-                def __init__(self):super().__init__();self.action=None;self.fields={}
-                def handle_starttag(self,tag,attrs):
-                    row=dict(attrs)
-                    if tag=='form':require(self.action is None and row.get('method','').lower()=='post');self.action=row.get('action')
-                    if tag=='input':require(row.get('name') not in self.fields);self.fields[row.get('name')]=row.get('value','')
-            form=Form();form.feed(page[2].decode('utf-8'))
+            form=pinned_form_post(page[2].decode('utf-8'))
             require(form.action==UNSELECTED and form.fields.get('state')==state and set(form.fields)<= {'state','session_state','iss','code'})
             require(form.fields.get('iss',ORIGIN+'/sso/realms/armoney')==ORIGIN+'/sso/realms/armoney')
             code=form.fields.get('code');require(type(code) is str and 1<=len(code)<=8192)
