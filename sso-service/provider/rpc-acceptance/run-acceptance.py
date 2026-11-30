@@ -11,6 +11,7 @@ import struct
 import importlib.util
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -34,7 +35,7 @@ DIAGNOSTIC_SERVICES=(*SERVICES,*PACKAGED_SERVICES,'sso-prepare','sms-sandbox')
 RUNTIME_OPERATIONS={'runtime_up','readiness_http'}
 CONTAINER_STATES={'created','running','paused','restarting','removing','exited','dead','missing','unavailable','unknown'}
 CONTAINER_HEALTH={'none','starting','healthy','unhealthy','unknown'}
-SSO_DEPENDENCIES=('sso-service','sso-db','auth-backend','auth-secondary','auth-service','user-service','auth-db','user-db','tools','app-gateway','acceptance-edge')
+SSO_DEPENDENCIES=('production-controller','sso-service','sso-db','auth-backend','auth-secondary','auth-service','user-service','auth-db','user-db','tools','app-gateway','acceptance-edge')
 PROVIDER_ERROR_MARKERS={
     'KEYCLOAK_START_FAILURE':b'Failed to start server in (production) mode',
     'SSO_OBSERVATION_STARTUP_UNAVAILABLE':b'SSO private observation startup unavailable',
@@ -458,6 +459,19 @@ def closed_duplex_failure(value):
     return out
 
 
+def closed_historical_clock(value):
+    if type(value) is not dict:return {}
+    out={}
+    if value.get('failure_snapshot_timing') in ('before_runtime_teardown',):
+        out['failure_snapshot_timing']=value['failure_snapshot_timing']
+    if value.get('historical_phase_clock_status') in ('known','unavailable'):
+        out['historical_phase_clock_status']=value['historical_phase_clock_status']
+    for name in ('historical_phase_elapsed_seconds','historical_phase_remaining_seconds'):
+        if type(value.get(name)) is int and 0<=value[name]<=1500:out[name]=value[name]
+    if type(value.get('historical_phase_expired')) is bool:out['historical_phase_expired']=value['historical_phase_expired']
+    return out
+
+
 def closed_runtime_failure(error, current=None):
     metadata=error.metadata if isinstance(error,CommandFailure) else {}
     out=closed_duplex_failure(metadata)
@@ -491,6 +505,7 @@ def sanitized_child_receipts(buffers):
         except Exception:continue
         if type(value) is not dict or type(value.get('phase')) is not str or type(value.get('status')) is not str or value['phase'] not in phases or value['status'] not in ('not_verified','cleanup_failed'):continue
         row={'phase':value['phase'],'status':value['status']}
+        row.update(closed_historical_clock(value))
         if type(value.get('checkpoint')) is str and value['checkpoint'] in checkpoints:row['checkpoint']=value['checkpoint']
         if type(value.get('category')) is str and value['category'] in categories:row['category']=value['category']
         if type(value.get('service')) is str and value['service'] in (*DIAGNOSTIC_SERVICES,'NONE'):row['service']=value['service']
@@ -871,7 +886,11 @@ class Runner:
             require(time.monotonic()<deadline and messages.empty() and not invalid.is_set() and not any(thread.is_alive() for thread in threads))
             completed=True
         except BaseException as error:
-            original_failure=error;raise
+            original_failure=error
+            if hasattr(self,'historical_started'):
+                # Clock capture is local only; never delay prompt child termination.
+                self.historical_failure_clock=self.historical_failure_clock_facts()
+            raise
         finally:
             # Each cleanup step is independent: broken stdin must never skip
             # receiver joins or destruction of the admitted private tools context.
@@ -886,6 +905,12 @@ class Runner:
                 try:thread.join(timeout=2)
                 except Exception:cleanup_failed=True
             if not completed or cleanup_failed:
+                if hasattr(self,'historical_started'):
+                    try:self.capture_historical_failure('before_runtime_teardown')
+                    except Exception:
+                        self.historical_failure_facts=dict(getattr(self,'historical_failure_clock',{}),
+                            failure_snapshot_timing='before_runtime_teardown',
+                            dependency_states={name:{'state':'unavailable'} for name in SSO_DEPENDENCIES})
                 try:self.stop_duplex_tools(tools_id)
                 except Exception:tools_failed=True
             if isinstance(original_failure,CommandFailure):
@@ -943,6 +968,27 @@ class Runner:
             if type(state.get('oom')) is bool:out['container_oom_killed']=state['oom']
             return out
         except Exception:return {'container_state':'unavailable'}
+
+    def historical_failure_clock_facts(self):
+        facts={'historical_phase_clock_status':'unavailable'}
+        try:
+            now=time.monotonic();started=self.historical_started
+            require(type(started) in (int,float) and math.isfinite(started) and math.isfinite(now) and now>=started)
+            end=started+1200
+            facts.update(historical_phase_clock_status='known',
+                historical_phase_elapsed_seconds=min(1500,max(0,int(now-started))),
+                historical_phase_remaining_seconds=min(1500,max(0,int(end-now))),historical_phase_expired=now>=end)
+        except Exception:pass
+        return facts
+
+    def capture_historical_failure(self,timing):
+        if getattr(self,'historical_failure_facts',None) is not None:return self.historical_failure_facts
+        clock=getattr(self,'historical_failure_clock',None)
+        facts=dict(clock if clock is not None else self.historical_failure_clock_facts(),failure_snapshot_timing=timing)
+        try:facts.update(self.runtime_failure_dependencies())
+        except Exception:facts['dependency_states']={name:{'state':'unavailable'} for name in SSO_DEPENDENCIES}
+        self.historical_failure_facts=facts
+        return facts
 
     def runtime_failure_dependencies(self):
         """Failure-only fixed dependency snapshot and marker-only provider tail.
@@ -1530,7 +1576,8 @@ def main():
         receipt={'phase':phase,'status':'not_verified','whole_issue_complete':False}
         receipt.update(closed_runtime_failure(error,getattr(runner,'current_operation',None)))
         if runner is not None:receipt.update(runner.runtime_failure_state(error))
-        if runner is not None:receipt.update(runner.runtime_failure_dependencies())
+        if runner is not None:
+            receipt.update(runner.capture_historical_failure('before_runtime_teardown') if args.historical else runner.runtime_failure_dependencies())
         receipt['checkpoint'] = runner.phase if runner is not None else 'custody'
         receipts.append(receipt)
     finally:

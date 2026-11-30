@@ -10,6 +10,54 @@ ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('migration_runner',ROOT/'sso-service/provider/rpc-acceptance/run-acceptance.py')
 R=importlib.util.module_from_spec(spec);spec.loader.exec_module(R)
 class DuplexTests(unittest.TestCase):
+ def test_historical_slow_snapshot_runs_after_child_kill_but_before_tools_stop(self):
+  import subprocess
+  actual_popen=subprocess.Popen;processes=[];events=[]
+  def create(*args,**kwargs):
+   process=actual_popen(*args,**kwargs);processes.append(process);return process
+  runner=self.runner();runner.historical_started=time.monotonic()-5
+  def snapshot():
+   self.assertIsNotNone(processes[0].poll());events.append('snapshot');time.sleep(.02)
+   return {'dependency_states':{'production-controller':{'state':'running'}}}
+  runner.runtime_failure_dependencies=Mock(side_effect=snapshot)
+  with patch.object(self,'runner',return_value=runner),patch.object(R.subprocess,'Popen',side_effect=create),self.assertRaises(R.CommandFailure) as caught:
+   self.run_child("import time;print('FAIL 57 2 0 502');time.sleep(60)",[],3,cleanup_error=lambda *args:events.append('cleanup'))
+  self.assertEqual(events,['snapshot','cleanup']);self.assertEqual(caught.exception.metadata['child_http_status'],502)
+  self.assertTrue(caught.exception.metadata['child_forced_termination'])
+ def test_historical_snapshot_hook_exception_never_masks_original_failure(self):
+  runner=self.runner();runner.historical_started=time.monotonic()-5
+  runner.capture_historical_failure=Mock(side_effect=RuntimeError('PRIVATE_CANARY'))
+  with patch.object(self,'runner',return_value=runner),self.assertRaises(R.CommandFailure) as caught:
+   self.run_child("print('FAIL 57 2 0 502');sys.exit(7)",[],3)
+  self.assertEqual(caught.exception.metadata['exit_code'],7);self.assertEqual(caught.exception.metadata['child_http_status'],502)
+  self.assertEqual(runner.historical_failure_facts['dependency_states']['production-controller'],{'state':'unavailable'})
+  self.assertNotIn('PRIVATE',repr(runner.historical_failure_facts));self.cleanup.assert_called_once()
+
+ def test_historical_failure_snapshots_before_tools_cleanup_and_reuses_original_facts(self):
+  events=[];runner=self.runner();runner.historical_started=time.monotonic()-12
+  runner.runtime_failure_dependencies=Mock(side_effect=lambda:(events.append('snapshot') or {'dependency_states':{'production-controller':{'state':'running','exit_code':0,'oom_killed':False}}}))
+  with patch.object(self,'runner',return_value=runner),self.assertRaises(R.CommandFailure):
+   self.run_child("print('FAIL 57 2 0 502');sys.exit(1)",[],3,cleanup_error=lambda *args:events.append('cleanup'))
+  self.cleanup.assert_called_once();self.assertEqual(events,['snapshot','cleanup'])
+  cached=runner.capture_historical_failure('before_runtime_teardown')
+  self.assertEqual(cached['failure_snapshot_timing'],'before_runtime_teardown')
+  self.assertEqual(cached['dependency_states']['production-controller']['state'],'running')
+  self.assertFalse(cached['historical_phase_expired']);self.assertEqual(runner.runtime_failure_dependencies.call_count,1)
+ def test_historical_clock_is_bounded_and_unknown_read_does_not_replace_failure(self):
+  runner=self.runner();runner.historical_started=100
+  runner.runtime_failure_dependencies=Mock(side_effect=OSError('PRIVATE_CANARY'))
+  with patch.object(R.time,'monotonic',return_value=1701):facts=runner.capture_historical_failure('before_runtime_teardown')
+  self.assertEqual(facts['historical_phase_elapsed_seconds'],1500);self.assertEqual(facts['historical_phase_remaining_seconds'],0)
+  self.assertTrue(facts['historical_phase_expired']);self.assertEqual(facts['dependency_states']['production-controller'],{'state':'unavailable'})
+  self.assertNotIn('PRIVATE',repr(facts))
+  import json
+  row=dict(facts,phase='historical_login_notice',status='not_verified',private='PRIVATE_CANARY')
+  safe=R.sanitized_child_receipts([json.dumps(row).encode()+b'\n',b''])[0]
+  self.assertTrue(safe['historical_phase_expired']);self.assertEqual(safe['historical_phase_elapsed_seconds'],1500)
+  self.assertEqual(safe['dependency_states']['production-controller'],{'state':'unavailable'})
+  self.assertNotIn('PRIVATE',repr(safe))
+  self.assertEqual(R.closed_historical_clock({'historical_phase_elapsed_seconds':True,'historical_phase_remaining_seconds':1501,'historical_phase_expired':'private'}),{})
+
  def test_real_historical_main_failure_is_reported_without_parent_protocol_kill(self):
   directory=ROOT/'sso-service/provider/rpc-acceptance'
   script="import importlib.util,time;from unittest.mock import patch;from pathlib import Path;root=Path("+repr(str(directory))+");\n"
