@@ -476,12 +476,12 @@ def manual_guard(source):
 
 INJECT_OPERATIONS={'payload_validate','source_read','target_admission','tar_import','builtin_import','start_waiting_services'}
 INJECT_ITEMS={'configuration','ready','provisioner','production_core','concurrency','runtime_cases','migration_prefinal','migration_complete','migration_witness','login_notice_witness','provider_email_witness','historical_runtime','historical_witness','historical_smtp'}
-STDERR_CATEGORIES={'permission_denied','readonly_filesystem','executable_missing','container_not_running','container_missing','invalid_archive','unclassified'}
+STDERR_CATEGORIES={'permission_denied','readonly_filesystem','executable_missing','container_not_running','container_missing','invalid_archive','packaged_socket_name_resolution','packaged_socket_timeout','packaged_socket_other','packaged_socket_deadline','unclassified'}
 
 
 def command_stderr_category(buffers):
     text=bytes(buffers[1]).lower()
-    patterns=(('permission_denied',(b'permission denied',b'operation not permitted')),
+    patterns=(('packaged_socket_name_resolution',(b'armoney_packaged_socket=name_resolution',)),('packaged_socket_timeout',(b'armoney_packaged_socket=timeout',)),('packaged_socket_other',(b'armoney_packaged_socket=other',)),('packaged_socket_deadline',(b'armoney_packaged_socket=deadline',)),('permission_denied',(b'permission denied',b'operation not permitted')),
         ('readonly_filesystem',(b'read-only file system',b'rootfs is marked read-only')),
         ('executable_missing',(b'executable file not found',b'tar: not found',b'command not found')),
         ('container_not_running',(b'is not running',)),('container_missing',(b'no such container',)),
@@ -574,12 +574,14 @@ def closed_historical_clock(value):
     return out
 
 
-PACKAGED_SUBSTEPS=frozenset(('DATABASES','BASELINE_STOP','BASELINE_REMOVE','TOOLS_START','TOOLS_FILES','TOOLS_INJECT','PEER_STOP','PEER_REMOVE','PEER_START','PEER_INJECT','PEER_RELEASE','PEER_READY','SSO_STOP','SSO_REMOVE','SSO_START','SSO_INJECT','SSO_RELEASE','SSO_READY'))
+PACKAGED_SUBSTEPS=frozenset(('DATABASES','BASELINE_STOP','BASELINE_REMOVE','TOOLS_START','TOOLS_FILES','TOOLS_INJECT','PEER_STOP','PEER_REMOVE','PEER_START','PEER_INJECT','PEER_RELEASE','PEER_READY','SSO_STOP','SSO_REMOVE','SSO_START','SSO_INJECT','SSO_RELEASE','SSO_READY','CLOSED_STOP','CLOSED_STATE','CLOSED_SOCKET','PACKAGED_STOP','PACKAGED_REMOVE','PACKAGED_ABSENCE','FINAL_IMAGE','RECEIPT_BUDGET'))
 def closed_packaged_failure(value):
     if type(value) is not dict:return {}
     out={}
     if type(value.get('packaged_substep')) is str and value['packaged_substep'] in PACKAGED_SUBSTEPS:out['packaged_substep']=value['packaged_substep']
-    if value.get('packaged_snapshot_timing')=='before_adapter_close':out['packaged_snapshot_timing']='before_adapter_close'
+    if value.get('packaged_snapshot_timing') in ('before_adapter_close','during_adapter_close_failure','after_adapter_close_failure'):out['packaged_snapshot_timing']=value['packaged_snapshot_timing']
+    if value.get('packaged_close_failed') is True:out['packaged_close_failed']=True
+    if type(value.get('packaged_close_substep')) is str and value['packaged_close_substep'] in PACKAGED_SUBSTEPS:out['packaged_close_substep']=value['packaged_close_substep']
     states=closed_dependency_states(value.get('packaged_states'),PACKAGED_SERVICES)
     if states:out['packaged_states']=states
     return out
@@ -741,6 +743,20 @@ def need(value):
  if not value:raise ValueError('packaged_hook_rejected')
 def load(name,file):
  s=importlib.util.spec_from_file_location(name,'/run/armoney-rpc/'+file);m=importlib.util.module_from_spec(s);s.loader.exec_module(m);return m
+def closed_socket(deadline):
+ remaining=deadline-time.monotonic()
+ if remaining<=0:
+  sys.stderr.write('ARMONEY_PACKAGED_SOCKET=DEADLINE\n');raise ValueError('packaged_hook_rejected')
+ s=socket.socket();s.settimeout(min(1,remaining))
+ try:return s.connect_ex(('sso-service',9090))==0
+ except socket.gaierror:
+  sys.stderr.write('ARMONEY_PACKAGED_SOCKET=NAME_RESOLUTION\n');raise
+ except socket.timeout:
+  sys.stderr.write('ARMONEY_PACKAGED_SOCKET=TIMEOUT\n');raise
+ except OSError:
+  sys.stderr.write('ARMONEY_PACKAGED_SOCKET=OTHER\n');raise
+ finally:s.close()
+
 def delete_victim(operation,binding,token,deadline):
  need(operation in ('remove_session','remove_user') and type(binding) is dict and set(binding)=={'iss','sub','sid'})
  need(binding['iss']=='https://fixture.local:8443/sso/realms/armoney')
@@ -778,10 +794,7 @@ try:
  wire=C.Wire(target);wire.deadline=deadline;wire.control_pacer=C.ControlPacer(deadline)
  def bounded():need(time.monotonic()<deadline)
  if op=='socket':
-  s=socket.socket();s.settimeout(min(1,deadline-time.monotonic()))
-  try:listening=s.connect_ex(('sso-service',9090))==0
-  finally:s.close()
-  result={'listening':listening}
+  result={'listening':closed_socket(deadline)}
  elif op=='ready':
   result={'ready':fixed_ready(deadline)}
  elif op in ('arm','observe','positive','health','peer_ready'):
@@ -1497,13 +1510,21 @@ class Runner:
                 raise
             finally:
                 try:adapter.close()
-                except Exception:
-                    if original_failure is None:raise
+                except Exception as close_error:
+                    if original_failure is not None:
+                        original_failure.packaged_failure_facts.update(packaged_close_failed=True,packaged_close_substep=getattr(adapter,'substep','CLOSED_STOP'))
+                    else:
+                        close_error.packaged_failure_facts=adapter.safe_failure_facts('during_adapter_close_failure')
+                        raise
             phase='sso_packaged_'+name
-            require(cases==PACKAGED_CASES[phase])
-            image_ids={role:self.call(['docker','image','inspect','--format','{{.Id}}',self.data['images'][role]]).decode('ascii').strip() for role in self.data['built_sources']}
-            require(all(image_ids[role]==self.data['images'][role] for role in image_ids))
-            adapter.budget(.001)
+            try:
+                require(cases==PACKAGED_CASES[phase])
+                adapter.substep='FINAL_IMAGE'
+                image_ids={role:self.call(['docker','image','inspect','--format','{{.Id}}',self.data['images'][role]]).decode('ascii').strip() for role in self.data['built_sources']}
+                require(all(image_ids[role]==self.data['images'][role] for role in image_ids))
+                adapter.substep='RECEIPT_BUDGET';adapter.budget(.001)
+            except Exception as error:
+                error.packaged_failure_facts=adapter.safe_failure_facts('after_adapter_close_failure');raise
             yield {'phase':phase,'status':'scoped_passed','execution_kind':self.execution_kind,'github_ci_green':False,
                 'source_revision':self.data['source_revision'],'source_archive_sha256':self.data['source_archive_sha256'],
                 'cases':list(cases),'image_ids':image_ids,'phase_cleanup_complete':True,'whole_issue_complete':False}
@@ -1552,10 +1573,14 @@ class PackagedAdapter:
         require(len(raw)<=16384)
         return json.loads(raw)
 
-    def failure_facts(self):
-        facts={'packaged_substep':getattr(self,'substep','DATABASES'),'packaged_snapshot_timing':'before_adapter_close'}
+    def safe_failure_facts(self,timing):
+        try:return self.failure_facts(timing)
+        except Exception:return {'packaged_substep':getattr(self,'substep','DATABASES'),'packaged_snapshot_timing':timing,'packaged_states':{role:{'state':'unavailable'} for role in PACKAGED_SERVICES}}
+
+    def failure_facts(self,timing='before_adapter_close'):
+        facts={'packaged_substep':getattr(self,'substep','DATABASES'),'packaged_snapshot_timing':timing}
         states={role:{'state':'unavailable'} for role in PACKAGED_SERVICES}
-        end=min(self.deadline,time.monotonic()+15)
+        end=min(getattr(self,'close_deadline',self.deadline),time.monotonic()+15)
         for role in PACKAGED_SERVICES:
             try:
                 require(time.monotonic()<end)
@@ -1643,7 +1668,9 @@ class PackagedAdapter:
 
     def stopped(self,timeout):
         require(self.stopped_id is not None and self.runner.cid('sso-service')==self.stopped_id)
+        self.substep='CLOSED_STATE'
         state=json.loads(self.runner.call(['docker','inspect','--format','{{json .State}}',self.stopped_id],timeout=timeout))
+        self.substep='CLOSED_SOCKET'
         socket=self.remote('socket',timeout,cleanup=True)
         require(type(socket) is dict and set(socket)=={'listening'} and type(socket['listening']) is bool)
         return {'process_exited':state.get('Running') is False and state.get('OOMKilled') is False
@@ -1738,19 +1765,26 @@ class PackagedAdapter:
         require(self.remote('remove_'+kind,timeout,self.binding)=={'removed':True})
 
     def close(self):
-        failure=None;end=time.monotonic()+30
+        failure=None;failed_step=None;end=time.monotonic()+30;self.close_deadline=end
         def cleanup_budget(cap):
             remaining=end-time.monotonic();require(remaining>0);return min(cap,remaining)
         try:
-            self.stop(cleanup_budget(20))
+            self.substep='CLOSED_STOP';self.stop(cleanup_budget(20))
             require(self.stopped(cleanup_budget(4))=={'process_exited':True,'rpc_closed':True})
-        except Exception as unavailable:failure=unavailable
-        finally:
-            self.mutate(['--profile','packaged','stop','--timeout','1',*PACKAGED_SERVICES],cleanup_budget(3))
-            self.mutate(['--profile','packaged','rm','-f',*PACKAGED_SERVICES],cleanup_budget(3))
-            require(not self.runner.call(self.runner.compose+['--profile','packaged','ps','-aq',*PACKAGED_SERVICES],timeout=cleanup_budget(2)).strip())
+        except Exception as unavailable:failure=unavailable;failed_step=self.substep
+        operations=(
+            ('PACKAGED_STOP',lambda:self.mutate(['--profile','packaged','stop','--timeout','1',*PACKAGED_SERVICES],cleanup_budget(3))),
+            ('PACKAGED_REMOVE',lambda:self.mutate(['--profile','packaged','rm','-f',*PACKAGED_SERVICES],cleanup_budget(3))),
+            ('PACKAGED_ABSENCE',lambda:require(not self.runner.call(self.runner.compose+['--profile','packaged','ps','-aq',*PACKAGED_SERVICES],timeout=cleanup_budget(2)).strip())))
+        for step,operation in operations:
+            self.substep=step
+            try:operation()
+            except Exception as unavailable:
+                if failure is None:failure=unavailable;failed_step=step
+        if failure is not None:
+            self.substep=failed_step;raise failure
         cleanup_budget(.001)
-        if failure is not None:raise failure
+
 
 
 def main():

@@ -115,6 +115,41 @@ class PackagedFailureFactsTests(unittest.TestCase):
             self.assertIs(original,caught.exception);self.assertEqual(['setup','snapshot','close'],events)
             safe=R.closed_runtime_failure(original)
             self.assertEqual(safe['packaged_substep'],'PEER_READY');self.assertNotIn('PRIVATE',repr(safe));self.assertEqual(7,safe['exit_code'])
+    def test_body_success_close_failure_is_captured_with_truthful_timing(self):
+        original=R.CommandFailure(7);events=[]
+        class Adapter:
+            substep='CLOSED_SOCKET'
+            def __init__(self,*args):pass
+            def setup(self):pass
+            def start(self,*args):pass
+            def budget(self,*args):return 1
+            def close(self):events.append('close');raise original
+            def safe_failure_facts(self,timing):events.append('snapshot');return {'packaged_substep':self.substep,'packaged_snapshot_timing':timing}
+        with patch.object(R,'PackagedAdapter',Adapter),patch.object(R,'verify_source'),self.assertRaises(R.CommandFailure) as caught:list(self.runner().execute_packaged())
+        self.assertIs(original,caught.exception);self.assertEqual(events,['close','snapshot'])
+        facts=R.closed_runtime_failure(original);self.assertEqual('CLOSED_SOCKET',facts['packaged_substep']);self.assertEqual('during_adapter_close_failure',facts['packaged_snapshot_timing'])
+    def test_close_preserves_first_socket_failure_and_attempts_all_teardown(self):
+        adapter=R.PackagedAdapter.__new__(R.PackagedAdapter);adapter.runner=Mock();adapter.runner.compose=['docker','compose'];adapter.runner.call.return_value=b''
+        adapter.stop=Mock();original=R.CommandFailure(7)
+        def stopped(*args):adapter.substep='CLOSED_SOCKET';raise original
+        adapter.stopped=stopped;adapter.mutate=Mock(side_effect=R.CommandFailure(8))
+        with self.assertRaises(R.CommandFailure) as caught:adapter.close()
+        self.assertIs(original,caught.exception);self.assertEqual('CLOSED_SOCKET',adapter.substep);self.assertEqual(2,adapter.mutate.call_count);adapter.runner.call.assert_called_once()
+    def test_socket_fixed_markers_preserve_failure_and_exclude_private_details(self):
+        import socket,sys,time
+        node=next(n for n in ast.parse(R.PACKAGED_REMOTE).body if isinstance(n,ast.FunctionDef) and n.name=='closed_socket')
+        scope={'socket':socket,'sys':sys,'time':time};exec(compile(ast.Module(body=[node],type_ignores=[]),'<closed_socket>','exec'),scope)
+        for error,label in ((socket.gaierror('PRIVATE_CANARY'),'name_resolution'),(socket.timeout('PRIVATE_CANARY'),'timeout'),(OSError('PRIVATE_CANARY'),'other')):
+            connection=Mock();connection.connect_ex.side_effect=error
+            with patch.object(socket,'socket',return_value=connection),contextlib.redirect_stderr(io.StringIO()) as stream:
+                with self.assertRaises(type(error)) as caught:scope['closed_socket'](time.monotonic()+2)
+            self.assertIs(error,caught.exception);self.assertNotIn('PRIVATE',stream.getvalue());connection.close.assert_called_once()
+            self.assertEqual('packaged_socket_'+label,R.command_stderr_category((b'',stream.getvalue().encode())))
+        with patch.object(socket,'socket') as create,contextlib.redirect_stderr(io.StringIO()) as stream:
+            with self.assertRaises(ValueError):scope['closed_socket'](time.monotonic()-1)
+            create.assert_not_called()
+        self.assertEqual('packaged_socket_deadline',R.command_stderr_category((b'',stream.getvalue().encode())))
+
     def test_actual_setup_latches_before_each_baseline_mutation(self):
         for failure_index,expected in ((1,'BASELINE_STOP'),(2,'BASELINE_REMOVE'),(3,'TOOLS_START')):
             runner=self.runner();runner.directory=Path('.')
