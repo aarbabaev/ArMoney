@@ -580,7 +580,8 @@ def closed_packaged_failure(value):
     out={}
     if type(value.get('packaged_substep')) is str and value['packaged_substep'] in PACKAGED_SUBSTEPS:out['packaged_substep']=value['packaged_substep']
     if value.get('packaged_snapshot_timing') in ('before_adapter_close','during_adapter_close_failure','after_adapter_close_failure'):out['packaged_snapshot_timing']=value['packaged_snapshot_timing']
-    if type(value.get('packaged_socket_result')) is str and value['packaged_socket_result'] in ('REFUSED','CONNECTED','TIMEOUT','HOST_UNREACHABLE','NETWORK_UNREACHABLE','OTHER'):out['packaged_socket_result']=value['packaged_socket_result']
+    if type(value.get('packaged_socket_result')) is str and value['packaged_socket_result'] in ('REFUSED','CONNECTED','TIMEOUT','HOST_UNREACHABLE','NETWORK_UNREACHABLE','WOULD_BLOCK','OTHER'):out['packaged_socket_result']=value['packaged_socket_result']
+    if value.get('packaged_closure_proof')=='process_and_endpoint_removed':out['packaged_closure_proof']='process_and_endpoint_removed'
     if value.get('packaged_close_failed') is True:out['packaged_close_failed']=True
     if type(value.get('packaged_close_substep')) is str and value['packaged_close_substep'] in PACKAGED_SUBSTEPS:out['packaged_close_substep']=value['packaged_close_substep']
     states=closed_dependency_states(value.get('packaged_states'),PACKAGED_SERVICES)
@@ -746,7 +747,7 @@ def load(name,file):
  s=importlib.util.spec_from_file_location(name,'/run/armoney-rpc/'+file);m=importlib.util.module_from_spec(s);s.loader.exec_module(m);return m
 def stopped_socket_result(code):
  if type(code) is not int:return 'OTHER'
- return {0:'CONNECTED',errno.ECONNREFUSED:'REFUSED',errno.ETIMEDOUT:'TIMEOUT',errno.EHOSTUNREACH:'HOST_UNREACHABLE',errno.ENETUNREACH:'NETWORK_UNREACHABLE'}.get(code,'OTHER')
+ return {0:'CONNECTED',errno.ECONNREFUSED:'REFUSED',errno.ETIMEDOUT:'TIMEOUT',errno.EHOSTUNREACH:'HOST_UNREACHABLE',errno.ENETUNREACH:'NETWORK_UNREACHABLE',errno.EAGAIN:'WOULD_BLOCK'}.get(code,'OTHER')
 
 def stopped_socket(address,deadline):
  need(type(address) is str and str(ipaddress.IPv4Address(address))==address)
@@ -1221,6 +1222,7 @@ class Runner:
             payload=keycloak_payload(entries)
             self.injection_operation(service,'target_admission',item)
             identifier=self.cid(service)
+            if getattr(self,'phase',None)=='runtime':self.baseline_sso_identity=identifier
             self.injection_operation(service,'builtin_import',item)
             output=self.call(['docker','exec','-i','--user','1000:1000',identifier,'/bin/sh','-c',KEYCLOAK_IMPORT],payload=payload)
             require(output==b'')
@@ -1615,7 +1617,8 @@ class PackagedAdapter:
                 states.update(closed_dependency_states({role:{'state':state.get('Status'),'exit_code':state.get('ExitCode'),'oom_killed':state.get('OOMKilled')}},PACKAGED_SERVICES))
             except Exception:pass
         facts['packaged_states']=states
-        if getattr(self,'socket_result',None) in ('REFUSED','CONNECTED','TIMEOUT','HOST_UNREACHABLE','NETWORK_UNREACHABLE','OTHER'):facts['packaged_socket_result']=self.socket_result
+        if getattr(self,'socket_result',None) in ('REFUSED','CONNECTED','TIMEOUT','HOST_UNREACHABLE','NETWORK_UNREACHABLE','WOULD_BLOCK','OTHER'):facts['packaged_socket_result']=self.socket_result
+        if getattr(self,'closure_proof',None)=='process_and_endpoint_removed':facts['packaged_closure_proof']='process_and_endpoint_removed'
         return closed_packaged_failure(facts)
 
     def setup(self):
@@ -1720,13 +1723,23 @@ class PackagedAdapter:
         subnets=[ipaddress.ip_network(entry['Subnet'],strict=True) for entry in admitted.get('IPAM',{}).get('Config',[]) if type(entry) is dict and type(entry.get('Subnet')) is str and ':' not in entry['Subnet']]
         require(len(subnets)==1 and ipaddress.IPv4Address(address) in subnets[0])
         own=admitted.get('Containers',{}).get(identifier);require(type(own) is dict and str(ipaddress.IPv4Interface(own.get('IPv4Address','')).ip)==address)
+        profiles=getattr(self.runner,'closure_profiles',{})
+        profile=profiles.get(identifier)
+        if profile is None:
+            require(self.mode is None and self.runner.phase=='packaged_setup' and getattr(self.runner,'baseline_sso_identity',None)==identifier and set(RUNTIME_CASES)<=set(self.runner.cases))
+            profile={'listener_expected':True,'listener_positive':True} # Actual completed baseline typed-listener case.
+        require(type(profile) is dict and set(profile)=={'listener_expected','listener_positive'} and all(type(value) is bool for value in profile.values()))
+        require(profile['listener_positive']==profile['listener_expected'])
+        if self.mode is not None:require(self.mode.value[1]==profile['listener_expected'])
         from types import MappingProxyType
-        return MappingProxyType({'container':identifier,'image':row['Image'],'network':network,'network_name':network_name,'address':address,'subnet':str(subnets[0])})
+        return MappingProxyType({'container':identifier,'image':row['Image'],'network':network,'network_name':network_name,'address':address,'subnet':str(subnets[0]),'listener_expected':profile['listener_expected'],'listener_positive':profile['listener_positive']})
 
     def stopped_closure_binding(self,identifier,end):
         import ipaddress
         cache=getattr(self.runner,'closure_bindings',{});require(identifier in cache)
         binding=cache[identifier];require(binding['container']==identifier and binding['image']==self.runner.data['images']['SSO'])
+        require(type(binding.get('listener_expected')) is bool and type(binding.get('listener_positive')) is bool and binding['listener_expected']==binding['listener_positive'])
+        if self.mode is not None:require(self.mode.value[1]==binding['listener_expected'])
         row=self.closure_actor(identifier,end);state=row.get('State',{})
         require(state.get('Running') is False and type(state.get('Pid')) is int and state['Pid']==0 and state.get('OOMKilled') is False and type(state.get('ExitCode')) is int and state['ExitCode'] in (0,143))
         actor_networks=row.get('NetworkSettings',{}).get('Networks',{});require(type(actor_networks) is dict and set(actor_networks)=={binding['network_name']})
@@ -1742,7 +1755,7 @@ class PackagedAdapter:
         return binding
 
     def stop(self,timeout):
-        self.socket_result=None
+        self.socket_result=None;self.closure_proof=None
         end=time.monotonic()+timeout;self.stop_deadline=end
         identifier=self.runner.cid('sso-service',deadline=end)
         row=self.closure_actor(identifier,end)
@@ -1756,12 +1769,13 @@ class PackagedAdapter:
         self.mutate(['stop','--timeout',str(max(1,min(20,int(remaining)-1))),'sso-service'],remaining)
 
     def stopped(self,timeout):
-        self.socket_result=None
+        self.socket_result=None;self.closure_proof=None
         require(hasattr(self,'stop_deadline'))
         end=min(self.stop_deadline,time.monotonic()+timeout)
         require(self.stopped_id is not None and self.runner.cid('sso-service',deadline=end)==self.stopped_id)
         self.substep='CLOSED_STATE'
         binding=self.stopped_closure_binding(self.stopped_id,end)
+        self.closure_proof='process_and_endpoint_removed'
         self.substep='REMOTE_ADMISSION';self.socket_result=None
         remaining=end-time.monotonic();require(remaining>0)
         try:result=self.remote('stopped_socket',remaining,cleanup=True,closure_ip=binding['address'],closure_deadline=end)
@@ -1771,9 +1785,11 @@ class PackagedAdapter:
             elif category in ('packaged_socket_name_resolution','packaged_socket_other'):self.socket_result='OTHER'
             raise
         self.substep='SOCKET_RESULT'
-        require(type(result) is dict and set(result)=={'result'} and type(result['result']) is str and result['result'] in ('REFUSED','CONNECTED','TIMEOUT','HOST_UNREACHABLE','NETWORK_UNREACHABLE','OTHER'))
+        require(type(result) is dict and set(result)=={'result'} and type(result['result']) is str and result['result'] in ('REFUSED','CONNECTED','TIMEOUT','HOST_UNREACHABLE','NETWORK_UNREACHABLE','WOULD_BLOCK','OTHER'))
         self.socket_result=result['result']
-        require(self.socket_result=='REFUSED')
+        # Endpoint withdrawal may produce ARP timeout/would-block instead of a TCP reset.
+        # Physical actor/endpoint removal above is the proof; a connection vetoes it.
+        require(self.socket_result in ('REFUSED','TIMEOUT','HOST_UNREACHABLE','NETWORK_UNREACHABLE','WOULD_BLOCK'))
         return {'process_exited':True,'rpc_closed':True}
 
     def start(self,mode,timeout):
@@ -1803,6 +1819,9 @@ class PackagedAdapter:
                     require(self.remote('health',min(9,end-time.monotonic()))=={'serving':True});break
                 except CommandFailure:pass
             time.sleep(min(.1,max(0,end-time.monotonic())))
+        identifier=self.runner.cid('sso-service',deadline=end)
+        if not hasattr(self.runner,'closure_profiles'):self.runner.closure_profiles={}
+        self.runner.closure_profiles[identifier]={'listener_expected':mode.value[1],'listener_positive':mode.value[1]}
 
     def observe(self,timeout):
         running=self.runner.call(['docker','inspect','--format','{{.State.Running}}',self.runner.cid('sso-service')],timeout=self.budget(timeout)).strip()

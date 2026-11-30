@@ -202,11 +202,15 @@ canonical session/user IDs after checking the actual provider session. The
 fresh-realm provisioner's transport retains its narrower method policy. Fixed
 internal paths, existing admin authorization and absence readbacks remain
 mandatory; this helper is not a persistent-realm administration interface.
-Shutdown checks retain the IPv4 of the live, exactly admitted SSO actor in RAM.
-After verifying that same actor exited and its owned network did not reassign
-the address, the fixture probes only that address on port 9090. Only connection
-refusal proves closure; DNS loss, timeouts and other errors cannot pass. Live
-observations and the original shared stop deadline remain unchanged.
+Shutdown proves `process_and_endpoint_removed`: the same previously live,
+exactly admitted provider has PID zero, an allowed exit status, and no remaining
+or reassigned private endpoint. Its saved IPv4 stays in RAM. One numeric TCP
+probe is supplemental: a successful connection vetoes closure; a TCP reset is
+not required after Docker withdraws the endpoint. `WOULD_BLOCK` records EAGAIN
+without calling it a timeout. Unknown inspection, control or socket results fail
+closed. Listener-enabled startup retains real positive listener/health checks;
+client-only startup keeps its distinct live-process/no-listener check. Repeated
+stops reuse only the exact prior admission and original stop deadline.
 
 `-Mode Historical` is a separate disposable proof for historical login notices.
 It requires ten explicit outcomes, including real stock provider verification,
