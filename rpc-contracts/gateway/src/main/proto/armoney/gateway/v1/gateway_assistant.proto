@@ -1,0 +1,58 @@
+syntax = "proto3";
+package armoney.gateway.v1;
+option java_package = "com.arman.bank.rpc.gateway.v1";
+option java_multiple_files = true;
+option java_outer_classname = "GatewayAssistantContract";
+option csharp_namespace = "ArMoney.Gateway.Rpc.V1";
+
+// Purpose-only read capabilities. Metadata contains the dedicated service key
+// and turn-local opaque delegation; no requester, bearer or shared key is sent.
+service GatewayAssistantRpc {
+  rpc ListWallets(Empty) returns (WalletsReply);
+  rpc GetBalance(BalanceRequest) returns (BalanceReply);
+  rpc ReadPaymentHistory(Empty) returns (HistoryReply);
+}
+message Empty {}
+message BalanceRequest { optional string wallet_id = 1; }
+enum Currency { CURRENCY_UNSPECIFIED = 0; AED = 1; }
+enum WalletStatus { WALLET_STATUS_UNSPECIFIED = 0; ACTIVE = 1; CLOSED = 2; }
+enum ProvisioningStatus { PROVISIONING_STATUS_UNSPECIFIED = 0; PENDING = 1; READY = 2; }
+enum PaymentStatus { PAYMENT_STATUS_UNSPECIFIED = 0; PAYMENT_PENDING = 1; COMPLETED = 2; REJECTED = 3; }
+enum Direction { DIRECTION_UNSPECIFIED = 0; INCOMING = 1; OUTGOING = 2; }
+enum RejectionCode {
+  REJECTION_CODE_UNSPECIFIED = 0;
+  INVALID_REQUEST = 1;
+  INVALID_DELEGATION = 2;
+  NOT_FOUND = 3;
+  CONFLICT = 4;
+  CAPACITY = 5;
+  UNAVAILABLE = 6;
+}
+message Rejection { optional RejectionCode code = 1; }
+message Wallet {
+  optional string id = 1;
+  optional Currency currency = 2;
+  optional WalletStatus status = 3;
+  optional ProvisioningStatus provisioning_status = 4;
+}
+message Wallets { repeated Wallet wallets = 1; } // At most ten; no owner/account identifiers.
+message Balance {
+  optional string wallet_id = 1;
+  optional Currency currency = 2;
+  optional int64 balance_minor = 3; // Nonnegative integer AED fils.
+}
+message Payment {
+  optional string id = 1;
+  optional string created_at = 2;
+  optional Currency currency = 3;
+  optional int64 amount_minor = 4; // Positive integer AED fils.
+  optional Direction direction = 5;
+  optional PaymentStatus status = 6;
+}
+message History {
+  repeated Payment payments = 1; // Fixed latest fifty, descending creation time/ID.
+  optional string next_cursor = 2; // Absent is existing JSON null; no cursor input method.
+}
+message WalletsReply { oneof result { Wallets wallets = 1; Rejection rejection = 2; } }
+message BalanceReply { oneof result { Balance balance = 1; Rejection rejection = 2; } }
+message HistoryReply { oneof result { History history = 1; Rejection rejection = 2; } }

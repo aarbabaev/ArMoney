@@ -1,0 +1,61 @@
+syntax = "proto3";
+package armoney.sso.v1;
+option java_package = "com.arman.bank.rpc.sso.v1";
+option java_multiple_files = true;
+option java_outer_classname = "SsoContract";
+// Facts confer no banking eligibility or receipt authority. Purpose credentials are metadata.
+service SsoObservationsRpc {
+ rpc ObserveEnrollment(EnrollmentBinding) returns (EnrollmentFacts);
+ rpc ObserveCodeSession(SessionBinding) returns (CodeSessionFacts);
+ rpc ObserveMigrationReadiness(MigrationRequest) returns (MigrationFacts);
+}
+message EnrollmentBinding {
+ optional string issuer = 1;
+ optional string subject = 2;
+ optional string client_id = 3;
+ optional string provider_root_session_id = 4;
+ optional string provider_tab_id = 5;
+ optional string authentication_session_id = 6;
+}
+message SessionBinding {
+ optional string issuer = 1;
+ optional string subject = 2;
+ optional string client_id = 3;
+ optional string user_session_id = 4;
+}
+// Missing discriminator is invalid; null_value must be true for explicit null.
+message NullableText { oneof value { string text = 1; bool null_value = 2; } }
+enum MigrationPurpose { MIGRATION_PURPOSE_UNSPECIFIED = 0; MIGRATION_ACCOUNT = 1; MIGRATION_MANAGED = 2; }
+message EnrollmentFacts {
+ EnrollmentBinding binding = 1;
+ optional string username = 2;
+ optional string email = 3;
+ optional string phone_number = 4;
+ optional bool enabled = 5;
+ optional bool authentication_session_active = 6;
+ optional string authentication_session_expires_at = 7;
+}
+message CodeSessionFacts {
+ SessionBinding binding = 1;
+ optional string username = 2;
+ NullableText email = 3;
+ NullableText phone_number = 4;
+ optional bool enabled = 5;
+ optional bool user_session_active = 6;
+ optional bool client_session_active = 7;
+ optional string observed_at = 8;
+ optional string valid_until = 9;
+}
+message MigrationRequest {
+ optional int32 protocol_version = 1;
+ optional MigrationPurpose purpose = 2;
+ optional string original_redirect_uri = 3;
+ SessionBinding binding = 4;
+}
+message MigrationFacts {
+ optional int32 protocol_version = 1;
+ optional MigrationPurpose purpose = 2;
+ optional string original_redirect_uri = 3;
+ CodeSessionFacts facts = 4;
+ optional bool provider_email_verified = 5;
+}

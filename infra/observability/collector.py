@@ -15,7 +15,9 @@ import urllib.request
 SERVICES = frozenset(('auth-service', 'user-service', 'wallet-service', 'payment-service', 'ledger-service', 'app-gateway'))
 METRICS = frozenset(('armoney_ready', 'armoney_recovery_backlog', 'armoney_replica_lag_seconds',
                      'armoney_outbox_backlog', 'armoney_recovery_failures_total', 'armoney_outbox_failures_total',
-                     'armoney_recovery_oldest_pending_age_seconds', 'armoney_outbox_oldest_pending_age_seconds'))
+                     'armoney_recovery_oldest_pending_age_seconds', 'armoney_outbox_oldest_pending_age_seconds',
+                     'armoney_history_cache_reads_total', 'armoney_history_cache_hits_total', 'armoney_history_cache_misses_total',
+                     'armoney_history_cache_fallbacks_total', 'armoney_history_cache_corruptions_total'))
 MAX_LONG = 9223372036854775807
 
 

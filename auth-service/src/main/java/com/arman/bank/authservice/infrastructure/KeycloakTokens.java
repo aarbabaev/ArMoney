@@ -74,7 +74,8 @@ public final class KeycloakTokens implements SsoTokens, AutoCloseable {
                 (body.has("nbf") && (!body.path("nbf").isIntegralNumber() || !body.path("nbf").canConvertToLong() || body.path("nbf").longValue() > clock.instant().getEpochSecond())))
                 throw new AuthFailure(UNAUTHORIZED);
             Instant capturedNow=clock.instant();
-            var context=new TokenContext(Metadata.present(issuingClient),sessionId(body),issuedAt(body,expiry.longValue(),capturedNow),expiryView(expiry),proofMetadata(body));
+            var context=new TokenContext(Metadata.present(issuingClient),sessionId(body),issuedAt(body,expiry.longValue(),capturedNow),expiryView(expiry),proofMetadata(body),tokenId(body),
+                new HistoricalTokenTimes(historicalIssuedAt(body,expiry.longValue()),expiryView(expiry)));
             var phone = body.path("phone_number");
             if (!phone.isMissingNode() && !phone.isNull() && !phone.isTextual()) throw new AuthFailure(UNAUTHORIZED);
             // Auth persistence applies required/immutable phone rules using the existing mapping.
@@ -97,6 +98,13 @@ public final class KeycloakTokens implements SsoTokens, AutoCloseable {
             return Metadata.malformed(Malformation.INVALID_VALUE);
         return Metadata.present(id);
     }
+    private static Metadata<String> tokenId(JsonNode body){
+        var value=body.get("jti");if(value==null)return Metadata.absent();
+        if(value.isNull())return Metadata.malformed(Malformation.NULL_VALUE);
+        if(!value.isTextual())return Metadata.malformed(Malformation.WRONG_TYPE);
+        try{com.arman.bank.authservice.application.HistoricalNoticeCandidate.text(value.textValue(),255);return Metadata.present(value.textValue());}
+        catch(RuntimeException invalid){return Metadata.malformed(Malformation.INVALID_VALUE);}
+    }
     private static Metadata<Instant> issuedAt(JsonNode body,long expiry,Instant capturedNow){
         var value=body.get("iat");
         if(value==null)return Metadata.absent();
@@ -111,6 +119,14 @@ public final class KeycloakTokens implements SsoTokens, AutoCloseable {
     private static Metadata<Instant> expiryView(JsonNode value){
         try{return Metadata.present(Instant.ofEpochSecond(value.longValue()));}
         catch(DateTimeException invalid){return Metadata.malformed(Malformation.OUT_OF_RANGE);}
+    }
+    private static Metadata<Instant> historicalIssuedAt(JsonNode body,long expiry){
+        var value=body.get("iat");if(value==null)return Metadata.absent();
+        if(value.isNull())return Metadata.malformed(Malformation.NULL_VALUE);
+        if(!value.isIntegralNumber())return Metadata.malformed(Malformation.WRONG_TYPE);
+        if(!value.canConvertToLong())return Metadata.malformed(Malformation.OUT_OF_RANGE);
+        long seconds=value.longValue();if(seconds<0||seconds>=expiry)return Metadata.malformed(Malformation.OUT_OF_RANGE);
+        try{return Metadata.present(Instant.ofEpochSecond(seconds));}catch(DateTimeException invalid){return Metadata.malformed(Malformation.OUT_OF_RANGE);}
     }
     private static Metadata<ProofClaims> proofMetadata(JsonNode body){
         var kind=body.get("armoney_login_kind");var notice=body.get("armoney_login_notice_eligible");var event=body.get("armoney_login_event_id");

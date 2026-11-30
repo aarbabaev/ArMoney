@@ -51,7 +51,13 @@ Event uniqueness is by issuer/event independently of token rotation. Persist
 original key IDs and retain keys and replay tombstones while referenced. Bounded
 capacity or unresolved recovery denies allocation; cleanup cannot restore replay
 eligibility. Lost responses or uncertain commit acknowledgements return no token
-and require a genuinely new authorization event.
+and require a genuinely new authorization event. A concurrent exchange that finds an
+admitted operation before its outcome is durable returns `503` without an access
+token; it does not wait across remote observation or take over the original
+operation. Once the event is consumed, a replay returns generic `401`. An orphaned
+operation after observer failure or an uncertain outcome remains `503`; the same
+event cannot allocate a replacement session. A genuinely new confirmed interactive
+event may proceed under the unchanged admission and freshness budgets.
 
 Every managed-session validation checks current local versions/epoch/ACK and fresh
 authenticated provider facts. No positive authorization cache is introduced.

@@ -6,6 +6,21 @@ import spock.lang.Specification
 
 /** Pure startup checks only: never constructs Database, HTTP clients, listeners or workers. */
 class ProductionProviderAcceptanceMainSpec extends Specification {
+    def 'historical original wallclock phase is finite reused on restart and never a fresh 1200 second lease'(){
+        given:long started=1795910400000L
+        def env=[AUTH_PRODUCTION_ACCEPTANCE_HISTORICAL_PHASE_STARTED_EPOCH_MS:started.toString()]
+        expect:
+        ProductionProviderAcceptanceMain.historicalRemainingMillis(env,java.time.Clock.fixed(java.time.Instant.ofEpochMilli(started),java.time.ZoneOffset.UTC))==1200000L
+        ProductionProviderAcceptanceMain.historicalRemainingMillis(env,java.time.Clock.fixed(java.time.Instant.ofEpochMilli(started+300000L),java.time.ZoneOffset.UTC))==900000L
+        ProductionProviderAcceptanceMain.historicalRemainingMillis(env,java.time.Clock.fixed(java.time.Instant.ofEpochMilli(started+1199999L),java.time.ZoneOffset.UTC))==1L
+    }
+    def 'historical lifecycle rejects missing malformed future and expired original phase'(){
+        given:long now=1795910400000L
+        def env = value == null ? [:] : [AUTH_PRODUCTION_ACCEPTANCE_HISTORICAL_PHASE_STARTED_EPOCH_MS:value]
+        when:ProductionProviderAcceptanceMain.historicalRemainingMillis(env,java.time.Clock.fixed(java.time.Instant.ofEpochMilli(now),java.time.ZoneOffset.UTC))
+        then:thrown(ProductionProviderAcceptanceController.Rejected)
+        where:value<<[null,'','0'*13,'not-a-timestamp','1795910400001','1795909200000','1795909199999','99999999999999']
+    }
     static final List<String> OWN=['AUTH_PRODUCTION_ACCEPTANCE_KEY','AUTH_PRODUCTION_ACCEPTANCE_ADMIN_SECRET']
     static final List<String> CSV=['SSO_LOGIN_PROOF_RETENTION_HMAC_PREVIOUS_KEYS','SSO_CODE_INTENT_DETAIL_ENCRYPTION_PREVIOUS_KEYS','AUTH_MANAGED_BANKING_PREVIOUS_KEYS']
     static final List<String> RINGS=['AUTH_MIGRATION_CUSTODY_ENCRYPTION_KEYS','AUTH_MIGRATION_DIGEST_KEYS','AUTH_MIGRATION_PROOF_KEYS',
@@ -105,4 +120,40 @@ class ProductionProviderAcceptanceMainSpec extends Specification {
         when:ProductionProviderAcceptanceMain.validate(env)
         then:noExceptionThrown();env==before
     }
+    static Map cohort(){[AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_ENABLED:'true',AUTH_PRODUCTION_ACCEPTANCE_USERNAME:'+971501234567',AUTH_PRODUCTION_ACCEPTANCE_EMAIL:'first@example.test',
+        AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_TARGETS:JsonOutput.toJson([[username:'+971501234567',email:'first@example.test'],[username:'+971521234567',email:'second@example.test']])]}
+    def 'native cohort is explicit exact immutable two targets and absent flag preserves default'(){
+        expect:ProductionProviderAcceptanceMain.nativeTargets([:]).empty
+        ProductionProviderAcceptanceMain.nativeTargets([AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_ENABLED:'false']).empty
+        when:def targets=ProductionProviderAcceptanceMain.nativeTargets(cohort())
+        then:targets.size()==2;targets[0].username()=='+971501234567';targets[1].email()=='second@example.test'
+        when:targets.clear()
+        then:thrown(UnsupportedOperationException)
+    }
+    def 'cohort rejects mixed mode off malformed overlapping or unbounded immutable declarations #damage'(){
+        given:def env=cohort();change.call(env)
+        when:ProductionProviderAcceptanceMain.nativeTargets(env)
+        then:thrown(ProductionProviderAcceptanceController.Rejected)
+        where:damage|change
+        'off targets'|{it.AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_ENABLED='false'}
+        'null flag'|{it.AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_ENABLED=null}
+        'bad flag'|{it.AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_ENABLED='TRUE'}
+        'missing declaration'|{it.remove('AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_TARGETS')}
+        'historical mode'|{it.AUTH_PRODUCTION_ACCEPTANCE_HISTORICAL_NOTICE_ENABLED='true'}
+        'migration mode'|{it.AUTH_PRODUCTION_ACCEPTANCE_MIGRATION_ENABLED='true'}
+        'first target mismatch'|{it.AUTH_PRODUCTION_ACCEPTANCE_USERNAME='+971531234567'}
+        'email target mismatch'|{it.AUTH_PRODUCTION_ACCEPTANCE_EMAIL='other@example.test'}
+        'empty cohort'|{it.AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_TARGETS='[]'}
+        'one target'|{it.AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_TARGETS=JsonOutput.toJson([[username:'+971501234567',email:'first@example.test']])}
+        'duplicate phone'|{it.AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_TARGETS=JsonOutput.toJson([[username:'+971501234567',email:'first@example.test'],[username:'+971501234567',email:'second@example.test']])}
+        'duplicate email'|{it.AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_TARGETS=JsonOutput.toJson([[username:'+971501234567',email:'first@example.test'],[username:'+971521234567',email:'first@example.test']])}
+        'extra owner field'|{it.AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_TARGETS=JsonOutput.toJson([[username:'+971501234567',email:'first@example.test'],[username:'+971521234567',email:'second@example.test',owner_id:UUID.randomUUID().toString()]])}
+        'noncanonical email'|{it.AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_TARGETS=JsonOutput.toJson([[username:'+971501234567',email:'first@example.test'],[username:'+971521234567',email:'SECOND@example.test']])}
+        'nonfixture recipient'|{it.AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_TARGETS=JsonOutput.toJson([[username:'+971501234567',email:'first@example.test'],[username:'+971521234567',email:'second@example.com']])}
+        'oversized JSON'|{it.AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_TARGETS=' '*1025}
+        'unknown target shape'|{it.AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_TARGETS='{}'}
+        'trailing JSON'|{it.AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_TARGETS+='[]'}
+        'duplicate JSON member'|{it.AUTH_PRODUCTION_ACCEPTANCE_NATIVE_COHORT_TARGETS='[{"username":"+971501234567","username":"+971521234567","email":"first@example.test"},{"username":"+971521234567","email":"second@example.test"}]'}
+    }
+
 }

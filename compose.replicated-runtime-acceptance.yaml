@@ -1,0 +1,21 @@
+# Inner-DinD probe fragment only. Builder supplies the complete isolated resolved
+# runtime, immutable probe image, network names and protected individual files.
+services:
+  replica-proof-probe:
+    image: ${REPLICA_PROOF_PROBE_IMAGE:?Immutable probe image required}
+    pull_policy: never
+    working_dir: /work/ArMoney/ArMoney
+    entrypoint: [python3, -B, /work/ArMoney/ArMoney/scripts/replicated-runtime-acceptance.py]
+    command: [--marker, /work/proof/marker.json, --model, /work/proof/runtime.json, --sessions, /work/proof/sessions.json, --quota, /work/proof/quota.json, --metrics, /work/proof/metrics.json, --faults, /work/proof/faults.json, --edge, /work/proof/edge.json, --output, /artifacts/replicas/result.json, --mode, full]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      CI: 'true'
+      ARMONEY_DISPOSABLE_CI: 'true'
+      ARMONEY_REPLICA_ACCEPTANCE_ISOLATED: 'true'
+      DOCKER_HOST: unix:///run/inner-docker/docker.sock
+      GITHUB_WORKSPACE: /work/ArMoney/ArMoney
+    networks: [bank, quota-admission]
+    # No bind/volume defaults: root builder must supply exact owned inner socket,
+    # checkout, marker, resolved model, genuine session inputs and output mounts.

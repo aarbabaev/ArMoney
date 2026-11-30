@@ -24,7 +24,7 @@ final class CodeIntentLoginProtocol extends OIDCLoginProtocol {
     CodeIntentLoginProtocol(OIDCProviderConfig config,CodeIntentLoginProtocolFactory owner,Clock clock){this(config,owner,clock,SessionBinding::of);}
     CodeIntentLoginProtocol(OIDCProviderConfig config,CodeIntentLoginProtocolFactory owner,Clock clock,java.util.function.BiFunction<String,AuthenticationSessionModel,String> binding){super(config);this.owner=owner;this.clock=clock;this.binding=binding;}
     private String issuer(){return Urls.realmIssuer(uriInfo.getBaseUri(),realm.getName());}
-    private boolean selected(AuthenticationSessionModel auth){return owner.configuration().purposeClient(issuer(),auth.getClient().getClientId());}
+    private boolean selected(AuthenticationSessionModel auth){return owner.configuration().purposeClient(issuer(),auth.getClient().getClientId())||owner.notice().selected(issuer(),auth.getClient().getClientId(),auth.getClientNote(REDIRECT_URI_PARAM));}
     static void requireCode(String responseType,String responseMode){
         if(!"code".equals(responseType)||responseMode!=null&&!"query".equals(responseMode))throw unavailable();
     }
@@ -48,6 +48,12 @@ final class CodeIntentLoginProtocol extends OIDCLoginProtocol {
                     ||!context.getClientSession().getClient().getId().equals(data.getClientUUID()))throw unavailable();
             requirePublicCode(auth.getClient(),data.getCodeChallenge(),data.getCodeChallengeMethod());
             phase=Phase.PURPOSE;
+            var notice=owner.notice();
+            if(notice.selected(issuer(),auth.getClient().getClientId(),data.getRedirectUriParam())){
+                if(owner.configuration().enabled()&&owner.configuration().purpose(issuer(),auth.getClient().getClientId(),data.getRedirectUriParam())!=CodeIntentProviderConfiguration.Purpose.LEGACY_STOCK)throw unavailable();
+                HistoricalNoticeFlow.stage(session,auth,user,data,notice,Instant.ofEpochSecond(clock.instant().getEpochSecond()));deadline.requireOpen();return response;
+            }
+            if(!owner.configuration().enabled()){deadline.requireOpen();return response;}
             var purpose=owner.configuration().purpose(issuer(),auth.getClient().getClientId(),data.getRedirectUriParam());
             // Migration proofs and explicitly legacy callbacks intentionally have no banking proof.
             if(purpose!=CodeIntentProviderConfiguration.Purpose.BANK_NATIVE){deadline.requireOpen();return response;}

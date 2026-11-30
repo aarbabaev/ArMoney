@@ -156,6 +156,29 @@ class MigrationBaselineIntegrationSpec extends Specification {
   thrown(MigrationBaselineStore.Rejected)
   count('migration_baselines')==1
  }
+ def 'publication forwards one original start through both existing application ports'() {
+  given:
+  def s=fixture();def a=store.stage('auth',MigrationBaseline.stage(s));def c=tuple(s);authorize(s,a,c)
+  def observed=[];def self=this
+  def timedDecisions=new MigrationDecisionPort() {
+   Map<String,Object> decision(MigrationBaseline.Value ignored) { throw new AssertionError('Budget overload required') }
+   Map<String,Object> decision(MigrationBaseline.Value ignored,long originalStartedNanos) { observed<<originalStartedNanos;self.decision }
+  }
+  def timedEvidence=new MigrationPublicationEvidencePort() {
+   MigrationPublicationEvidence evidence(MigrationBaseline.Value first,MigrationBaseline.Value second) { throw new AssertionError('Budget overload required') }
+   MigrationPublicationEvidence evidence(MigrationBaseline.Value first,MigrationBaseline.Value second,long originalStartedNanos) { observed<<originalStartedNanos;new MigrationPublicationEvidence(self.proof) }
+  }
+  def timed=new PostgresMigrationBaselineStore(shards,timedDecisions,timedEvidence)
+  long before=System.nanoTime()
+  when:
+  def result=timed.publish('auth',MigrationBaseline.tuple(c))
+  then:
+  observed.size()==2
+  observed[0]==observed[1]
+  observed[0]>=before && observed[0]<=System.nanoTime()
+  result.publication_revision==1L
+  profiles.find(UUID.fromString(s.identity_id)).get().phoneVerified()
+ }
  long count(String table) {
   assert table in ['migration_baselines','profiles','verification_projection_current']
   primary.transaction { sql -> sql.fetchOne('select count(*) from '+table).get(0,Long) }

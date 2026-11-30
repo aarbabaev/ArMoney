@@ -13,7 +13,7 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.Flow;
 
-public final class HttpPaymentPeers implements PaymentPeers, AutoCloseable {
+public final class HttpPaymentPeers implements PaymentPeers, PaymentResultLookup {
     private final URI users, wallets, ledger;
     private final String key;
     private final ExecutorService executor = new ThreadPoolExecutor(4, 4, 0, TimeUnit.MILLISECONDS,
@@ -21,6 +21,10 @@ public final class HttpPaymentPeers implements PaymentPeers, AutoCloseable {
     private final Semaphore requests = new Semaphore(9);
     private final HttpClient client;
 
+    /** Compatibility command-only client for configurations whose directory reads use RPC. */
+    public static HttpPaymentPeers postingOnly(String ledger, String key) {
+        return new HttpPaymentPeers(ledger, ledger, ledger, key);
+    }
     public HttpPaymentPeers(String users, String wallets, String ledger, String key) {
         this.users = origin(users); this.wallets = origin(wallets); this.ledger = origin(ledger);
         if (key == null || key.length() < 32 || key.length() > 256) throw new IllegalArgumentException("Invalid internal key");
@@ -75,7 +79,20 @@ public final class HttpPaymentPeers implements PaymentPeers, AutoCloseable {
                 "credit_account_id", payment.creditAccountId().toString(), "currency", request.currency(),
                 "amount_minor", request.amountMinor()), System.nanoTime() + TimeUnit.SECONDS.toNanos(6));
         if (response.status() != 200 && response.status() != 409) throw new IOException("Ledger unavailable");
-        var json = response.json();
+        var outcome = result(payment, response.json());
+        if ((outcome == Outcome.POSTED) != (response.status() == 200)) throw new IOException("Invalid ledger status");
+        return outcome;
+    }
+    /** Primary, owner-scoped lookup. Empty is absence, never a financial rejection. */
+    @Override public Optional<Outcome> lookup(Payment payment) throws Exception {
+        var response = call(ledger.resolve("/v1/ledger/transfers/" + payment.id()), payment.requesterId(), null,
+                System.nanoTime() + TimeUnit.SECONDS.toNanos(6));
+        if (response.status() == 404) return Optional.empty();
+        if (response.status() != 200) throw new IOException("Ledger lookup unavailable");
+        return Optional.of(result(payment, response.json()));
+    }
+    private static Outcome result(Payment payment, JsonNode json) throws IOException {
+        var request = payment.request();
         if (!payment.id().equals(uuid(json, "payment_id")) || !payment.debitAccountId().equals(uuid(json, "debit_account_id"))
                 || !payment.creditAccountId().equals(uuid(json, "credit_account_id")) || !request.currency().equals(text(json, "currency"))
                 || !json.path("amount_minor").isIntegralNumber() || !json.path("amount_minor").canConvertToLong()
@@ -83,7 +100,6 @@ public final class HttpPaymentPeers implements PaymentPeers, AutoCloseable {
         final Outcome outcome;
         try { outcome = Outcome.valueOf(text(json, "outcome")); }
         catch (IllegalArgumentException e) { throw new IOException("Unknown ledger outcome"); }
-        if ((outcome == Outcome.POSTED) != (response.status() == 200)) throw new IOException("Invalid ledger status");
         return outcome;
     }
     private record Response(int status, JsonNode json) {}

@@ -5,6 +5,9 @@ info:
   description: Private gateway-facing payment orchestration and in-app notifications.
     All /v1 routes require an internal key and gateway-verified identity; bearer credentials
     alone are not accepted. Ledger remains the sole financial authority.
+    Terminal payments atomically enqueue independent email, in-app and local sandbox SMS intents.
+    SMS is disabled by default; verified Auth contacts are required. SMS retries use stable keys,
+    pinned contact versions and a six-hour deadline; exhausted or expired work is durably DEAD.
 paths:
   /health/live:
     get:

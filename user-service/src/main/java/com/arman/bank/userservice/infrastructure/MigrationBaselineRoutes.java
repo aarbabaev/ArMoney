@@ -18,10 +18,9 @@ public final class MigrationBaselineRoutes {
  private static final ObjectMapper JSON=new ObjectMapper().enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION).enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
  private final MigrationBaselineConfiguration configuration;
  private final MigrationBaselineStore store;
- private final Semaphore concurrency=new Semaphore(16);
- private final AtomicInteger budget=new AtomicInteger();
- private volatile long window=System.nanoTime();
- public MigrationBaselineRoutes(MigrationBaselineStore store,MigrationBaselineConfiguration configuration) { this.store=Objects.requireNonNull(store); this.configuration=Objects.requireNonNull(configuration); }
+ private final UserBridgeAdmission admission;
+ public MigrationBaselineRoutes(MigrationBaselineStore store,MigrationBaselineConfiguration configuration) { this(store,configuration,new UserBridgeAdmission(120)); }
+ MigrationBaselineRoutes(MigrationBaselineStore store,MigrationBaselineConfiguration configuration,UserBridgeAdmission admission) { this.store=Objects.requireNonNull(store); this.configuration=Objects.requireNonNull(configuration); this.admission=Objects.requireNonNull(admission); }
  public void configure(JavalinConfig config) {
   if(!configuration.enabled()) return;
   for(String action:List.of("user-stage","user-publish","user-publication-result","user-resolve"))
@@ -39,10 +38,6 @@ public final class MigrationBaselineRoutes {
    return JSON.readValue(bytes,new TypeReference<LinkedHashMap<String,Object>>(){});
   } catch(Exception e) { throw new IllegalArgumentException("Malformed migration command"); }
  }
- private synchronized boolean admit() {
-  long now=System.nanoTime(); if(now-window>=60_000_000_000L) { window=now; budget.set(0); }
-  return budget.incrementAndGet()<=120;
- }
  private String authenticate(Context ctx,boolean stage) {
   String header=stage?STAGE_HEADER:PUBLICATION_HEADER;
   if(Collections.list(ctx.req().getHeaders(header)).size()!=1) throw new MigrationBaselineStore.Rejected(401);
@@ -56,7 +51,7 @@ public final class MigrationBaselineRoutes {
   boolean acquired=false; ctx.header("Cache-Control","no-store");
   try {
    boolean stage=action.equals("user-stage"); String writer=authenticate(ctx,stage);
-   acquired=concurrency.tryAcquire(); if(!acquired||!admit()) throw new MigrationBaselineStore.Rejected(429);
+   acquired=admission.acquire(); if(!acquired||!admission.admit()) throw new MigrationBaselineStore.Rejected(429);
    if(ctx.contentType()==null||!ctx.contentType().split(";",2)[0].strip().equalsIgnoreCase("application/json")) throw new IllegalArgumentException();
    var body=parse(ctx.req().getInputStream().readNBytes(12289));
    var c=stage?MigrationBaseline.stage(body):MigrationBaseline.tuple(body);
@@ -65,7 +60,7 @@ public final class MigrationBaselineRoutes {
   } catch(MigrationBaselineStore.Rejected e) { if(e.status()==429) ctx.header("Retry-After","60"); reply(ctx,e.status(),Map.of("error",e.status()==503?"unavailable":"rejected")); }
   catch(IllegalArgumentException|ArithmeticException e) { reply(ctx,400,Map.of("error","malformed")); }
   catch(Exception e) { reply(ctx,503,Map.of("error","unavailable")); }
-  finally { if(acquired) concurrency.release(); }
+  finally { if(acquired) admission.release(); }
  }
  private static void reply(Context ctx,int status,Object body) {
   try { byte[] bytes=JSON.writeValueAsBytes(body); if(bytes.length>12288) throw new IllegalStateException(); ctx.status(status).contentType("application/json").result(bytes); }

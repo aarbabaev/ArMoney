@@ -17,6 +17,17 @@ public final class MigrationUserMutationRoutes {
         this.configuration=Objects.requireNonNull(configuration);if(configuration.enabled()&&store==null)throw new IllegalArgumentException("User mutation route rejected");this.store=store;
     }
     public void configure(JavalinConfig config){if(configuration.enabled())config.routes.post(PATH,this::handle);}
+    boolean enabled(){return configuration.enabled();}
+    Map<String,Object> suspendRpc(String writer,java.util.function.Supplier<Map<String,Object>> input,long started){
+        if(!configuration.enabled())throw new PostgresMigrationUserMutationStore.Rejected(503);
+        if(!configuration.mutationWriter().equals(writer))throw new PostgresMigrationUserMutationStore.Rejected(401);
+        var result=store.inRequest(writer,request->{
+            final Map<String,Object> body;
+            try{body=input.get();}catch(RuntimeException invalid){throw new PostgresMigrationUserMutationStore.Rejected(400);}
+            PostgresMigrationUserMutationStore.remaining(started);return request.suspend(body,started);
+        });
+        PostgresMigrationUserMutationStore.remaining(started);return result;
+    }
     private void handle(Context ctx){
         ctx.header("Cache-Control","no-store");
         try{

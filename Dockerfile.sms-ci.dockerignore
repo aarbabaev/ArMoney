@@ -1,0 +1,11 @@
+**
+!.gradle/
+!.gradle/ci-bank-source-revision
+!infra/
+!infra/runtime/
+!infra/runtime/java-security.properties
+!sms-sandbox/
+!sms-sandbox/build/
+!sms-sandbox/build/install/
+!sms-sandbox/build/install/sms-sandbox/
+!sms-sandbox/build/install/sms-sandbox/**

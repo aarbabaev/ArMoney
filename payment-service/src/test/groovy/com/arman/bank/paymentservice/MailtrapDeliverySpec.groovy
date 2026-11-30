@@ -204,4 +204,40 @@ class MailtrapDeliverySpec extends Specification {
         cleanup:
         transport?.close(); server?.stop(0)
     }
+    def 'injected contact lookup does not use HTTP identity fallback and retains actual API sender'() {
+        given:
+        def expected = new EmailDelivery.Recipient('recipient@example.test', true, 'Synthetic')
+        def owner = UUID.randomUUID()
+        def lookup = Mock(EmailRecipientLookup)
+        def requests = []
+        def delivery = new MailtrapDelivery(new EmailConfiguration(env()), { HttpRequest req ->
+            requests << req
+            assert req.uri().host == 'sandbox.api.mailtrap.io'
+            new MailtrapDelivery.Response(200, bytes('{"success":true}'))
+        } as MailtrapDelivery.Transport, lookup)
+        when:
+        def recipient = delivery.recipient(owner)
+        def sent = delivery.send(claim(), recipient.email())
+        then:
+        1 * lookup.recipient(owner) >> expected
+        recipient == expected
+        sent == EmailDelivery.Result.ACCEPTED
+        requests.size() == 1
+        InternalHttp.JSON.readTree(body(requests.first())).path('to').get(0).path('email').asText() == expected.email()
+        cleanup:
+        delivery?.close()
+    }
+    def 'injected unknown contact outcome propagates without HTTP fallback or provider send'() {
+        given:
+        def lookup = Stub(EmailRecipientLookup) { recipient(_) >> { throw new IOException('synthetic unknown') } }
+        def delivery = new MailtrapDelivery(new EmailConfiguration(env()), { HttpRequest req ->
+            throw new AssertionError('No HTTP fallback is allowed')
+        } as MailtrapDelivery.Transport, lookup)
+        when:
+        delivery.recipient(UUID.randomUUID())
+        then:
+        thrown(IOException)
+        cleanup:
+        delivery?.close()
+    }
 }

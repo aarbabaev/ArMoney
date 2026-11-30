@@ -41,6 +41,12 @@ public final class HttpVerificationObservations implements Observations, AutoClo
     private final HttpClient client;
     private final Set<CompletableFuture<?>> exchanges=ConcurrentHashMap.newKeySet();
     private volatile boolean closed;
+    private GrpcSsoObservations rpc;
+    HttpVerificationObservations(URI origin,String credential,Policy policy,AuthOutboundSettings outbound){
+        origin(origin,false);credential(credential);endpoint=origin.resolve(PATH);this.credential=credential;this.policy=Objects.requireNonNull(policy);
+        diagnostics=HttpVerificationObservations::log;traces=HttpVerificationObservations::logTrace;client=null;
+        rpc=new GrpcSsoObservations(outbound,origin,credential);
+    }
     public HttpVerificationObservations(URI origin,String credential,Policy policy){
         origin(origin,false);credential(credential);this.endpoint=origin.resolve(PATH);this.credential=credential;this.policy=Objects.requireNonNull(policy);
         diagnostics=HttpVerificationObservations::log;
@@ -78,6 +84,7 @@ public final class HttpVerificationObservations implements Observations, AutoClo
         return exchange(flow,startedAt,true);
     }
     private Observation exchange(Flow flow,Instant startedAt,boolean status){
+        if(rpc!=null){if(closed)throw unavailable();return rpc.enrollment(flow,startedAt,policy,status);}
         try{IdentityVerification.validate(flow,policy);}catch(RuntimeException rejected){diagnostic(Diagnostic.INITIAL_VALIDATION);throw rejected;}
         if(closed||startedAt==null){diagnostic(closed?Diagnostic.CLOSED:Diagnostic.START_INVALID);throw unavailable();}
         byte[] requestBytes=null,responseBytes=null;CompletableFuture<HttpResponse<byte[]>> pending=null;var body=new BoundedBody();
@@ -188,6 +195,6 @@ public final class HttpVerificationObservations implements Observations, AutoClo
         public synchronized void onComplete(){complete=true;result.complete(Arrays.copyOf(bytes,size));Arrays.fill(bytes,(byte)0);}
         synchronized void cancel(){if(subscription!=null)subscription.cancel();result.completeExceptionally(unavailable());Arrays.fill(bytes,(byte)0);}
     }
-    @Override public void close(){closed=true;for(var exchange:exchanges)exchange.cancel(true);client.shutdownNow();}
+    @Override public void close(){closed=true;if(rpc!=null){rpc.close();return;}for(var exchange:exchanges)exchange.cancel(true);client.shutdownNow();}
     @Override public String toString(){return "HttpVerificationObservations[redacted]";}
 }

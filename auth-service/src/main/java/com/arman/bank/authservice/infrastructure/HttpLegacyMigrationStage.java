@@ -32,11 +32,15 @@ public final class HttpLegacyMigrationStage implements StagePort,AutoCloseable {
  private final Clock clock;
  private final Semaphore admission=new Semaphore(16);
  private volatile boolean closed;
+ private GrpcUserCore rpcProfiles;private GrpcUserBridges rpcStage;
 
  public HttpLegacyMigrationStage(URI origin,String readKey,String stageKey) {
   this(origin,readKey,stageKey,Clock.systemUTC());
  }
  public HttpLegacyMigrationStage(URI origin,String readKey,String stageKey,Clock clock) {
+  this(origin,readKey,stageKey,clock,AuthOutboundSettings.from(Map.of()));
+ }
+ HttpLegacyMigrationStage(URI origin,String readKey,String stageKey,Clock clock,AuthOutboundSettings outbound) {
   if(origin==null||!Set.of("http","https").contains(origin.getScheme())||origin.getHost()==null
     ||origin.getUserInfo()!=null||origin.getQuery()!=null||origin.getFragment()!=null
     ||!(origin.getPath().isEmpty()||origin.getPath().equals("/"))) throw new IllegalArgumentException("Fixed User origin required");
@@ -44,7 +48,11 @@ public final class HttpLegacyMigrationStage implements StagePort,AutoCloseable {
   if(!Collections.disjoint(aliases(readKey),aliases(stageKey))) throw new IllegalArgumentException("Distinct migration stage credential required");
   this.readKey=readKey; this.stageKey=stageKey; this.clock=Objects.requireNonNull(clock);
   profileEndpoint=origin.resolve("/v1/users/me"); stageEndpoint=origin.resolve("/v1/internal/migrations/legacy/user-stage");
-  http=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).followRedirects(HttpClient.Redirect.NEVER).build();
+  if(outbound.selected()){
+   rpcProfiles=new GrpcUserCore(outbound,outbound.primary(origin),readKey);
+   try{rpcStage=GrpcUserBridges.stage(outbound,origin,stageKey);}catch(RuntimeException failed){rpcProfiles.close();throw failed;}
+   http=null;
+  }else http=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).followRedirects(HttpClient.Redirect.NEVER).build();
  }
  private static void key(String value) { if(value==null||!value.matches("[!-~]{32,256}")) throw new IllegalArgumentException("Invalid migration transport credential"); }
  private static Set<String> aliases(String value) {
@@ -65,8 +73,8 @@ public final class HttpLegacyMigrationStage implements StagePort,AutoCloseable {
    if(remaining<=0) throw new Failure(Error.CONFLICT);
    long budget=Math.min(remaining,TimeUnit.SECONDS.toNanos(4));
    long started=System.nanoTime();
-   var profile=call(HttpRequest.newBuilder(profileEndpoint)
-     .header("X-Service-Key",readKey).header("X-Identity-Id",seed.identityId().toString()).GET(),started,budget,originalBound,seed.createdAt());
+   var profile=rpcProfiles==null?call(HttpRequest.newBuilder(profileEndpoint)
+     .header("X-Service-Key",readKey).header("X-Identity-Id",seed.identityId().toString()).GET(),started,budget,originalBound,seed.createdAt()):rpcProfile(seed.identityId(),rpcRemaining(started,budget,originalBound,seed.createdAt()));
    if(!profile.keySet().equals(PROFILE_FIELDS)) throw new Failure(Error.UNAVAILABLE);
    UUID owner=LegacyMigrationOtp.uuid(profile.get("identity_id")),profileId=LegacyMigrationOtp.uuid(profile.get("id"));
    if(!owner.equals(seed.identityId())||!seed.phone().equals(profile.get("phone_number"))) throw new Failure(Error.CONFLICT);
@@ -80,9 +88,15 @@ public final class HttpLegacyMigrationStage implements StagePort,AutoCloseable {
    request.put("email_contact_version",seed.emailVersion());request.put("email_digest",seed.emailDigest());request.put("policy_version",seed.policyVersion());
    request.put("created_at",seed.createdAt().toEpochMilli());request.put("authorization_deadline",seed.intentDeadline().toEpochMilli());
    request.put("payload_hash",LegacyMigrationOtp.hash("armoney-user-migration-stage-v1",LegacyMigrationOtp.REQUEST.subList(0,LegacyMigrationOtp.REQUEST.size()-1),request));
-   byte[] body=JSON.writeValueAsBytes(request);
-   var ack=call(HttpRequest.newBuilder(stageEndpoint).header("Content-Type","application/json")
+   final Map<String,Object> ack;
+   if(rpcStage!=null){
+    try{ack=rpcStage.stage(request,rpcRemaining(started,budget,originalBound,seed.createdAt()));}
+    catch(GrpcUserBridges.Rejected rejected){throw new Failure(rejected.status==409||rejected.status==423?Error.CONFLICT:rejected.status==429?Error.RATE_LIMITED:Error.UNAVAILABLE);}
+   }else{
+    byte[] body=JSON.writeValueAsBytes(request);
+    ack=call(HttpRequest.newBuilder(stageEndpoint).header("Content-Type","application/json")
      .header("X-ArMoney-Migration-Stage-Key",stageKey).POST(HttpRequest.BodyPublishers.ofByteArray(body)),started,budget,originalBound,seed.createdAt());
+   }
    var exchange=new StageExchange(request,ack);
    LegacyMigrationOtp.validateStage(seed,exchange);
    if(elapsed(started)>=budget||!clock.instant().isBefore(originalBound)) throw new Failure(Error.UNAVAILABLE);
@@ -103,6 +117,17 @@ public final class HttpLegacyMigrationStage implements StagePort,AutoCloseable {
   } catch(ArithmeticException e) { throw new Failure(Error.BAD_INPUT); }
  }
  private static long elapsed(long start) { long elapsed=System.nanoTime()-start; if(elapsed<0) throw new Failure(Error.UNAVAILABLE); return elapsed; }
+ private Duration rpcRemaining(long started,long budget,Instant bound,Instant original){
+  Instant now=clock.instant();if(now.isBefore(original)||closed)throw new Failure(Error.UNAVAILABLE);
+  long left=Math.min(budget-elapsed(started),Duration.between(now,bound).toNanos());if(left<=0)throw new Failure(Error.UNAVAILABLE);return Duration.ofNanos(left);
+ }
+ private Map<String,Object> rpcProfile(UUID identity,Duration remaining){
+  try{
+   var value=rpcProfiles.profile(identity,remaining);
+   if(value.getSerializedSize()>12288||!value.hasId()||!value.hasDisplayName()||!value.hasPhoneVerified())throw new Failure(Error.UNAVAILABLE);
+   var fields=new LinkedHashMap<String,Object>();fields.put("id",value.getId());fields.put("identity_id",value.getIdentityId());fields.put("display_name",value.getDisplayName());fields.put("phone_number",value.hasPhoneNumber()?value.getPhoneNumber():null);fields.put("phone_verified",value.getPhoneVerified());return fields;
+  }catch(GrpcUserCore.Rejected rejected){throw new Failure(rejected.status==409||rejected.status==423?Error.CONFLICT:rejected.status==429?Error.RATE_LIMITED:Error.UNAVAILABLE);}
+ }
  private Map<String,Object> call(HttpRequest.Builder builder,long started,long budget,Instant originalBound,Instant originalStart) {
   Instant now=clock.instant();
   if(now.isBefore(originalStart)) throw new Failure(Error.UNAVAILABLE);
@@ -156,6 +181,7 @@ public final class HttpLegacyMigrationStage implements StagePort,AutoCloseable {
   @Override public void onComplete() { result.complete(bytes.toByteArray()); }
  }
  @Override public void close() {
+  if(rpcStage!=null){closed=true;try{rpcStage.close();}finally{rpcProfiles.close();}return;}
   closed=true; http.shutdownNow();
   try { http.awaitTermination(Duration.ofSeconds(2)); }
   catch(InterruptedException e) { Thread.currentThread().interrupt(); }

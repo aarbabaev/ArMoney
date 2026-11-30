@@ -9,6 +9,43 @@ import spock.lang.Specification
 import java.time.*
 
 class KeycloakTokensSpec extends Specification {
+    def 'historical raw authenticated times preserve future clock skew without weakening managed classification'(){
+        given:claims.iat=1900000000L+ahead;claims.jti='original-jti';claims.sid='original-session'
+        when:def principal=provider.verify('synthetic-existing-provider-token')
+        then:principal.tokenContext().issuedAt().status()==SsoTokens.MetadataStatus.MALFORMED
+        principal.tokenContext().historicalTimes().issuedAt().status()==SsoTokens.MetadataStatus.PRESENT_VALID_FORMAT
+        principal.tokenContext().historicalTimes().issuedAt().value()==Instant.ofEpochSecond(claims.iat as long)
+        where:ahead<<[2,5,6]
+    }
+    def 'historical time view rejects malformed missing and nonascending standard iat without inventing authority'(){
+        given:if(present)claims.iat=value
+        when:def principal=provider.verify('synthetic-existing-provider-token')
+        then:principal.tokenContext().historicalTimes().issuedAt().status()==expected
+        where:
+        present | value       | expected
+        false   | null        | SsoTokens.MetadataStatus.ABSENT
+        true    | null        | SsoTokens.MetadataStatus.MALFORMED
+        true    | 'wrong'     | SsoTokens.MetadataStatus.MALFORMED
+        true    | 2000000000L | SsoTokens.MetadataStatus.MALFORMED
+        true    | 2000000001L | SsoTokens.MetadataStatus.MALFORMED
+    }
+    def 'historical notice binding uses existing standard jti with format-only classification and no new token claims'(){
+        given:if(present)claims.jti=value
+        when:def principal=provider.verify('synthetic-existing-provider-token')
+        then:principal.subject()=='stable-subject'
+        principal.tokenContext().tokenId().status()==expected
+        !principal.tokenContext().toString().contains('original-token-id')
+        where:
+        present | value                       | expected
+        false   | null                        | SsoTokens.MetadataStatus.ABSENT
+        true    | 'original-token-id'         | SsoTokens.MetadataStatus.PRESENT_VALID_FORMAT
+        true    | null                        | SsoTokens.MetadataStatus.MALFORMED
+        true    | ['not-text']                | SsoTokens.MetadataStatus.MALFORMED
+        true    | ''                          | SsoTokens.MetadataStatus.MALFORMED
+        true    | 'bad\u0000id'               | SsoTokens.MetadataStatus.MALFORMED
+        true    | 'x'*256                     | SsoTokens.MetadataStatus.MALFORMED
+        true    | '\u00e9'*128                | SsoTokens.MetadataStatus.MALFORMED
+    }
     static final String ISSUER = 'https://bank.example/sso/realms/armoney'
     HttpServer server
     KeycloakTokens provider

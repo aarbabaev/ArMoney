@@ -1,4 +1,88 @@
 // Application conventions are configured in the root build.
 dependencies {
+    implementation 'org.apache.kafka:kafka-clients:4.3.1'
+    implementation 'redis.clients:jedis:8.0.2'
     implementation 'org.eclipse.angus:jakarta.mail:2.0.5'
+    implementation project(':rpc-contracts:auth')
+    implementation project(':rpc-contracts:payment')
+    implementation project(':rpc-contracts:user')
+    implementation project(':rpc-contracts:wallet')
+    implementation project(':rpc-contracts:ledger')
+    testImplementation(testFixtures(project(':platform-runtime')))
 }
+
+// Explicit isolated-CI artifact; never part of main output or application distributions.
+sourceSets {
+    sagaAcceptance {
+        compileClasspath += sourceSets.main.output
+        runtimeClasspath += sourceSets.main.output
+    }
+}
+configurations {
+    sagaAcceptanceImplementation.extendsFrom implementation
+    sagaAcceptanceRuntimeOnly.extendsFrom runtimeOnly
+}
+tasks.register('sagaAcceptanceJar', Jar) {
+    description = 'Builds the isolated Saga crash-boundary fixture, excluded from normal distributions.'
+    archiveClassifier = 'saga-acceptance'
+    from sourceSets.sagaAcceptance.output
+    dependsOn tasks.named('sagaAcceptanceClasses')
+    manifest { attributes 'Main-Class': 'com.arman.bank.paymentservice.infrastructure.PaymentSagaAcceptanceMain' }
+}
+tasks.register('verifySagaAcceptanceIsolation') {
+    description = 'Verifies isolated acceptance classes do not enter the normal JAR/runtime distribution.'
+    dependsOn tasks.named('jar')
+    doLast {
+        def normalJar = tasks.named('jar', Jar).get().archiveFile.get().asFile
+        def acceptanceClasses = ['**/PaymentSagaAcceptanceMain*.class', '**/SagaAcceptanceOwnership*.class']
+        if (!zipTree(normalJar).matching { include acceptanceClasses }.isEmpty()) {
+            throw new GradleException('Acceptance launcher leaked into normal payment JAR')
+        }
+        if (configurations.runtimeClasspath.files.any { artifact ->
+            artifact.name.contains('saga-acceptance') ||
+                (artifact.name.endsWith('.jar') && !zipTree(artifact).matching { include acceptanceClasses }.isEmpty()) ||
+                (artifact.isDirectory() && !fileTree(artifact).matching { include acceptanceClasses }.isEmpty())
+        }) {
+            throw new GradleException('Acceptance artifact leaked into normal runtime distribution')
+        }
+    }
+}
+tasks.named('check') { dependsOn tasks.named('verifySagaAcceptanceIsolation') }
+
+// Explicit disposable-CI artifact; excluded from normal application output/distributions.
+sourceSets {
+    smsAcceptance {
+        compileClasspath += sourceSets.main.output
+        runtimeClasspath += sourceSets.main.output
+    }
+}
+configurations {
+    smsAcceptanceImplementation.extendsFrom implementation
+    smsAcceptanceRuntimeOnly.extendsFrom runtimeOnly
+}
+tasks.register('smsAcceptanceJar', Jar) {
+    description = 'Builds the isolated real-Ledger SMS acceptance launcher.'
+    archiveClassifier = 'sms-acceptance'
+    from sourceSets.smsAcceptance.output
+    dependsOn tasks.named('smsAcceptanceClasses')
+    manifest { attributes 'Main-Class': 'com.arman.bank.paymentservice.infrastructure.PaymentSmsAcceptanceMain' }
+}
+tasks.register('verifySmsAcceptanceIsolation') {
+    description = 'Verifies SMS acceptance code stays out of the normal JAR and runtime distribution.'
+    dependsOn tasks.named('jar')
+    doLast {
+        def acceptanceClasses = ['**/PaymentSmsAcceptanceMain*.class']
+        def normalJar = tasks.named('jar', Jar).get().archiveFile.get().asFile
+        if (!zipTree(normalJar).matching { include acceptanceClasses }.isEmpty()) {
+            throw new GradleException('SMS acceptance launcher leaked into normal payment JAR')
+        }
+        if (configurations.runtimeClasspath.files.any { artifact ->
+            artifact.name.contains('sms-acceptance') ||
+                (artifact.name.endsWith('.jar') && !zipTree(artifact).matching { include acceptanceClasses }.isEmpty()) ||
+                (artifact.isDirectory() && !fileTree(artifact).matching { include acceptanceClasses }.isEmpty())
+        }) {
+            throw new GradleException('SMS acceptance artifact leaked into normal runtime distribution')
+        }
+    }
+}
+tasks.named('check') { dependsOn tasks.named('verifySmsAcceptanceIsolation') }

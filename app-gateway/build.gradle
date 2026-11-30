@@ -1,1 +1,10 @@
 // Application conventions are configured in the root build.
+dependencies {
+    implementation project(':rpc-contracts:auth')
+    implementation project(':rpc-contracts:user')
+    implementation project(':rpc-contracts:wallet')
+    implementation project(':rpc-contracts:payment')
+    implementation project(':rpc-contracts:assistant')
+    implementation project(':rpc-contracts:gateway')
+    testImplementation testFixtures(project(':platform-runtime'))
+}

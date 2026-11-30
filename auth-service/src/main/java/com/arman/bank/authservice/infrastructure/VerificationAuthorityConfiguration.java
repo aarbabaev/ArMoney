@@ -19,7 +19,9 @@ public final class VerificationAuthorityConfiguration {
     private final Policy policy;
     private final VerificationCrypto crypto;
     private final byte[] retentionKey;
+    private final AuthOutboundSettings outbound;
     public VerificationAuthorityConfiguration(Map<String,String> environment){
+        outbound=AuthOutboundSettings.from(environment);
         String grants=environment.getOrDefault("AUTH_REGISTRATION_ELIGIBILITY_GRANTS_ENABLED","false");
         if(!"true".equals(grants)&&!"false".equals(grants))invalid();
         eligibilityGrantsEnabled="true".equals(grants);
@@ -59,7 +61,7 @@ public final class VerificationAuthorityConfiguration {
     /** Off returns null before touching a database, allocating stores, routes or external clients. */
     public Resources open(Database database){
         if(!enabled)return null;Objects.requireNonNull(database);
-        var observer=new HttpVerificationObservations(origin,statusKey,policy);
+        var observer=outbound.selected()?new HttpVerificationObservations(origin,statusKey,policy,outbound):new HttpVerificationObservations(origin,statusKey,policy);
         try{
             var reader=new PostgresIdentityVerificationStore(database,crypto,retentionKey,policy,null);
             var projections=completionEnabled?completionProjection.store(database,sql->(identity,now)->reader.projectionAuthorityInTransaction(sql,identity,now)):null;

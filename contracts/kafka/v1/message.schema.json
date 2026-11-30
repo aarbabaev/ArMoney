@@ -1,0 +1,256 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://armoney.invalid/contracts/kafka/v1/message.schema.json",
+  "title": "ArMoney private Kafka message v1",
+  "$comment": "Runtime additionally enforces <=16384 UTF-8 bytes, duplicate-key/depth/trailing-token rejection, payment_id=saga_id=record key, distinct accounts and persisted identity/hash/causation/correlation matching. Schema is not financial authority. Additive fields remain allowed.",
+  "allOf": [
+    {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "message_type",
+        "event_id",
+        "payment_id",
+        "saga_id",
+        "correlation_id",
+        "causation_id",
+        "producer",
+        "occurred_at",
+        "aggregate_version",
+        "payload"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "message_type": {
+          "type": "string"
+        },
+        "event_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "payment_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "saga_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "correlation_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "causation_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "producer": {
+          "type": "string"
+        },
+        "occurred_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "aggregate_version": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775807
+        },
+        "payload": {
+          "type": "object"
+        }
+      },
+      "additionalProperties": true
+    },
+    {
+      "oneOf": [
+        {
+          "properties": {
+            "message_type": {
+              "const": "PostTransfer"
+            },
+            "producer": {
+              "const": "payment-service"
+            },
+            "payload": {
+              "type": "object",
+              "required": [
+                "requester_id",
+                "debit_account_id",
+                "credit_account_id",
+                "currency",
+                "amount_minor"
+              ],
+              "properties": {
+                "requester_id": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+                },
+                "debit_account_id": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+                },
+                "credit_account_id": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+                },
+                "currency": {
+                  "const": "AED"
+                },
+                "amount_minor": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 9223372036854775807
+                }
+              },
+              "additionalProperties": true
+            }
+          }
+        },
+        {
+          "properties": {
+            "message_type": {
+              "const": "TransferResult"
+            },
+            "producer": {
+              "const": "ledger-service"
+            },
+            "payload": {
+              "type": "object",
+              "required": [
+                "requester_id",
+                "debit_account_id",
+                "credit_account_id",
+                "currency",
+                "amount_minor",
+                "outcome"
+              ],
+              "properties": {
+                "requester_id": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+                },
+                "debit_account_id": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+                },
+                "credit_account_id": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+                },
+                "currency": {
+                  "const": "AED"
+                },
+                "amount_minor": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 9223372036854775807
+                },
+                "outcome": {
+                  "enum": [
+                    "POSTED",
+                    "INSUFFICIENT_FUNDS",
+                    "INVALID_ACCOUNT",
+                    "BALANCE_LIMIT"
+                  ]
+                }
+              },
+              "additionalProperties": true
+            }
+          }
+        },
+        {
+          "properties": {
+            "message_type": {
+              "const": "PaymentCompleted"
+            },
+            "producer": {
+              "const": "payment-service"
+            },
+            "payload": {
+              "type": "object",
+              "required": [
+                "requester_id",
+                "recipient_id",
+                "currency",
+                "amount_minor",
+                "rejection_reason"
+              ],
+              "properties": {
+                "requester_id": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+                },
+                "recipient_id": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+                },
+                "currency": {
+                  "const": "AED"
+                },
+                "amount_minor": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 9223372036854775807
+                },
+                "rejection_reason": {
+                  "type": "null"
+                }
+              },
+              "additionalProperties": true
+            }
+          }
+        },
+        {
+          "properties": {
+            "message_type": {
+              "const": "PaymentRejected"
+            },
+            "producer": {
+              "const": "payment-service"
+            },
+            "payload": {
+              "type": "object",
+              "required": [
+                "requester_id",
+                "recipient_id",
+                "currency",
+                "amount_minor",
+                "rejection_reason"
+              ],
+              "properties": {
+                "requester_id": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+                },
+                "recipient_id": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+                },
+                "currency": {
+                  "const": "AED"
+                },
+                "amount_minor": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 9223372036854775807
+                },
+                "rejection_reason": {
+                  "enum": [
+                    "INSUFFICIENT_FUNDS",
+                    "INVALID_ACCOUNT",
+                    "BALANCE_LIMIT"
+                  ]
+                }
+              },
+              "additionalProperties": true
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

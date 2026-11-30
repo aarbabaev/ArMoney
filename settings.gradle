@@ -1,3 +1,6 @@
 rootProject.name = 'arman-bank'
 include 'platform-runtime', 'app-gateway', 'auth-service', 'user-service', 'wallet-service', 'payment-service', 'ledger-service'
 include 'sms-sandbox'
+include 'rpc-contracts:auth', 'rpc-contracts:user', 'rpc-contracts:wallet', 'rpc-contracts:payment', 'rpc-contracts:ledger'
+include 'rpc-contracts:assistant', 'rpc-contracts:gateway'
+include 'rpc-contracts:sso'

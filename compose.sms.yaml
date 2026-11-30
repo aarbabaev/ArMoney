@@ -2,7 +2,9 @@ services:
   sms-sandbox:
     build:
       context: .
-      dockerfile: sms-sandbox/Dockerfile
+      dockerfile: ${SMS_SANDBOX_DOCKERFILE:-sms-sandbox/Dockerfile}
+      args:
+        CI_SOURCE_REVISION: ${BANK_SOURCE_REVISION:-}
     environment:
       SMS_SANDBOX_SEND_TOKEN: ${SMS_SANDBOX_SEND_TOKEN:?Set an independent local sandbox sender token}
       SMS_SANDBOX_READ_TOKEN: ${SMS_SANDBOX_READ_TOKEN:?Set an independent local sandbox reader token}

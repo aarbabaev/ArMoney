@@ -16,7 +16,9 @@ public final class VerificationProjectionConfiguration {
     private final byte[] retentionKey;
     private final URI base;
     private final Policy policy;
+    private final AuthOutboundSettings outbound;
     public VerificationProjectionConfiguration(Map<String,String> environment){
+        outbound=AuthOutboundSettings.from(environment);
         String flag=environment.getOrDefault("AUTH_VERIFICATION_PROJECTION_ENABLED","false");
         if(!Set.of("true","false").contains(flag))throw new IllegalArgumentException("Invalid projection flag");
         enabled=flag.equals("true");
@@ -44,13 +46,13 @@ public final class VerificationProjectionConfiguration {
     String writer(){return writer;}
     VerificationProjectionWorker worker(PostgresVerificationProjectionStore store,PostgresIdentityVerificationStore authority){
         if(!enabled)throw new IllegalArgumentException("Completion requires projection configuration");
-        var transport=new HttpVerificationProjection(base,credential);
+        var transport=new HttpVerificationProjection(base,credential,outbound);
         try{return new VerificationProjectionWorker(store,transport,writer,Clock.systemUTC(),(claim,result)->authority.attach(writer,claim,result));}
         catch(RuntimeException failure){transport.close();throw failure;}
     }
     public VerificationProjectionWorker worker(Database database){
         if(!enabled)return null;
-        var store=store(database);var transport=new HttpVerificationProjection(base,credential);
+        var store=store(database);var transport=new HttpVerificationProjection(base,credential,outbound);
         try{return new VerificationProjectionWorker(store,transport,writer,Clock.systemUTC());}catch(RuntimeException failure){transport.close();throw failure;}
     }
     private static String required(Map<String,String> env,String name){String value=env.get(name);if(value==null||value.isBlank())throw new IllegalArgumentException("Missing "+name);return value;}

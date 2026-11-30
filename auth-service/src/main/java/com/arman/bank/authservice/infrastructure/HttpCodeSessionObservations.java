@@ -33,10 +33,12 @@ public final class HttpCodeSessionObservations implements CodeConfirmationObserv
     private record Exchange(CompletableFuture<?> future,BoundedBody body) {void cancel(){body.cancel();future.cancel(true);}}
     private final Set<Exchange> exchanges=ConcurrentHashMap.newKeySet();
     private volatile boolean closed;
+    private GrpcSsoObservations rpc;
     /** Default false returns before constructing any HTTP client/resource. Caller owns and closes selected adapter. */
     public static Optional<HttpCodeSessionObservations> open(CodeConfirmationConfiguration configuration){
         Objects.requireNonNull(configuration);
         if(!configuration.enabled)return Optional.empty();
+        if(configuration.outbound.selected())return Optional.of(new HttpCodeSessionObservations(configuration.observerEndpoint(),configuration.statusKey(),managedPairs(configuration.scopes()),configuration.outbound));
         return Optional.of(new HttpCodeSessionObservations(configuration.observerEndpoint(),configuration.statusKey(),configuration.scopes(),
             privateClient(),false));
     }
@@ -60,6 +62,16 @@ public final class HttpCodeSessionObservations implements CodeConfirmationObserv
         if(input==null)throw invalidMigration();
         var pairs=new HashSet<>(input.classification().managed());pairs.addAll(input.classification().legacy());
         return new HttpCodeSessionObservations(input.endpoint(),input.credential(),pairs,privateClient());
+    }
+    static HttpCodeSessionObservations openMigration(ValidatedMigrationObservation input,AuthOutboundSettings outbound){
+        if(!outbound.selected())return openMigration(input);
+        var pairs=new HashSet<>(input.classification().managed());pairs.addAll(input.classification().legacy());
+        return new HttpCodeSessionObservations(input.endpoint(),input.credential(),pairs,outbound);
+    }
+    private HttpCodeSessionObservations(URI endpoint,String credential,Set<CodeIntentPairScopes.Pair> pairs,AuthOutboundSettings outbound){
+        HttpVerificationObservations.credential(credential);this.endpoint=Objects.requireNonNull(endpoint);this.credential=credential;transportPairs=Set.copyOf(pairs);client=null;
+        if(transportPairs.isEmpty()||!PATH.equals(endpoint.getRawPath()))throw new IllegalArgumentException("Invalid code session observation configuration");
+        rpc=new GrpcSsoObservations(outbound,endpoint,credential);
     }
     private static IllegalArgumentException invalidMigration(){return new IllegalArgumentException("Invalid migration observation settings");}
     /** One production client policy, also used by isolated transport fixtures. Never inherit JVM/system proxies. */
@@ -99,6 +111,7 @@ public final class HttpCodeSessionObservations implements CodeConfirmationObserv
         long started=System.nanoTime();
         if(closed||originalDatabaseStart==null||Thread.currentThread().isInterrupted())throw unavailable();
         validate(binding);
+        if(rpc!=null)return rpc.code(binding,originalDatabaseStart,Duration.ofNanos(remaining(started,budget)));
         byte[] requestBytes=null,responseBytes=null;Exchange exchange=null;var body=new BoundedBody();
         try{
             var fields=new LinkedHashMap<String,Object>();fields.put("issuer",binding.issuer());fields.put("subject",binding.subject());fields.put("client_id",binding.clientId());fields.put("user_session_id",binding.userSessionId());
@@ -160,6 +173,6 @@ public final class HttpCodeSessionObservations implements CodeConfirmationObserv
         public synchronized void onComplete(){result.complete(Arrays.copyOf(bytes,size));Arrays.fill(bytes,(byte)0);}
         synchronized void cancel(){if(subscription!=null)subscription.cancel();result.completeExceptionally(unavailable());Arrays.fill(bytes,(byte)0);}
     }
-    @Override public void close(){closed=true;for(var exchange:exchanges)exchange.cancel();client.shutdownNow();}
+    @Override public void close(){closed=true;if(rpc!=null){rpc.close();return;}for(var exchange:exchanges)exchange.cancel();client.shutdownNow();}
     @Override public String toString(){return "HttpCodeSessionObservations[redacted]";}
 }

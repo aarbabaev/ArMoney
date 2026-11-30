@@ -27,11 +27,20 @@ public interface SsoTokens {
     record ProofClaims(String kind,UUID eventId,boolean loginNoticeEligible) {
         @Override public String toString(){return "TokenProofClaims[redacted]";}
     }
+    /** Authenticated standard times, format/range only. Never managed banking authority. */
+    record HistoricalTokenTimes(Metadata<Instant> issuedAt,Metadata<Instant> expiresAt){
+        public HistoricalTokenTimes{Objects.requireNonNull(issuedAt);Objects.requireNonNull(expiresAt);}
+        @Override public String toString(){return "HistoricalTokenTimes[redacted]";}
+    }
     record TokenContext(Metadata<String> clientId,Metadata<String> sessionId,Metadata<Instant> issuedAt,
-                        Metadata<Instant> expiresAt,Metadata<ProofClaims> proof) {
+                        Metadata<Instant> expiresAt,Metadata<ProofClaims> proof,Metadata<String> tokenId,HistoricalTokenTimes historicalTimes) {
+        public TokenContext(Metadata<String> clientId,Metadata<String> sessionId,Metadata<Instant> issuedAt,Metadata<Instant> expiresAt,Metadata<ProofClaims> proof){this(clientId,sessionId,issuedAt,expiresAt,proof,Metadata.absent());}
+        public TokenContext(Metadata<String> clientId,Metadata<String> sessionId,Metadata<Instant> issuedAt,Metadata<Instant> expiresAt,Metadata<ProofClaims> proof,Metadata<String> tokenId){this(clientId,sessionId,issuedAt,expiresAt,proof,tokenId,new HistoricalTokenTimes(issuedAt,expiresAt));}
         public TokenContext {
             Objects.requireNonNull(clientId);Objects.requireNonNull(sessionId);Objects.requireNonNull(issuedAt);
             Objects.requireNonNull(expiresAt);Objects.requireNonNull(proof);
+            Objects.requireNonNull(tokenId);
+            Objects.requireNonNull(historicalTimes);
         }
         public static TokenContext absent(){return new TokenContext(Metadata.absent(),Metadata.absent(),Metadata.absent(),Metadata.absent(),Metadata.absent());}
         @Override public String toString(){return "AuthenticatedTokenContext[redacted]";}

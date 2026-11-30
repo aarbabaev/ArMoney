@@ -1,0 +1,72 @@
+syntax = "proto3";
+package armoney.assistant.v1;
+option java_package = "com.arman.bank.rpc.assistant.v1";
+option java_multiple_files = true;
+option java_outer_classname = "AssistantContract";
+option csharp_namespace = "ArMoney.Assistant.Rpc.V1";
+
+// Wire types only. No requester, bearer or general bank credential fields.
+// Respond requires mTLS, x-gateway-assistant-key and a request-local opaque
+// x-assistant-delegation. A service key alone never grants bank-read authority.
+service AssistantRpc { rpc Respond(RespondRequest) returns (RespondReply); }
+message RespondRequest { optional string message = 1; } // 1..2000 codepoints; <=4096 UTF8 bytes.
+enum RejectionCode {
+  REJECTION_CODE_UNSPECIFIED = 0;
+  INVALID_REQUEST = 1;
+  INVALID_CREDENTIALS = 2;
+  REQUEST_TOO_LARGE = 3;
+  SERVER_BUSY = 4;
+  SERVICE_UNAVAILABLE = 5;
+}
+message Rejection { optional RejectionCode code = 1; }
+message RespondReply { oneof result { Answer answer = 1; Rejection rejection = 2; } }
+enum Outcome {
+  OUTCOME_UNSPECIFIED = 0;
+  ANSWERED = 1;
+  INSUFFICIENT_EVIDENCE = 2;
+  EMPTY_HISTORY = 3;
+  CONFLICTING_EVIDENCE = 4;
+}
+enum Currency { CURRENCY_UNSPECIFIED = 0; AED = 1; }
+enum Direction { DIRECTION_UNSPECIFIED = 0; INCOMING = 1; OUTGOING = 2; }
+enum TransactionStatus { TRANSACTION_STATUS_UNSPECIFIED = 0; PENDING = 1; COMPLETED = 2; REJECTED = 3; }
+enum Source { SOURCE_UNSPECIFIED = 0; WALLET_SERVICE = 1; PAYMENT_SERVICE = 2; POLICY_INDEX = 3; }
+message Answer {
+  optional string reply = 1; // Nonblank, <=8000 codepoints.
+  optional Outcome outcome = 2;
+  repeated Citation citations = 3; // <=6.
+  Facts facts = 4; // Required, even when both child messages are absent.
+  repeated Provenance provenance = 5; // <=3, distinct sources.
+}
+message Citation {
+  optional string document_id = 1; // 1..128 codepoints.
+  optional string version = 2; // 1..64.
+  optional string section = 3; // 1..256.
+  optional string excerpt = 4; // 1..1000.
+}
+message Facts {
+  WalletFacts wallets = 1; // Absent = JSON null; present empty wrapper = JSON [].
+  Transaction last_transaction = 2; // Absent = JSON null, never a fabricated payment.
+}
+message WalletFacts { repeated Wallet wallets = 1; } // <=10, distinct canonical UUIDs.
+message Wallet {
+  optional string wallet_id = 1;
+  optional Currency currency = 2; // AED only.
+  optional int64 balance_minor = 3; // >=0 integer fils; explicit zero presence required.
+}
+message Transaction {
+  optional string id = 1;
+  optional string created_at = 2; // Existing offset date-time text, not epoch/float.
+  optional Currency currency = 3;
+  optional int64 amount_minor = 4; // >0 integer fils.
+  optional Direction direction = 5;
+  optional TransactionStatus status = 6; // Incoming must be COMPLETED.
+}
+message Provenance {
+  optional Source source = 1;
+  optional string fetched_at = 2; // Existing offset date-time text.
+  optional string scope = 3; // 1..128 codepoints.
+}
+// All required scalars are optional for presence validation. Missing values,
+// unknown/UNSPECIFIED enums and oversized lists fail closed in adapters.
+// Overall Respond request <=4KiB, response <=32KiB; no automatic retries/fallback.

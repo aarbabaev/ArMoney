@@ -1,0 +1,66 @@
+syntax = "proto3";
+package armoney.user.v1;
+option java_package = "com.arman.bank.rpc.user.v1";
+option java_multiple_files = true;
+option java_outer_classname = "UserContract";
+
+// Wire artifacts only. Trusted requester, service credentials and bearer context
+// are authenticated metadata, never authority inferred from request fields.
+// Optional scalars distinguish absence from default values. Adapters must reject
+// missing required values, UNSPECIFIED/unknown enums and noncanonical UUIDs.
+// All monetary int64 values are AED fils; no conversion is defined.
+
+service UserRpc {
+  rpc RegisterPhone(PhoneRequest) returns (EmptyReply);
+  rpc GetProfile(Empty) returns (ProfileReply);
+  rpc SaveProfile(SaveProfileRequest) returns (ProfileReply);
+  rpc ChangePhone(PhoneRequest) returns (ProfileReply);
+  rpc ResolvePhone(PhoneRequest) returns (RecipientReply);
+}
+message Empty {}
+enum RejectionCode {
+  REJECTION_CODE_UNSPECIFIED = 0;
+  INVALID_REQUEST = 1;
+  BAD_REQUEST_REJECTED = 2;
+  NOT_FOUND_REJECTED = 3;
+  CONFLICT_REJECTED = 4;
+  PAYLOAD_TOO_LARGE_REJECTED = 5;
+  REGISTRATION_PHONE_CONFLICT = 6;
+  LOOKUP_LIMIT_EXCEEDED = 7;
+  SERVICE_UNAVAILABLE = 8;
+  // MigrationBaselineStore.Rejected parity, distinct from request_rejected.
+  MIGRATION_LOCKED_REJECTED = 9; // HTTP 423, error rejected.
+  MIGRATION_CONFLICT_REJECTED = 10; // HTTP 409, error rejected.
+  MIGRATION_LIMIT_REJECTED = 11; // HTTP 429, error rejected; Retry-After 60.
+  MIGRATION_UNAVAILABLE = 12; // HTTP 503, error unavailable.
+}
+// Each code has one documented HTTP status/error pair; never a free-form tunnel.
+// retry_after_seconds is present only where the existing HTTP response sets it.
+message Rejection {
+  optional RejectionCode code = 1;
+  optional int32 retry_after_seconds = 2;
+}
+
+message PhoneRequest { optional string phone_number = 1; }
+message SaveProfileRequest { optional string display_name = 1; }
+message Profile {
+  optional string id = 1;
+  optional string identity_id = 2;
+  optional string display_name = 3;
+  optional string phone_number = 4; // Absent is JSON null.
+  optional bool phone_verified = 5; // Presence required even when false.
+}
+message Recipient {
+  optional string identity_id = 1;
+  optional string display_name = 2;
+  optional string phone_number = 3;
+}
+message EmptyReply {
+  oneof result { Empty success = 1; Rejection rejection = 2; }
+}
+message ProfileReply {
+  oneof result { Profile profile = 1; Rejection rejection = 2; }
+}
+message RecipientReply {
+  oneof result { Recipient recipient = 1; Rejection rejection = 2; }
+}

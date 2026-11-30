@@ -11,11 +11,13 @@ final class ProofClient {
     private final URI base;
     private final String writeKey, resolveKey;
     private final HttpClient http;
+    private AuthSsoRpcClient rpc;
+    ProofClient(URI base,String writeKey,String resolveKey,AuthSsoRpcClient rpc){this(base,writeKey,resolveKey,(HttpClient)null);this.rpc=Objects.requireNonNull(rpc);}
     ProofClient(URI base, String writeKey, String resolveKey) {
         this(base, writeKey, resolveKey, HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).followRedirects(HttpClient.Redirect.NEVER).build());
     }
     ProofClient(URI base, String writeKey, String resolveKey, HttpClient http) {
-        new Bridge(base, writeKey); new Bridge(base, resolveKey);
+        Bridge.validate(base, writeKey); Bridge.validate(base, resolveKey);
         if (writeKey.length() > 256 || resolveKey.length() > 256 || writeKey.equals(resolveKey)) LoginProof.invalid();
         this.base = base; this.writeKey = writeKey; this.resolveKey = resolveKey; this.http = http;
     }
@@ -34,6 +36,7 @@ final class ProofClient {
         throw new Failure();
     }
     private com.fasterxml.jackson.databind.JsonNode post(String suffix, Map<String,Object> fields, String key, String header) {
+        if(rpc!=null){try(var deadline=InvocationDeadline.start()){return rpc.proof(suffix,fields,deadline);}catch(AuthSsoRpcClient.Missing absent){throw new Missing();}}
         try {
             byte[] body = JsonSerialization.writeValueAsBytes(fields); if (body.length > 12288) throw new Failure();
             var request = HttpRequest.newBuilder(base.resolve("/internal/sso-login-proofs" + suffix)).timeout(Duration.ofSeconds(4))

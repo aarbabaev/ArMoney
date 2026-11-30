@@ -18,9 +18,45 @@ class MigrationUserReleaseRecoveryIntegrationSpec extends Specification {
     def browserStep(BrowserCheckpoint checkpoint,boolean diagnostics,Closure action){
         try{return action.call()}
         catch(B.Failure failure){
-            if(diagnostics)java.util.logging.Logger.getLogger(MigrationUserReleaseRecoveryIntegrationSpec.name).warning('armoney_test_browser_failure stage='+checkpoint.name()+' kind='+failure.kind().name())
+            if(diagnostics){System.err.println('armoney_test_browser_failure stage='+checkpoint.name()+' kind='+failure.kind().name());browserFailureFacts(checkpoint)}
             throw failure
         }
+    }
+    private enum ReleaseForwardCheckpoint { NONE,ENTERED,FORWARDED,LOST_ACK_SENT,RETURNED }
+    private UUID diagnosticMigration,diagnosticCommand
+    private final AtomicInteger lastForwardedHTTPStatus=new AtomicInteger()
+    private volatile ReleaseForwardCheckpoint releaseForwardCheckpoint=ReleaseForwardCheckpoint.NONE
+    /** Failure-only, bounded read-only facts for this exact fixture migration/FINAL command.
+     * No cookie, identifier, payload, contact, URL or exception text is emitted. */
+    void browserFailureFacts(BrowserCheckpoint checkpoint){
+        Map<String,Long> facts=[completionCount:-1L,releaseAckCount:-1L,commandClaimCount:-1L,resultCount:-1L,activeExecutionCount:-1L]
+        boolean observed=false
+        if(diagnosticMigration!=null)try{
+            facts=managed().database.transaction{sql->
+                sql.execute('set transaction read only')
+                sql.execute("set local statement_timeout='500ms'")
+                sql.execute("set local lock_timeout='500ms'")
+                def row=sql.fetchOne("""
+                    select
+                      (select count(*) from legacy_migration_final_completions where migration_id=?) as completion_count,
+                      (select count(*) from legacy_migration_user_release_acks where migration_id=?) as release_ack_count,
+                      (select count(*) from legacy_migration_browser_claims where command_id=?) as command_claim_count,
+                      (select count(*) from legacy_migration_browser_results where command_id=?) as result_count,
+                      (select count(*) from legacy_migration_browser_executions where command_id=? and active) as active_execution_count
+                    """,diagnosticMigration,diagnosticMigration,diagnosticCommand,diagnosticCommand,diagnosticCommand)
+                [completionCount:row.get('completion_count',Long),releaseAckCount:row.get('release_ack_count',Long),
+                    commandClaimCount:row.get('command_claim_count',Long),resultCount:row.get('result_count',Long),activeExecutionCount:row.get('active_execution_count',Long)]
+            }
+            observed=true
+        }catch(RuntimeException ignored){/* Diagnostic unavailability never changes the original rejection. */}
+        def bounded={long value->value>=0&&value<=64?value:-1L}
+        int status=lastForwardedHTTPStatus.get();if(status<100||status>599)status=0
+        System.err.println('armoney_test_browser_state stage='+checkpoint.name()+' observed='+observed+
+            ' migrationBound='+(diagnosticMigration!=null)+' commandBound='+(diagnosticCommand!=null)+
+            ' releaseCalls='+bounded(calls.get())+' forwardPhase='+releaseForwardCheckpoint.name()+' lastForwardStatus='+status+
+            ' completionCount='+bounded(facts.completionCount)+' releaseAckCount='+bounded(facts.releaseAckCount)+
+            ' commandClaimCount='+bounded(facts.commandClaimCount)+' resultCount='+bounded(facts.resultCount)+
+            ' activeExecutionCount='+bounded(facts.activeExecutionCount))
     }
     MigrationSourcePromotionIntegrationSpec scenario
     HttpServer proxy
@@ -130,7 +166,7 @@ class MigrationUserReleaseRecoveryIntegrationSpec extends Specification {
         scenario.consumer=new PostgresMigrationBankingEligibilityStore(f.crypto)
         scenario.producer=PostgresMigrationFinalAckStore.synthetic(f.database,f.custody,f.crypto,scenario.fixture.journal,scenario.fixture.otp,f.managed,scenario.consumer,f.ACTOR,settings.publicationKey(),settings.origin())
         forwardingPeer()
-        String cookie=original.admission.ownerCapability();UUID migration=original.admission.migrationId()
+        String cookie=original.admission.ownerCapability();UUID migration=original.admission.migrationId();if(diagnostics)diagnosticMigration=migration
         def commands=new PostgresLegacyMigrationBrowserCommandStore(f.crypto,f.custody,f.ACTOR)
         def service=browser();def page=browserStep(BrowserCheckpoint.BEGIN,diagnostics){owned{request->commands.begin(request,migration,cookie)}};def form=page.forms().first()
         page=browserStep(BrowserCheckpoint.STAGE,diagnostics){service.stage(cookie,form.csrf(),form.commandId())}
@@ -144,6 +180,7 @@ class MigrationUserReleaseRecoveryIntegrationSpec extends Specification {
         form=page.forms().first();page=browserStep(BrowserCheckpoint.DECISION,diagnostics){service.authorizePublication(cookie,form.csrf(),form.commandId())}
         form=page.forms().first();page=browserStep(BrowserCheckpoint.PUBLICATION,diagnostics){service.publish(cookie,form.csrf(),form.commandId())}
         form=page.forms().first();page=browserStep(BrowserCheckpoint.FINAL_PREPARE,diagnostics){service.prepareFinal(cookie,form.csrf(),form.commandId())}
+        if(diagnostics)diagnosticCommand=page.forms().first().commandId()
         [original:original,browser:service,form:page.forms().first(),cookie:cookie]
     }
     void replaceProducer(URI origin){
@@ -158,13 +195,14 @@ class MigrationUserReleaseRecoveryIntegrationSpec extends Specification {
         proxy.createContext('/v1/internal/migrations/legacy/'){exchange->
             boolean release=exchange.requestURI.path=='/v1/internal/migrations/legacy/user-resolve'
             byte[] body=exchange.requestBody.readNBytes(12289)
-            if(release){calls.incrementAndGet();bodies.add(body)}
+            if(release){calls.incrementAndGet();bodies.add(body);lastForwardedHTTPStatus.set(0);releaseForwardCheckpoint=ReleaseForwardCheckpoint.ENTERED}
             if(release&&responseMode in ['unavailable','limited']){exchange.sendResponseHeaders(responseMode=='limited'?429:503,-1);exchange.close();return}
             def request=HttpRequest.newBuilder(settings.origin().resolve(exchange.requestURI.path)).timeout(Duration.ofSeconds(3))
                 .header('Content-Type','application/json').header('X-ArMoney-Migration-Publication-Key',settings.publicationKey())
                 .POST(HttpRequest.BodyPublishers.ofByteArray(body)).build()
             def reply=forwarding.send(request,HttpResponse.BodyHandlers.ofByteArray())
-            if(release&&responseMode=='lost'){exchange.sendResponseHeaders(503,-1);exchange.close();return}
+            if(release){lastForwardedHTTPStatus.set(reply.statusCode());releaseForwardCheckpoint=ReleaseForwardCheckpoint.FORWARDED}
+            if(release&&responseMode=='lost'){exchange.sendResponseHeaders(503,-1);exchange.close();releaseForwardCheckpoint=ReleaseForwardCheckpoint.LOST_ACK_SENT;return}
             byte[] bytes=release&&responseMode=='unknown'?'{}'.bytes:reply.body()
             if(release&&responseMode in ['wrong-migration','wrong-decision','aborted','extra','typed']){
                 def json=new com.fasterxml.jackson.databind.ObjectMapper();Map value=json.readValue(reply.body(),Map)
@@ -176,7 +214,7 @@ class MigrationUserReleaseRecoveryIntegrationSpec extends Specification {
                 bytes=json.writeValueAsBytes(value)
             }
             exchange.responseHeaders.set('Content-Type','application/json');exchange.sendResponseHeaders(reply.statusCode(),bytes.length)
-            exchange.responseBody.write(bytes);exchange.close()
+            exchange.responseBody.write(bytes);exchange.close();if(release)releaseForwardCheckpoint=ReleaseForwardCheckpoint.RETURNED
         }
         proxy.start();replaceProducer(URI.create('http://127.0.0.1:'+proxy.address.port))
     }
@@ -227,9 +265,10 @@ class MigrationUserReleaseRecoveryIntegrationSpec extends Specification {
         def restarted=browser();def completed=browserStep(BrowserCheckpoint.RESTARTED_FINAL,true){restarted.finish(context.cookie,context.form.csrf(),context.form.commandId())}
         then:completed.status()==B.Status.COMPLETED;calls.get()==2;Arrays.equals(bodies[0],bodies[1])
         when:
-        def replay=browserStep(BrowserCheckpoint.FINAL_REPLAY,true){restarted.finish(context.cookie,context.form.csrf(),context.form.commandId())}
-        // Read-only DB-clock wait for real actor credits; original browser deadlines remain unchanged.
+        // Replay also enters shared admission before reading the cached result.
+        // Wait for natural credits without changing the command or original browser deadlines.
         awaitNaturalAdmissionCredits()
+        def replay=browserStep(BrowserCheckpoint.FINAL_REPLAY,true){restarted.finish(context.cookie,context.form.csrf(),context.form.commandId())}
         def status=browserStep(BrowserCheckpoint.COMPLETED_STATUS,true){restarted.status(context.cookie)}
         then:replay==completed;status==completed;calls.get()==2;count('legacy_migration_final_completions')==1
     }

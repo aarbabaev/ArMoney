@@ -1,6 +1,8 @@
 # ADR 0022: Kafka transport and durable payment Saga
 
-Status: proposed implementation contract for #30; not implemented or deployed.
+Status: accepted contract for #30. The current service-owned implementation
+candidate is described in [ADR 0061](0061-durable-kafka-payment-saga.md);
+application acceptance and deployment are separate release gates.
 
 ## Context
 

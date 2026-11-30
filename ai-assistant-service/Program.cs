@@ -5,6 +5,7 @@ using ArMoney.Assistant.Adapters;
 using ArMoney.Assistant.Application;
 using ArMoney.Assistant.Domain;
 using Npgsql;
+using ArMoney.Assistant.Adapters.Rpc;
 
 static string Env(string name) => Environment.GetEnvironmentVariable(name) ?? "";
 static decimal Price(string name) => decimal.TryParse(Env(name), System.Globalization.NumberStyles.Number, System.Globalization.CultureInfo.InvariantCulture, out var value) ? value : 0;
@@ -34,7 +35,8 @@ if (args.Length > 0 && args[0] == "operator")
 }
 var builder=WebApplication.CreateBuilder(args);
 builder.Logging.ClearProviders(); // no automatic exception/request/body or Npgsql tracing logs
-builder.WebHost.ConfigureKestrel(k => k.Limits.MaxRequestBodySize=4096);
+using var rpc = new PrivateRpcConfiguration(Env);
+builder.WebHost.ConfigureKestrel(k => { k.Limits.MaxRequestBodySize=4096; rpc.ConfigureKestrel(k); });
 var json=new JsonSerializerOptions { PropertyNamingPolicy=JsonNamingPolicy.SnakeCaseLower };
 var forwardKey=Env("GATEWAY_ASSISTANT_KEY"); var callbackKey=Env("ASSISTANT_GATEWAY_KEY"); var gateway=Env("GATEWAY_URL");
 var config=new ProviderConfiguration(Env("OPENAI_API_KEY"),Env("OPENAI_MODEL"),Env("OPENAI_PRICE_MODEL"),Price("OPENAI_INPUT_USD_PER_MILLION"),Price("OPENAI_OUTPUT_USD_PER_MILLION"),Price("ASSISTANT_MAX_REQUEST_USD"));
@@ -43,9 +45,20 @@ using var gatewayClient=new HttpClient(new SocketsHttpHandler { AllowAutoRedirec
 using var providerClient=new HttpClient(new SocketsHttpHandler { AllowAutoRedirect=false }) { Timeout=TimeSpan.FromSeconds(25) };
 var embeddings=Env("ASSISTANT_RETRIEVAL_MODE")=="hybrid" ? new OpenAiEmbeddings(providerClient,Env("OPENAI_API_KEY"),Price("OPENAI_EMBEDDING_USD_PER_MILLION"),config.MaxCost) : null;
 var index=new PostgresPolicyIndex(data,embeddings); var provider=new OpenAiProvider(providerClient,config);
-var turn=new AssistantTurn(new GatewayBankReads(gatewayClient,gateway,callbackKey),index,provider);
-var permits=new SemaphoreSlim(4,4); var app=builder.Build();
-bool ConfigReady() => forwardKey.Length>=32 && callbackKey.Length>=32 && forwardKey!=callbackKey && Uri.TryCreate(gateway,UriKind.Absolute,out var uri) && uri.Scheme is "http" or "https" && config.Valid && (embeddings is null || Price("OPENAI_EMBEDDING_USD_PER_MILLION")>0);
+using var callbackChannel=rpc.OutboundEnabled ? rpc.CreateChannel(Env("GATEWAY_GRPC_TARGET")) : null;
+IBankReads bank=callbackChannel is null ? new GatewayBankReads(gatewayClient,gateway,callbackKey) : new GrpcGatewayBankReads(callbackChannel,callbackKey);
+var turn=new AssistantTurn(bank,index,provider);
+var permits=new SemaphoreSlim(4,4);
+bool ConfigReady() => AssistantRpcCredentials.ValidKey(forwardKey) && AssistantRpcCredentials.ValidKey(callbackKey) && forwardKey!=callbackKey && Uri.TryCreate(gateway,UriKind.Absolute,out var uri) && uri.Scheme is "http" or "https" && config.Valid && (embeddings is null || Price("OPENAI_EMBEDDING_USD_PER_MILLION")>0);
+async Task<bool> Ready(CancellationToken token) { try { return ConfigReady() && await index.Ready(token); } catch { return false; } }
+if (rpc.Enabled)
+{
+    builder.Services.AddSingleton(new AssistantRpcRuntime(turn,permits,Ready,ConfigReady));
+    builder.Services.AddSingleton(new AssistantRpcCredentials(forwardKey));
+    builder.Services.AddGrpc(options => { options.MaxReceiveMessageSize=4096; options.MaxSendMessageSize=32768; options.EnableDetailedErrors=false; options.Interceptors.Add<AssistantRpcCredentials>(); });
+}
+var app=builder.Build();
+if (rpc.Enabled) { app.MapGrpcService<AssistantRpcService>(); app.MapGrpcService<AssistantRpcHealth>(); }
 app.MapGet("/health/live",()=>Results.Json(new {status="live"}));
 app.MapGet("/health/ready",async (CancellationToken token)=>
 {
@@ -83,3 +96,5 @@ app.MapPost("/v1/assistant/messages",async (HttpContext context)=>
 });
 await app.RunAsync();
 public partial class Program { }
+
+

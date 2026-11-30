@@ -1,5 +1,16 @@
 <Project Sdk="Microsoft.NET.Sdk.Web">
   <PropertyGroup><TargetFramework>net10.0</TargetFramework><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><TreatWarningsAsErrors>true</TreatWarningsAsErrors></PropertyGroup>
-  <ItemGroup><PackageReference Include="Npgsql" Version="10.0.0" /></ItemGroup>
-  <ItemGroup><Compile Remove="tests/**/*.cs;evaluations/**/*.cs" /><Content Include="migrations/*.sql" CopyToOutputDirectory="PreserveNewest" /><Content Remove="tests/**;evaluations/**" /><None Remove="tests/**;evaluations/**" /></ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Npgsql" Version="10.0.0" />
+    <PackageReference Include="Grpc.AspNetCore.Server" Version="2.76.0" />
+    <PackageReference Include="Grpc.Net.Client" Version="2.76.0" />
+    <PackageReference Include="Grpc.Tools" Version="2.76.0" PrivateAssets="all" />
+    <PackageReference Include="Grpc.HealthCheck" Version="2.76.0" />
+    <PackageReference Include="Google.Protobuf" Version="3.33.1" />
+  </ItemGroup>
+  <ItemGroup>
+    <Protobuf Include="../rpc-contracts/assistant/src/main/proto/armoney/assistant/v1/assistant.proto" GrpcServices="Both" Link="Protos/assistant.proto" />
+    <Protobuf Include="../rpc-contracts/gateway/src/main/proto/armoney/gateway/v1/gateway_assistant.proto" GrpcServices="Both" Link="Protos/gateway_assistant.proto" />
+  </ItemGroup>
+  <ItemGroup><Compile Remove="tests/**/*.cs;evaluations/**/*.cs;rpc-tests/**/*.cs;process-acceptance/**/*.cs" /><Content Include="migrations/*.sql" CopyToOutputDirectory="PreserveNewest" /><Content Remove="tests/**;evaluations/**;rpc-tests/**;process-acceptance/**" /><None Remove="tests/**;evaluations/**;rpc-tests/**;process-acceptance/**" /></ItemGroup>
 </Project>

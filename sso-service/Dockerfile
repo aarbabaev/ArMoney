@@ -2,13 +2,21 @@
 # Digests were read from the official registries without pulling image layers.
 FROM gradle:8.14.3-jdk21@sha256:21bd311ed01360c189b8870c6b6e988199ff10f72d445d02fb39d3cff9da91d7 AS provider-build
 USER root
+# Build-stage only: reuse the distribution already supplied by this pinned image.
+ENV ARMONEY_PROVIDER_USE_INSTALLED_GRADLE=true
 WORKDIR /workspace
 COPY gradlew ./gradlew
 COPY gradle/wrapper/ ./gradle/wrapper/
+# Composite dependency build: explicit technical and wire inputs only, no environment or realm files.
+COPY settings.gradle build.gradle ./
+COPY platform-runtime/build.gradle ./platform-runtime/
+COPY platform-runtime/src/main/ ./platform-runtime/src/main/
+COPY rpc-contracts/ ./rpc-contracts/
 COPY sso-service/Dockerfile ./sso-service/Dockerfile
 COPY sso-service/provider/build.gradle sso-service/provider/settings.gradle sso-service/provider/package-provider.sh ./sso-service/provider/
 COPY sso-service/provider/src/ ./sso-service/provider/src/
 COPY sso-service/themes/armoney/login/ ./sso-service/themes/armoney/login/
+COPY sso-service/themes/armoney/email/ ./sso-service/themes/armoney/email/
 RUN bash sso-service/provider/package-provider.sh /provider-package
 
 FROM quay.io/keycloak/keycloak:26.7.4@sha256:82a77884f3af238beab1e7afd63b5f530e1b5c0590bd7aa60b40a40463e29b2c AS keycloak-build

@@ -24,12 +24,17 @@ public final class ProfileRoutes {
     public ProfileRoutes(ProfileService service, String key, VerificationProjectionConfiguration configuration,
             com.arman.bank.userservice.application.VerificationProjectionStore store,
             MigrationBaselineConfiguration migrationConfiguration, MigrationBaselineStore migrationStore) {
+        this(service,key,configuration,store,migrationConfiguration,migrationStore,null);
+    }
+    public ProfileRoutes(ProfileService service, String key, VerificationProjectionConfiguration configuration,
+            com.arman.bank.userservice.application.VerificationProjectionStore store,
+            MigrationBaselineConfiguration migrationConfiguration, MigrationBaselineStore migrationStore, UserBridgeBindings bridges) {
         this.service = java.util.Objects.requireNonNull(service);
         this.key = key;
         java.util.Objects.requireNonNull(configuration);
         if (configuration.enabled() && configuration.writers().containsValue(key))
             throw new IllegalArgumentException("Projection credential must be distinct");
-        this.projection = configuration.enabled()
+        this.projection = bridges != null ? bridges.projectionRoutes : configuration.enabled()
             ? new VerificationProjectionRoutes(java.util.Objects.requireNonNull(store), configuration) : null;
         java.util.Objects.requireNonNull(migrationConfiguration);
         if (migrationConfiguration.enabled()) {
@@ -44,7 +49,7 @@ public final class ProfileRoutes {
                 if (!java.util.Collections.disjoint(keyAliases(purposeKey), keyAliases(ordinaryKey)))
                     throw new IllegalArgumentException("Migration credential must be distinct");
         }
-        this.migration = migrationConfiguration.enabled()
+        this.migration = bridges != null ? bridges.migrationRoutes : migrationConfiguration.enabled()
             ? new MigrationBaselineRoutes(java.util.Objects.requireNonNull(migrationStore), migrationConfiguration) : null;
     }
     private static java.util.Set<String> keyAliases(String key) {

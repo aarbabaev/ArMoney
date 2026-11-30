@@ -26,6 +26,7 @@ public final class AuthService {
     private final String dummyHash;
     private final ManagedBankingService managed;
     private final java.util.function.BiPredicate<String,String> legacyPairs;
+    private final boolean historicalNoticeCapture;
 
     public AuthService(AuthStore store, PasswordHasher passwords, Clock clock, RegistrationProfiles profiles) {
         this(store,passwords,clock,profiles,null,null);
@@ -37,6 +38,7 @@ public final class AuthService {
         if((managed==null)!=(legacyPairs==null))throw new IllegalArgumentException("Incomplete managed routing");
         this.managed=managed;this.legacyPairs=legacyPairs;
         this.store = store;
+        historicalNoticeCapture=store.historicalNoticesEnabled();
         this.passwords = passwords;
         this.clock = clock;
         this.profiles = java.util.Objects.requireNonNull(profiles);
@@ -87,7 +89,7 @@ public final class AuthService {
         boolean valid = passwords.verify(password, credentials.map(AuthStore.Credentials::passwordHash).orElse(dummyHash));
         if (!valid || credentials.isEmpty()) throw new AuthFailure(UNAUTHORIZED);
         provision(credentials.get().identity());
-        return createSession(credentials.get().identity().id());
+        return createSession(credentials.get().identity().id(),null,credentials.get());
     }
 
     public Session sso(String token, SsoTokens provider) {
@@ -105,7 +107,7 @@ public final class AuthService {
         }
         var identity = store.externalIdentity(principal);
         provision(identity);
-        return createSession(identity.id());
+        return createSession(identity.id(),principal);
     }
 
     /** Historical 30-minute response contract stays unchanged; managed expiry is never overstated or negative. */
@@ -136,12 +138,19 @@ public final class AuthService {
     }
 
     private Session createSession(UUID identityId) {
+        return createSession(identityId,null);
+    }
+    private Session createSession(UUID identityId,SsoTokens.Principal principal) {
+        return createSession(identityId,principal,null);
+    }
+    private Session createSession(UUID identityId,SsoTokens.Principal principal,AuthStore.Credentials credentials) {
         byte[] bytes = new byte[32];
         random.nextBytes(bytes);
         var token = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
         var now = clock.instant();
         var expiry = now.plus(Duration.ofMinutes(30));
-        store.saveSession(digest(token), identityId, now, expiry);
+        if(historicalNoticeCapture)store.saveHistoricalSession(digest(token),identityId,now,expiry,principal,credentials);
+        else store.saveSession(digest(token),identityId,now,expiry);
         return new Session(token, expiry);
     }
 

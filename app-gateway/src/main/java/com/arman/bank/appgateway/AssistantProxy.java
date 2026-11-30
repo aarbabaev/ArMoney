@@ -25,7 +25,17 @@ public final class AssistantProxy implements AutoCloseable {
         .followRedirects(HttpClient.Redirect.NEVER).build();
     private final Semaphore turns = new Semaphore(4), reads = new Semaphore(16);
     private final AssistantDelegations delegations = new AssistantDelegations();
-    private final AssistantRateLimit quota;
+    private final GatewayAdmission quota;
+    private final boolean ownsQuota;
+    private final GatewayRpcClients coreRpc;
+    private final AssistantResponder responder;
+
+    /** Turn invocation only; no bank identity is included in this transport port. */
+    interface AssistantResponder {
+        AssistantAnswer respond(String message, String delegation, long deadline) throws Exception;
+    }
+    interface AnswerBody { JsonNode get() throws Exception; }
+    record AssistantAnswer(int status, AnswerBody body) {}
 
     public AssistantProxy(URI auth, URI wallets, URI payments, String internalKey,
                           URI assistant, String outboundKey, String inboundKey) {
@@ -33,7 +43,24 @@ public final class AssistantProxy implements AutoCloseable {
     }
     AssistantProxy(URI auth, URI wallets, URI payments, String internalKey,
                    URI assistant, String outboundKey, String inboundKey, Clock clock) {
-        this.quota = new AssistantRateLimit(Objects.requireNonNull(clock));
+        this(auth, wallets, payments, internalKey, assistant, outboundKey, inboundKey, clock, null, null);
+    }
+    AssistantProxy(URI auth, URI wallets, URI payments, String internalKey,
+                   URI assistant, String outboundKey, String inboundKey, Clock clock,
+                   GatewayRpcClients coreRpc, AssistantResponder responder) {
+        this(auth, wallets, payments, internalKey, assistant, outboundKey, inboundKey, clock, coreRpc, responder,
+            GatewayAdmission.local(clock), true);
+    }
+    AssistantProxy(URI auth, URI wallets, URI payments, String internalKey,
+                   URI assistant, String outboundKey, String inboundKey, Clock clock,
+                   GatewayRpcClients coreRpc, AssistantResponder responder, GatewayAdmission quota) {
+        this(auth, wallets, payments, internalKey, assistant, outboundKey, inboundKey, clock, coreRpc, responder, quota, false);
+    }
+    private AssistantProxy(URI auth, URI wallets, URI payments, String internalKey,
+                   URI assistant, String outboundKey, String inboundKey, Clock clock,
+                   GatewayRpcClients coreRpc, AssistantResponder responder, GatewayAdmission quota, boolean ownsQuota) {
+        this.coreRpc = coreRpc; this.responder = responder;
+        this.quota = Objects.requireNonNull(quota); this.ownsQuota = ownsQuota; Objects.requireNonNull(clock);
         this.auth = origin(auth); this.wallets = origin(wallets); this.payments = origin(payments);
         this.internalKey = key(internalKey);
         this.assistant = assistant == null ? null : origin(assistant);
@@ -60,6 +87,7 @@ public final class AssistantProxy implements AutoCloseable {
         config.routes.get("/v1/internal/assistant/payments/page", ctx -> tool(ctx, "payments"));
     }
     int activeDelegations() { return delegations.size(); }
+    void beginDrain() { delegations.stopCreating(); }
     private void message(Context ctx) {
         ctx.header("Cache-Control", "no-store");
         AssistantDelegations.Turn turn = null;
@@ -76,24 +104,31 @@ public final class AssistantProxy implements AutoCloseable {
             if (body.get("message").textValue().isBlank()) throw failure(400);
             UUID owner = identity(bearer, deadline);
             if (assistant == null) throw failure(503);
-            if (!quota.allow(owner)) { ctx.header("Retry-After", "60"); throw failure(429); }
+            var decision = quota.assistant(owner);
+            if (decision == GatewayAdmission.Decision.UNAVAILABLE) throw failure(503);
+            if (decision == GatewayAdmission.Decision.EXHAUSTED) { ctx.header("Retry-After", "60"); throw failure(429); }
             if (!turns.tryAcquire()) throw failure(429);
             admitted = true;
             turn = delegations.create(bearer, owner, deadline);
+            AssistantAnswer answer;
+            if (responder != null) {
+                answer = responder.respond(body.get("message").textValue(), turn.handle, deadline);
+            } else {
             HttpRequest request = HttpRequest.newBuilder(assistant.resolve("/v1/assistant/messages"))
                 .header("Content-Type", "application/json").header("X-Gateway-Assistant-Key", outboundKey)
                 .header("X-Assistant-Delegation", turn.handle)
                 .timeout(remaining(deadline, 30)).POST(HttpRequest.BodyPublishers.ofByteArray(ctx.bodyAsBytes())).build();
             var response = send(request, 32768, deadline, 30);
+            answer = new AssistantAnswer(response.statusCode(), () -> parse(response));
+            }
             UUID finalOwner = identity(bearer, deadline);
             if (!owner.equals(finalOwner)) throw failure(503);
-            if (response.statusCode() != 200) {
-                int status = response.statusCode();
+            if (answer.status() != 200) {
                 // Service-side tool revocation is confirmed by the final auth check above.
-                if (status == 429) throw failure(429);
+                if (answer.status() == 429) throw failure(429);
                 throw failure(503);
             }
-            JsonNode result = parse(response);
+            JsonNode result = answer.body().get();
             validateReply(result, turn);
             InternalHttp.reply(ctx, 200, result);
         } catch (Rejected e) { error(ctx, e.status); }
@@ -103,7 +138,6 @@ public final class AssistantProxy implements AutoCloseable {
     }
     private void tool(Context ctx, String kind) {
         ctx.header("Cache-Control", "no-store");
-        boolean admitted = false;
         try {
             if (assistant == null || !credential(single(ctx, "X-Assistant-Gateway-Key"), inboundKey)) throw failure(401);
             String handle = single(ctx, "X-Assistant-Delegation");
@@ -112,6 +146,22 @@ public final class AssistantProxy implements AutoCloseable {
             if (ctx.bodyAsBytes().length != 0) throw failure(400);
             if (kind.equals("payments") ? !"limit=50".equals(ctx.queryString()) : ctx.queryString() != null) throw failure(400);
             String id = kind.equals("balance") ? uuid(ctx.pathParam("id")).toString() : null;
+            InternalHttp.reply(ctx, 200, executeRead(handle, kind, id));
+        } catch (Rejected e) { error(ctx, e.status); }
+        catch (IllegalArgumentException e) { error(ctx, 400); }
+        catch (InterruptedException e) { Thread.currentThread().interrupt(); error(ctx, 503); }
+        catch (Exception e) { error(ctx, 503); }
+    }
+    /** Shared read/grounding seam. Handle authority is always resolved in this gateway process. */
+    ObjectNode executeRead(String handle, String kind, String id) throws Exception {
+        boolean admitted = false;
+        try {
+            if (assistant == null || handle == null || !handle.matches("[A-Za-z0-9_-]{43}")) throw failure(401);
+            if (!Set.of("wallets", "balance", "payments").contains(kind)) throw failure(400);
+            if (kind.equals("balance")) {
+                if (id == null) throw failure(400);
+                id = uuid(id).toString();
+            }
             var turn = delegations.acquire(handle);
             if (turn == null) throw failure(401);
             if (!reads.tryAcquire()) throw failure(429);
@@ -124,6 +174,15 @@ public final class AssistantProxy implements AutoCloseable {
                 default -> "/v1/payments/page?limit=50";
             };
             URI destination = kind.equals("payments") ? payments : wallets;
+            JsonNode data;
+            if (coreRpc != null) {
+                var reply = coreRpc.assistantRead(kind, owner, id, remaining(turn.deadline, 8));
+                if (reply.status() != 200) {
+                    int status = reply.status();
+                    throw failure(status == 400 || status == 404 || status == 409 || status == 429 ? status : 503);
+                }
+                data = InternalHttp.JSON.valueToTree(reply.body());
+            } else {
             var response = send(HttpRequest.newBuilder(destination.resolve(path)).timeout(remaining(turn.deadline, 8))
                 .header("X-Service-Key", internalKey).header("X-Identity-Id", owner.toString()).GET().build(), 131072, turn.deadline, 9);
             if (!turn.open || System.nanoTime() >= turn.deadline) throw failure(401);
@@ -131,21 +190,24 @@ public final class AssistantProxy implements AutoCloseable {
                 int status = response.statusCode();
                 throw failure(status == 400 || status == 404 || status == 409 || status == 429 ? status : 503);
             }
-            JsonNode data = parse(response);
+            data = parse(response);
+            }
             ObjectNode projected = switch (kind) {
                 case "wallets" -> projectWallets(data, owner);
                 case "balance" -> projectBalance(data, id, turn);
                 default -> projectPayments(data, owner, turn);
             };
             if (!turn.open || System.nanoTime() >= turn.deadline) throw failure(401);
-            InternalHttp.reply(ctx, 200, projected);
-        } catch (Rejected e) { error(ctx, e.status); }
-        catch (IllegalArgumentException e) { error(ctx, 400); }
-        catch (InterruptedException e) { Thread.currentThread().interrupt(); error(ctx, 503); }
-        catch (Exception e) { error(ctx, 503); }
+            return projected;
+        }
         finally { if (admitted) reads.release(); }
     }
     private UUID identity(String bearer, long deadline) throws Exception {
+        if (coreRpc != null) {
+            try { return coreRpc.validate(bearer, remaining(deadline, 5)).owner(); }
+            catch (GatewayRpcClients.InvalidSession invalid) { throw failure(401); }
+            catch (RuntimeException unavailable) { throw failure(503); }
+        }
         var response = send(HttpRequest.newBuilder(auth.resolve("/v1/auth/me")).timeout(remaining(deadline, 5))
             .header("X-Service-Key", internalKey).header("Authorization", bearer).GET().build(), 4096, deadline, 6);
         if (response.statusCode() == 401) throw failure(401);
@@ -226,7 +288,7 @@ public final class AssistantProxy implements AutoCloseable {
             for (JsonNode row : facts.get("wallets")) {
                 exact(row, "wallet_id", "currency", "balance_minor"); String id = uuidText(row.get("wallet_id"));
                 choice(row.get("currency"), "AED"); amount(row.get("balance_minor"), 0);
-                if (!ids.add(id) || !row.equals(turn.balances.get(id))) throw failure(503);
+                if (!ids.add(id) || !sameFact(row, turn.balances.get(id), "balance_minor")) throw failure(503);
             }
         }
         JsonNode payment = facts.get("last_transaction");
@@ -234,7 +296,7 @@ public final class AssistantProxy implements AutoCloseable {
             exact(payment, "id", "created_at", "currency", "amount_minor", "direction", "status"); uuidText(payment.get("id"));
             timestamp(payment.get("created_at")); choice(payment.get("currency"), "AED"); amount(payment.get("amount_minor"), 1);
             choice(payment.get("direction"), "incoming", "outgoing"); choice(payment.get("status"), "PENDING", "COMPLETED", "REJECTED");
-            if (!turn.historyRead || !payment.equals(turn.latestPayment)) throw failure(503);
+            if (!turn.historyRead || !sameFact(payment, turn.latestPayment, "amount_minor")) throw failure(503);
         }
         if (data.get("outcome").textValue().equals("empty_history") && (!turn.historyRead || turn.latestPayment != null)) throw failure(503);
         array(data.get("provenance"), 3); Set<String> sources = new HashSet<>();
@@ -247,6 +309,15 @@ public final class AssistantProxy implements AutoCloseable {
     private static JsonNode parse(HttpResponse<byte[]> response) throws IOException {
         if (!jsonType(response.headers().firstValue("Content-Type").orElse(null))) throw failure(503);
         JsonNode data = InternalHttp.JSON.readTree(response.body()); if (data == null) throw failure(503); return data;
+    }
+    /** JSON parsers choose IntNode for small values; protobuf int64 always yields LongNode.
+     * Compare validated integer fils exactly without making tree implementation types authoritative. */
+    private static boolean sameFact(JsonNode supplied, JsonNode observed, String amountField) {
+        if (observed == null) return false;
+        ObjectNode left = supplied.deepCopy(), right = observed.deepCopy();
+        left.put(amountField, supplied.get(amountField).longValue());
+        right.put(amountField, observed.get(amountField).longValue());
+        return left.equals(right);
     }
     private static boolean jsonType(String value) { return value != null && value.split(";", 2)[0].strip().equalsIgnoreCase("application/json"); }
     private static String single(Context ctx, String name) {
@@ -287,6 +358,9 @@ public final class AssistantProxy implements AutoCloseable {
     }
     private static Duration remaining(long deadline, int maxSeconds) throws IOException {
         long nanos = Math.min(deadline - System.nanoTime(), Duration.ofSeconds(maxSeconds).toNanos());
+        var context = io.grpc.Context.current();
+        if (context.isCancelled()) throw new IOException("Call cancelled");
+        if (context.getDeadline() != null) nanos = Math.min(nanos, context.getDeadline().timeRemaining(TimeUnit.NANOSECONDS));
         if (nanos <= 0) throw new IOException("Deadline exceeded"); return Duration.ofNanos(nanos);
     }
     private HttpResponse<byte[]> send(HttpRequest request, int limit, long deadline, int seconds) throws IOException, InterruptedException {
@@ -296,7 +370,7 @@ public final class AssistantProxy implements AutoCloseable {
         catch (IOException | InterruptedException e) { future.cancel(true); throw e; }
     }
     private static Rejected failure(int status) { return new Rejected(status); }
-    private static final class Rejected extends RuntimeException { final int status; Rejected(int status) { this.status = status; } }
+    static final class Rejected extends RuntimeException { final int status; Rejected(int status) { this.status = status; } }
     private static void error(Context ctx, int status) {
         if (status == 429 && ctx.res().getHeader("Retry-After") == null) ctx.header("Retry-After", "1");
         InternalHttp.reply(ctx, status, Map.of("error", switch (status) {
@@ -321,5 +395,5 @@ public final class AssistantProxy implements AutoCloseable {
         public void onError(Throwable error) { if (!failed) delegate.onError(error); }
         public void onComplete() { if (!failed) delegate.onComplete(); }
     }
-    @Override public void close() { delegations.clear(); quota.clear(); client.close(); }
+    @Override public void close() { delegations.clear(); try { if (ownsQuota) quota.close(); } finally { client.close(); } }
 }

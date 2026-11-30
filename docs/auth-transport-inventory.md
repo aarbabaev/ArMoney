@@ -1,5 +1,9 @@
 # Auth and OIDC transport inventory
 
+> Historical HTTP classification at the recorded baseline below. Current RPC/Saga
+> candidate implementation and remaining acceptance gates are maintained in
+> [ADR 0062](adr/0062-private-grpc-contracts.md) and [ARCHITECTURE.md](../ARCHITECTURE.md).
+
 Source-reviewed against available main `af1f7975a4ef888000c88e88fbd83ade919b1776` on 2026-10-16, from
 `docs/internal-call-inventory` (worktree base `457024e6`). This is preparatory classification
 for #25, not a transport migration or runtime verification. Only committed source

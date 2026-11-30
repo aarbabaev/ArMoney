@@ -37,6 +37,7 @@ final class LegacyMigrationUserStageFixture implements AutoCloseable {
         .connectTimeout(Duration.ofSeconds(2)).followRedirects(HttpClient.Redirect.NEVER).build()
     private Process child
     private Thread outputDrainer
+    private volatile String startupOutputCategory = 'NONE'
     private volatile boolean closed
 
     static LegacyMigrationUserStageFixture launch(Path repositoryRoot,
@@ -157,13 +158,21 @@ final class LegacyMigrationUserStageFixture implements AutoCloseable {
             USER_TO_AUTH_MIGRATION_USER_MUTATION_KEY: mutationKey
         ])
         child = builder.redirectErrorStream(true).start()
-        // Drain without retaining or exposing potentially sensitive process output.
-        // Memory remains bounded regardless of the amount emitted by the child.
+        // Retain only a bounded private overlap while identifying fixed categories;
+        // no raw child bytes, lines or exception messages enter test evidence.
         outputDrainer = new Thread({
             try {
                 child.inputStream.withCloseable { stream ->
                     byte[] chunk = new byte[4096]
-                    while (stream.read(chunk) != -1) { /* discard private child output */ }
+                    String overlap = ''
+                    int size
+                    while ((size=stream.read(chunk)) != -1) {
+                        String sample=overlap+new String(chunk,0,size,java.nio.charset.StandardCharsets.ISO_8859_1)
+                        String category=startupCategory(sample)
+                        if(category!='NONE' && (startupOutputCategory in ['NONE','OTHER_EXCEPTION'] || category=='OUT_OF_MEMORY'))
+                            startupOutputCategory=category
+                        overlap=sample.substring(Math.max(0,sample.length()-128))
+                    }
                 }
             } catch (IOException ignored) { }
         } as Runnable, 'legacy-migration-user-output')
@@ -171,22 +180,44 @@ final class LegacyMigrationUserStageFixture implements AutoCloseable {
         outputDrainer.start()
     }
 
+    @PackageScope static String startupCategory(String sample) {
+        String lower=sample.toLowerCase(Locale.ROOT)
+        if(lower.contains('outofmemoryerror'))return 'OUT_OF_MEMORY'
+        if(lower.contains('bindexception')||lower.contains('address already in use'))return 'BIND'
+        if(lower.contains('classnotfoundexception')||lower.contains('noclassdeffounderror')||lower.contains('could not find or load main class'))return 'CLASSPATH'
+        if(lower.contains('psqlexception')||lower.contains('sqlexception')||lower.contains('hikaripool')&&lower.contains('exception'))return 'JDBC'
+        if(lower.contains('illegalargumentexception'))return 'CONFIGURATION'
+        if(lower.contains('exception')||lower.contains('error'))return 'OTHER_EXCEPTION'
+        return 'NONE'
+    }
+
     private void awaitReady() {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+        int lastStatus=-1
+        String transport='NONE'
         while (child.isAlive() && System.nanoTime() < deadline) {
             def pending = null
             try {
                 def request = HttpRequest.newBuilder(endpoint.resolve('/health/ready'))
                     .timeout(Duration.ofSeconds(2)).GET().build()
                 pending = client.sendAsync(request, HttpResponse.BodyHandlers.discarding())
-                if (pending.get(2, TimeUnit.SECONDS).statusCode() == 200 && child.isAlive()) return
+                lastStatus=pending.get(2, TimeUnit.SECONDS).statusCode()
+                transport='NONE'
+                if (lastStatus == 200 && child.isAlive()) return
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt()
                 throw new IllegalStateException('User fixture startup interrupted')
-            } catch (Exception ignored) { }
+            } catch (java.util.concurrent.TimeoutException ignored) { transport='TIMEOUT' }
+            catch (Exception ignored) { transport='TRANSPORT' }
             finally { pending?.cancel(true) }
             Thread.sleep(25)
         }
+        boolean alive=child.isAlive()
+        // A terminated process has a stable exit value; no raw output is disclosed.
+        int exit=alive ? -1 : child.exitValue()
+        System.err.println('armoney_test_user_startup child_alive='+alive+' exit_code='+exit+
+            ' last_http_status='+lastStatus+' reason='+(alive?'STARTUP_TIMEOUT':'CHILD_EXIT')+
+            ' transport='+transport+' output_category='+startupOutputCategory)
         throw new IllegalStateException('Actual isolated UserMain failed readiness; child output suppressed')
     }
 

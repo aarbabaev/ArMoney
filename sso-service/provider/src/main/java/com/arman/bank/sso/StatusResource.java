@@ -16,6 +16,10 @@ public final class StatusResource {
     private static final org.jboss.logging.Logger LOG=org.jboss.logging.Logger.getLogger(StatusResource.class);
     private static Response enrollmentRejected(EnrollmentRejection reason,int status){LOG.warn(reason.name());return empty(status);}
     private final KeycloakSession session;
+    private java.util.function.BooleanSupplier rpcReady=()->false;
+    StatusResource(KeycloakSession session,java.util.function.BooleanSupplier ready){this(session);this.rpcReady=ready;}
+    @GET @Path("rpc-ready") @Produces(MediaType.APPLICATION_JSON)
+    public Response rpcReadiness(){return Response.status(rpcReady.getAsBoolean()?200:503).type(MediaType.APPLICATION_JSON_TYPE).header("Cache-Control", "no-store").build();}
     private final java.util.function.Supplier<String> statusKey;
     private final java.util.function.Supplier<String> bindingKey;
     private final java.util.function.BooleanSupplier enrollmentEnabled;

@@ -1,0 +1,97 @@
+syntax = "proto3";
+package armoney.auth.v1;
+option java_package = "com.arman.bank.rpc.auth.v1";
+option java_multiple_files = true;
+option java_outer_classname = "AuthContract";
+
+// Wire artifacts only. Trusted requester, service credentials and bearer context
+// are authenticated metadata, never authority inferred from request fields.
+// Optional scalars distinguish absence from default values. Adapters must reject
+// missing required values, UNSPECIFIED/unknown enums and noncanonical UUIDs.
+// All monetary int64 values are AED fils; no conversion is defined.
+
+service AuthRpc {
+  rpc Register(RegisterRequest) returns (RegistrationReply);
+  rpc Login(LoginRequest) returns (SessionReply);
+  rpc ExchangeSso(Empty) returns (SessionReply);
+  rpc ValidateSession(Empty) returns (IdentityReply);
+  rpc Logout(Empty) returns (EmptyReply);
+  rpc GetEmailContact(EmailContactRequest) returns (EmailContactReply);
+  rpc GetSmsContact(SmsContactRequest) returns (SmsContactReply);
+}
+message Empty {}
+enum RejectionCode {
+  REJECTION_CODE_UNSPECIFIED = 0;
+  INVALID_REQUEST = 1;
+  INVALID_CREDENTIALS = 2;
+  REGISTRATION_CONFLICT = 3;
+  TOO_MANY_ATTEMPTS = 4;
+  SERVER_BUSY = 5;
+  BAD_REQUEST_REJECTED = 6;
+  UNAUTHORIZED_REJECTED = 7;
+  NOT_FOUND_REJECTED = 8;
+  PAYLOAD_TOO_LARGE_REJECTED = 9;
+  SERVICE_UNAVAILABLE = 10;
+  SMS_CONTACT_NOT_FOUND = 11; // HTTP 404 sms_contact_not_found.
+  SMS_CONTACT_UNVERIFIED = 12; // HTTP 409 sms_contact_unverified.
+}
+// Each code has one documented HTTP status/error pair; never a free-form tunnel.
+// retry_after_seconds is present only where the existing HTTP response sets it.
+message Rejection {
+  optional RejectionCode code = 1;
+  optional int32 retry_after_seconds = 2;
+}
+
+message RegisterRequest {
+  optional string email = 1;
+  optional string password = 2; // Sensitive: never log message.toString().
+  optional string phone_number = 3;
+}
+message LoginRequest {
+  optional string email = 1;
+  optional string password = 2; // Sensitive: never log message.toString().
+}
+// ExchangeSso uses the provider bearer in authenticated metadata, not a user ID.
+message Session {
+  optional string access_token = 1; // Sensitive response: never log.
+  optional string token_type = 2; // Existing HTTP value is Bearer.
+  optional int64 expires_in = 3;
+  optional string expires_at = 4; // ISO-8601 Instant, unchanged HTTP precision.
+}
+message Identity {
+  optional string id = 1;
+  optional string email = 2; // Absent maps to existing JSON null.
+}
+message EmailContactRequest {
+  optional string target_identity_id = 1; // Lookup subject, not requester authority.
+}
+message EmailContact {
+  optional string email = 1; // Absent maps to JSON null, not an unverified address.
+  optional bool verified = 2; // Presence required even when false.
+}
+message SmsContactRequest { optional string target_identity_id = 1; }
+message SmsContact {
+  optional string identity_id = 1;
+  optional string phone_number = 2;
+  optional bool phone_verified = 3; // Presence required, success value must be true.
+  optional int64 contact_version = 4; // Required positive durable Auth contact version.
+}
+message SmsContactReply {
+  oneof result { SmsContact contact = 1; Rejection rejection = 2; }
+}
+message RegistrationProcessed {}
+message RegistrationReply {
+  oneof result { RegistrationProcessed processed = 1; Rejection rejection = 2; }
+}
+message SessionReply {
+  oneof result { Session session = 1; Rejection rejection = 2; }
+}
+message IdentityReply {
+  oneof result { Identity identity = 1; Rejection rejection = 2; }
+}
+message EmailContactReply {
+  oneof result { EmailContact contact = 1; Rejection rejection = 2; }
+}
+message EmptyReply {
+  oneof result { Empty success = 1; Rejection rejection = 2; }
+}

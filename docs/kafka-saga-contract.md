@@ -1,8 +1,10 @@
 # Proposed Kafka and payment Saga contract
 
-Status: #30 design only. No topics, Kafka clients, Saga tables or broker deployment
-are implemented by this document. #31/#32 own implementation and verification;
-their assignments must freeze schemas and operational settings before code.
+Status: #30 defines the contract; #31 supplies the optional private infrastructure.
+The current #32 candidate implements service-owned Kafka clients and Saga/outbox/
+inbox persistence behind explicit switches. Integrated broker/failure acceptance
+and deployment remain separate gates; this document alone is not execution evidence.
+[ADR 0061](adr/0061-durable-kafka-payment-saga.md) records implementation boundaries.
 [ADR 0022](adr/0022-kafka-payment-saga.md) records the decision.
 
 ## Current boundaries
@@ -177,8 +179,8 @@ Inbox identity/hash tombstones and stable client/ledger idempotency records rema
 for the lifetime in which a payment may be replayed. No automatic deletion of
 those identities is part of #31/#32. Any later retention policy must cover topic,
 backup restore and operator replay horizons together; shortening it needs review.
-Quarantine metadata follows the same replay window with restricted access and
-bounded encrypted payload retention. Financial record retention needs a separate
+Quarantine retains only payload hashes and closed reason/topic/offset metadata,
+with restricted access and no arbitrary raw or encrypted payload body. Financial record retention needs a separate
 approved policy; broker deletion is not financial erasure.
 
 After broker loss, reconcile all nonterminal Sagas against authoritative ledger
@@ -271,7 +273,7 @@ changed payload needs a separately reviewed correction contract.
    cohort is terminal and retention gates are met. Reverting to an old binary
    that cannot understand Saga ownership is not a safe rollback plan.
 
-## Failure acceptance matrix (required, not executed)
+## Failure acceptance matrix (required; execution evidence belongs to the delivery PR)
 
 Use disposable Kafka and real PostgreSQL with synthetic clearing-funded balanced
 fixtures. CI must run the required repository checks and applicable isolated

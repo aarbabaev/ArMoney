@@ -46,8 +46,13 @@ public final class PostgresMigrationFinalAckStore implements AutoCloseable {
     private final PostgresMigrationBankingEligibilityStore consumer;
     private final String actor;
     private final URI userOrigin;
+    private GrpcUserBridges rpc;
     public PostgresMigrationFinalAckStore(Database database,LegacyMigrationCrypto accountCrypto,LegacyMigrationManagedProofCrypto crypto,PostgresLegacyMigrationFinalizationStore journals,PostgresLegacyMigrationOtpStore otp,MigrationBindingSqlPort binding,PostgresMigrationBankingEligibilityStore consumer,String actor,String publicationKey){
         this(database,accountCrypto,crypto,journals,otp,binding,consumer,actor,publicationKey,USER,newClient(publicationKey,actor,database,accountCrypto,crypto,journals,otp,binding,consumer));
+    }
+    PostgresMigrationFinalAckStore(Database database,LegacyMigrationCrypto accountCrypto,LegacyMigrationManagedProofCrypto crypto,PostgresLegacyMigrationFinalizationStore journals,PostgresLegacyMigrationOtpStore otp,MigrationBindingSqlPort binding,PostgresMigrationBankingEligibilityStore consumer,String actor,String publicationKey,AuthOutboundSettings outbound){
+        this(database,accountCrypto,crypto,journals,otp,binding,consumer,actor,publicationKey,USER,outbound.selected()?null:newClient(publicationKey,actor,database,accountCrypto,crypto,journals,otp,binding,consumer));
+        if(outbound.selected())rpc=GrpcUserBridges.publication(outbound,USER,publicationKey);
     }
     private static HttpClient newClient(String key,String actor,Object... dependencies){for(Object dependency:dependencies)Objects.requireNonNull(dependency);if(actor==null||!actor.matches("[A-Za-z0-9_-]{1,64}")||key==null||!key.matches("[!-~]{32,256}"))throw new IllegalArgumentException("Invalid migration publication credential");return HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(Duration.ofSeconds(2)).followRedirects(HttpClient.Redirect.NEVER).build();}
     private PostgresMigrationFinalAckStore(Database database,LegacyMigrationCrypto accountCrypto,LegacyMigrationManagedProofCrypto crypto,PostgresLegacyMigrationFinalizationStore journals,PostgresLegacyMigrationOtpStore otp,MigrationBindingSqlPort binding,PostgresMigrationBankingEligibilityStore consumer,String actor,String publicationKey,URI origin,HttpClient http){
@@ -61,6 +66,13 @@ public final class PostgresMigrationFinalAckStore implements AutoCloseable {
     private static long remaining(long started){long elapsed=System.nanoTime()-started;if(elapsed<0||elapsed>=BUDGET)throw new Failure(Error.UNAVAILABLE);return BUDGET-elapsed;}
     private Map<String,Object> call(String operation,Map<String,Object> tuple,long started){
         check();if(!Set.of("user-publish","user-publication-result","user-resolve").contains(operation))throw new Failure(Error.UNAVAILABLE);
+        if(rpc!=null){
+            try{var reply=rpc.publication(operation,tuple,Duration.ofNanos(remaining(started)));check();remaining(started);return reply;}
+            catch(GrpcUserBridges.Rejected rejected){
+                if(operation.equals("user-resolve")&&rejected.status==429){synchronized(this){releaseStarted=System.nanoTime();releaseDelay=60_000_000_000L;}throw new Failure(Error.RATE_LIMITED);}
+                throw new Failure(Error.UNAVAILABLE);
+            }catch(Failure rejected){throw rejected;}catch(RuntimeException unavailable){throw new Failure(Error.UNAVAILABLE);}
+        }
         Body body=new Body();CompletableFuture<HttpResponse<byte[]>> future=null;
         try{
             byte[] bytes=JSON.writeValueAsBytes(tuple);if(bytes.length>12288)throw new Failure(Error.UNAVAILABLE);
@@ -339,6 +351,6 @@ public final class PostgresMigrationFinalAckStore implements AutoCloseable {
         public synchronized void onComplete(){if(!ended){ended=true;result.complete(bytes.toByteArray());bytes.reset();}}
         synchronized void cancel(){if(!ended){ended=true;if(subscription!=null)subscription.cancel();bytes.reset();result.completeExceptionally(new Failure(Error.UNAVAILABLE));}}
     }
-    @Override public void close(){closed=true;pending.forEach(f->f.cancel(true));bodies.forEach(Body::cancel);http.shutdownNow();try{http.awaitTermination(Duration.ofSeconds(2));}catch(InterruptedException interrupted){Thread.currentThread().interrupt();}}
+    @Override public void close(){closed=true;if(rpc!=null){rpc.close();return;}pending.forEach(f->f.cancel(true));bodies.forEach(Body::cancel);http.shutdownNow();try{http.awaitTermination(Duration.ofSeconds(2));}catch(InterruptedException interrupted){Thread.currentThread().interrupt();}}
     @Override public String toString(){return "MigrationFinalAckStore[redacted]";}
 }

@@ -198,3 +198,103 @@ switching configuration must not turn an existing Sandbox retry into real mail.
 ## Registration verification presentation
 
 The Auth registration verification email renderer supplies a plain-text part followed by an HTML alternative using the existing Mailtrap Sandbox SMTP transport. It accepts only a six-digit code and uses a generic greeting; it does not infer a profile or legal name before identity verification. SMS content is unchanged. This source change retains the existing default-off delivery gate. Sixty focused renderer/transport/SMTP tests and thirteen isolated SMTP/TLS/PostgreSQL acceptance tests passed. Full Auth checks passed 633 tests across 37 suites with no failures, errors or skips. Exact-head CI and runtime/mailbox rendering remain unverified, and it does not add or activate login notification persistence or workers.
+
+The paragraph above records the original registration-template increment. The
+current integration adds the separate managed-login producer described below;
+its delivery PR records fresh tests and deployment evidence.
+
+## Managed interactive login presentation and delivery
+
+See [ADR 0060](adr/0060-managed-login-email-notifications.md).
+`AUTH_LOGIN_NOTIFICATIONS_ENABLED=false` is the default. Enabling it requires
+the existing managed banking key ring and Mailtrap Sandbox SMTP credentials.
+This switch gates capture and dispatch together; it does not enable OTP, change
+authentication factors or backfill historical login events.
+
+Only a newly accepted managed bank-native interactive login captures a notice,
+atomically with its session and trusted event consumption. Ordinary validation,
+refresh, reused/replayed events, failed login and migration-purpose authentication
+do not produce mail. A later genuine bank-native login by a migrated owner can
+qualify. Historical unmanaged paths without interactive evidence remain outside
+this producer's scope.
+
+The separate historical extension in
+[ADR 0067](adr/0067-historical-login-notice-capture.md) is an implementation candidate;
+it is not deployed or accepted evidence for those paths. It uses a durable,
+ownerless provider-event candidate and genuine Auth session activation without
+adding JWT claims or enabling managed cutover. Recipient authority comes from a
+fresh event-bound provider contact check before every delivery attempt. Accounts
+without independently verified email cannot receive guessed-address notices.
+
+Auth supplies the verified recipient and checks current local contact/authority
+and originating event/source eligibility before delivery. Ordinary logout or
+session expiry does not erase a committed successful-login event. Stale work is retired,
+never redirected to a new address. An optional owner-matched User profile display
+name is presentation only; malformed/unavailable data falls back to a generic
+greeting. Registration and provider verification use generic greetings because
+verified legal names are not available at that stage.
+
+The login message contains genuine UTC event time, equivalent HTML/plain content
+and a safe sign-in description. No password, token, OTP, invented IP/location or
+device, tracking pixel or remote image is included. Encrypted delivery payloads,
+fenced retries and privacy expiry are separate from login success. Retain key
+versions needed by pending work during rotation. Terminal outcomes erase delivery
+payloads immediately; the worker expires pending payloads after 24 hours and
+cleans seven-day pseudonymous deduplication tombstones. Stopping or disabling the
+worker delays physical cleanup, since no autonomous database timer runs it.
+Use normal operational key rotation to bound encryption volume; random 96-bit
+nonces are not claimed globally unique over a key's lifetime. SMTP ambiguity can duplicate
+delivery; a pre-send contact check cannot prevent a contact change immediately
+after the check. An SMTP outage cannot undo an already committed login.
+
+## Historical login notice candidate
+
+The separate historical path preserves existing account admission. Activation
+is pending exact-head provider/Auth/SMTP acceptance and deployment. It does not
+require managed cutover, change JWTs or verify an existing email by migration.
+An account without independently verified email has a durable exclusion.
+
+Auth uses `AUTH_HISTORICAL_LOGIN_NOTIFICATIONS_ENABLED` and an exact
+`AUTH_HISTORICAL_NOTICE_SOURCES` issuer/client/redirect list. Its independent
+derived-payload key ring uses `AUTH_HISTORICAL_NOTICE_CURRENT_KEY_ID` and
+`AUTH_HISTORICAL_NOTICE_CURRENT_KEY`, with an optional complete previous pair.
+Requested capture remains active when the derived ring is temporarily missing;
+minimal intents survive in pending encryption until recovery or privacy expiry.
+Flag OFF is different from an enabled delivery incident.
+
+The provider uses `ARMONEY_HISTORICAL_LOGIN_NOTICE_ENABLED` and
+`ARMONEY_HISTORICAL_NOTICE_SOURCES`, including exact `LEGACY_STOCK` purpose.
+Its separate `ARMONEY_NOTICE_CONTACT_CURRENT_KEY_ID/CURRENT_KEY` and optional
+previous pair seal notice-only recovery locators. Keep these keys separate from
+Auth encryption, code intent and transport credentials. Retain previous provider
+keys for seven days plus clock skew after their last mint. Provision all values
+outside version control; no secret value belongs in realm exports or evidence.
+
+Candidate writes use `SSO_TO_AUTH_NOTICE_CANDIDATE_KEY`; current contact reads use
+`AUTH_TO_SSO_NOTICE_CONTACT_KEY`. Both require private mTLS and fixed destinations.
+The owned client profile/policy is `armoney-historical-notice`, with the existing
+`armoney-code-intent-confirmation` executor and a stock-grant completion guard.
+Install and read back only the owned entries before enabling their selected
+sources; preserve other realm, client, SMTP and policy configuration. Outstanding
+codes require a controlled drain during activation or rollback. Missing required
+completion returns a fixed 503 rather than silently omitting a notice.
+
+The worker rechecks the current provider user and exact event commitment before
+each attempt, with a fresh nonce and at most a five-second observation lease.
+It never redirects an old event to a replacement address or treats an old token
+email as current authority. Ordinary logout/expiry does not erase a committed
+successful event; separate owner/source/security revocation still constrains
+delivery. The pre-SMTP race and ambiguous-ack duplication limits remain.
+
+Unactivated candidates lose their locator after the initial 600-second window
+plus skew and retain bounded pseudonymous deduplication evidence. Activated work
+has a 24-hour recovery bound; terminal payloads/locators are erased and seven-day
+tombstones eventually expire. Cleanup needs the running primary worker; disabling
+it does not create an autonomous database cleanup timer. Run the separate
+ten-case Historical proof and independent checks before claiming this path ready.
+
+The packaged Keycloak `armoney` email theme separately styles stock verification
+email without changing its generated action link or expiration. Activation needs
+a sparse realm update setting only `emailTheme` to `armoney`, followed by readback;
+do not import/reset a realm or replace SMTP configuration for this styling edit.
+It does not create a new-login notification.

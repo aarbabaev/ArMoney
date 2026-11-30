@@ -18,6 +18,19 @@ public final class CodeConfirmationRoutes {
         LoginProof.writer(actor,policy);this.actor=actor;this.credential=LoginProofRoutes.credential(credential);
     }
     public void configure(JavalinConfig config){config.routes.post("/internal/sso-code-intents/confirm",this::handle);}
+    String rpcWriter(){return actor;}
+    com.arman.bank.runtime.rpc.RpcMethodPolicy rpcPolicy(){return AuthSsoRpcAdapter.policy("x-armoney-login-proof-confirm-key",actor,credential);}
+    com.arman.bank.authservice.domain.CodeConfirmation.Outcome rpcConfirm(String writer,java.util.function.Supplier<LoginProof.Resolve> body){
+        if(!actor.equals(writer))throw CodeIntentHttp.failure(LoginProof.Error.UNAUTHORIZED);
+        var outcome=service.inRequest(actor,request->{
+            AuthSsoRpcBudget.check();var input=body.get();LoginProof.validate(input,policy);
+            if(scopes.classify(input.issuer(),input.clientId())!=CodeIntentPairScopes.Classification.MANAGED)throw CodeIntentHttp.failure(LoginProof.Error.CONFLICT);
+            var confirmed=request.confirm(input);if(confirmed==null)throw CodeIntentHttp.failure(LoginProof.Error.UNAVAILABLE);
+            if(!confirmed.deniedCommitted())validate(confirmed.snapshot(),input);return confirmed;
+        });
+        // A committed denial is converted by the RPC adapter only after this store scope returns.
+        AuthSsoRpcBudget.check();return outcome;
+    }
     private void handle(Context ctx){
         ctx.header("Cache-Control","no-store");
         try{

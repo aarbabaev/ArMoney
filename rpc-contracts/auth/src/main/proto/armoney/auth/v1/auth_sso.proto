@@ -1,0 +1,172 @@
+syntax = "proto3";
+package armoney.auth.v1;
+option java_package = "com.arman.bank.rpc.auth.v1";
+option java_multiple_files = true;
+option java_outer_classname = "AuthSsoContract";
+
+// Purpose-authenticated provider bridges only. Standard OIDC/browser endpoints stay HTTP.
+// Never log these messages: enrollment contacts, OTPs and code/session bindings are sensitive.
+service AuthSsoRpc {
+  rpc Enroll(AuthSsoEnrollRequest) returns (AuthSsoEnrollmentReply);
+  rpc EnrollmentStatus(AuthSsoStatusRequest) returns (AuthSsoEnrollmentReply);
+  rpc IssueChallenge(AuthSsoIssueRequest) returns (AuthSsoChallengeReply);
+  rpc ConsumeChallenge(AuthSsoConsumeRequest) returns (AuthSsoReceiptReply);
+  rpc WriteLoginProof(AuthSsoProofWrite) returns (AuthSsoWriteProofReply);
+  rpc ResolveLoginProof(AuthSsoProofResolve) returns (AuthSsoProofReply);
+  rpc StageCodeIntent(AuthSsoProofWrite) returns (AuthSsoIntentReply);
+  rpc LookupCodeIntentKey(AuthSsoLookupRequest) returns (AuthSsoLookupReply);
+  rpc ConfirmCodeIntent(AuthSsoProofResolve) returns (AuthSsoProofReply);
+}
+// Wrapper presence and its discriminator are required. null_value must be true.
+message AuthSsoNullableText { oneof value { string text = 1; bool null_value = 2; } }
+enum AuthSsoRejectionCode {
+  AUTH_SSO_REJECTION_CODE_UNSPECIFIED = 0;
+  SSO_BAD_INPUT = 1;
+  SSO_UNAUTHORIZED = 2;
+  SSO_CONFLICT = 3;
+  SSO_EXPIRED = 4;
+  SSO_PROOF_MISSING = 5; // ResolveLoginProof ONLY: explicit absence permits bounded previous-code-key lookup.
+  SSO_INTENT_MISSING = 6;
+  SSO_CONFIRMATION_MISSING = 7;
+  SSO_RATE_LIMITED = 8;
+  SSO_UNAVAILABLE = 9;
+  SSO_VERIFICATION_DOMAIN_UNAVAILABLE = 10;
+  SSO_VERIFICATION_INTERNAL_UNAVAILABLE = 11;
+  SSO_VERIFICATION_PAYLOAD_TOO_LARGE = 12;
+}
+message AuthSsoRejection {
+  optional AuthSsoRejectionCode code = 1;
+  optional int32 retry_after_seconds = 2;
+}
+message AuthSsoEnrollmentBinding {
+  optional string issuer = 1;
+  optional string subject = 2;
+  optional string client_id = 3;
+  optional string provider_root_session_id = 4;
+  optional string provider_tab_id = 5;
+  optional string authentication_session_id = 6;
+}
+message AuthSsoEnrollRequest {
+  AuthSsoEnrollmentBinding binding = 1;
+  optional string command_id = 2;
+  optional string phone_number = 3;
+  optional string email = 4;
+}
+message AuthSsoStatusRequest {
+  AuthSsoEnrollmentBinding binding = 1;
+  optional string enrollment_id = 2;
+}
+enum AuthSsoPurpose {
+  AUTH_SSO_PURPOSE_UNSPECIFIED = 0;
+  SSO_REGISTRATION_EMAIL = 1;
+  SSO_REGISTRATION_PHONE = 2;
+}
+message AuthSsoIssueRequest {
+  AuthSsoEnrollmentBinding binding = 1;
+  optional string enrollment_id = 2;
+  optional string command_id = 3;
+  optional AuthSsoPurpose purpose = 4;
+  optional int32 contact_version = 5;
+}
+message AuthSsoConsumeRequest {
+  AuthSsoEnrollmentBinding binding = 1;
+  optional string enrollment_id = 2;
+  optional string command_id = 3;
+  optional AuthSsoPurpose purpose = 4;
+  optional int32 contact_version = 5;
+  optional string challenge_id = 6;
+  optional string code = 7;
+}
+enum AuthSsoEnrollmentState {
+  AUTH_SSO_ENROLLMENT_STATE_UNSPECIFIED = 0;
+  SSO_PENDING_CONTACTS = 1;
+  SSO_PROJECTION_PENDING = 2;
+  SSO_PROJECTED = 3;
+  SSO_SUSPENDED = 4;
+  SSO_BLOCKED_MIGRATION = 5;
+}
+message AuthSsoEnrollment {
+  optional string enrollment_id = 1;
+  optional int32 version = 2;
+  optional AuthSsoEnrollmentState state = 3;
+  optional int32 email_contact_version = 4;
+  optional int32 phone_contact_version = 5;
+  optional bool email_verified = 6;
+  optional bool phone_verified = 7;
+}
+enum AuthSsoChallengeState { AUTH_SSO_CHALLENGE_STATE_UNSPECIFIED = 0; SSO_PENDING_DELIVERY = 1; }
+message AuthSsoChallenge {
+  optional string challenge_id = 1;
+  optional AuthSsoChallengeState state = 2;
+  AuthSsoNullableText expires_at = 3;
+  AuthSsoNullableText resend_at = 4;
+  optional int32 attempts_remaining = 5;
+}
+enum AuthSsoReceiptState { AUTH_SSO_RECEIPT_STATE_UNSPECIFIED = 0; SSO_CONSUMED = 1; }
+message AuthSsoReceipt {
+  optional string receipt_id = 1;
+  optional int32 contact_version = 2;
+  optional AuthSsoReceiptState state = 3;
+}
+enum AuthSsoProofKind { AUTH_SSO_PROOF_KIND_UNSPECIFIED = 0; SSO_INTERACTIVE = 1; SSO_REUSE = 2; }
+message AuthSsoProofWrite {
+  optional string command_id = 1;
+  optional string code_digest = 2;
+  optional string code_key_id = 3;
+  optional string issuer = 4;
+  optional string subject = 5;
+  optional string client_id = 6;
+  optional string user_session_id = 7;
+  optional string authentication_session_id = 8;
+  optional string issued_at = 9; // Canonical whole-second Instant.
+  optional string expires_at = 10;
+  optional AuthSsoProofKind kind = 11;
+  AuthSsoNullableText event_id = 12;
+  AuthSsoNullableText password_authenticated_at = 13;
+}
+message AuthSsoProofResolve {
+  optional string code_digest = 1;
+  optional string code_key_id = 2;
+  optional string issuer = 3;
+  optional string subject = 4;
+  optional string client_id = 5;
+  optional string user_session_id = 6;
+}
+message AuthSsoProofSnapshot {
+  optional string proof_id = 1;
+  AuthSsoNullableText event_id = 2;
+  optional AuthSsoProofKind kind = 3;
+  optional bool login_notice_eligible = 4;
+  optional string issued_at = 5;
+  optional string expires_at = 6;
+}
+enum AuthSsoProofState { AUTH_SSO_PROOF_STATE_UNSPECIFIED = 0; SSO_RECORDED = 1; }
+message AuthSsoWrittenProof {
+  AuthSsoProofSnapshot snapshot = 1;
+  optional string code_key_id = 2;
+  optional AuthSsoProofState state = 3;
+}
+enum AuthSsoIntentState { AUTH_SSO_INTENT_STATE_UNSPECIFIED = 0; SSO_STAGED = 1; }
+message AuthSsoIntent {
+  optional string intent_id = 1;
+  optional string code_key_id = 2;
+  optional AuthSsoIntentState state = 3;
+  optional string issued_at = 4;
+  optional string expires_at = 5;
+}
+message AuthSsoKeyCandidate { optional string code_key_id = 1; optional string code_digest = 2; }
+message AuthSsoLookupRequest {
+  optional string issuer = 1;
+  optional string subject = 2;
+  optional string client_id = 3;
+  optional string user_session_id = 4;
+  repeated AuthSsoKeyCandidate candidates = 5; // Exactly one or two distinct candidates, original order.
+}
+message AuthSsoSelectedKey { optional string code_key_id = 1; }
+message AuthSsoEnrollmentReply { oneof result { AuthSsoEnrollment enrollment = 1; AuthSsoRejection rejection = 2; } }
+message AuthSsoChallengeReply { oneof result { AuthSsoChallenge challenge = 1; AuthSsoRejection rejection = 2; } }
+message AuthSsoReceiptReply { oneof result { AuthSsoReceipt receipt = 1; AuthSsoRejection rejection = 2; } }
+message AuthSsoWriteProofReply { oneof result { AuthSsoWrittenProof proof = 1; AuthSsoRejection rejection = 2; } }
+message AuthSsoProofReply { oneof result { AuthSsoProofSnapshot proof = 1; AuthSsoRejection rejection = 2; } }
+message AuthSsoIntentReply { oneof result { AuthSsoIntent intent = 1; AuthSsoRejection rejection = 2; } }
+message AuthSsoLookupReply { oneof result { AuthSsoSelectedKey selected = 1; AuthSsoRejection rejection = 2; } }

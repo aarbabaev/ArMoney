@@ -61,6 +61,9 @@ public final class CodeConfirmationResources implements AutoCloseable {
         if(closed.get())throw new IllegalStateException("Code confirmation resources closed");
         stageRoutes.configure(config);lookupRoutes.configure(config);confirmationRoutes.configure(config);
     }
+    CodeIntentRoutes rpcStage(){if(closed.get())throw new IllegalStateException("Code confirmation resources closed");return stageRoutes;}
+    CodeIntentKeyLookupRoutes rpcLookup(){if(closed.get())throw new IllegalStateException("Code confirmation resources closed");return lookupRoutes;}
+    CodeConfirmationRoutes rpcConfirmation(){if(closed.get())throw new IllegalStateException("Code confirmation resources closed");return confirmationRoutes;}
     public synchronized void start(){
         if(closed.get())throw new IllegalStateException("Code confirmation resources closed");
         cleanup.start();

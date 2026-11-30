@@ -15,16 +15,23 @@ import java.util.concurrent.*;
 /** Fixed private destination. No redirects, response-body logging or caller-selected paths. */
 final class Bridge {
     private static final int LIMIT = 12288;
-    private static final HttpClient CLIENT = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(2)).followRedirects(HttpClient.Redirect.NEVER).build();
+    private static final class HttpHolder {
+        static final HttpClient CLIENT=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).followRedirects(HttpClient.Redirect.NEVER).build();
+    }
     private final URI base;
     private final String key;
     private final HttpClient client;
+    @FunctionalInterface interface Transport { JsonNode post(String path,Map<String,Object> body); }
+    private Transport transport;
 
     Bridge(URI base, String key) {
-        this(base, key, CLIENT);
+        this(base, key, HttpHolder.CLIENT);
     }
+    Bridge(URI base,String key,Transport transport){this(base,key,(HttpClient)null);this.transport=java.util.Objects.requireNonNull(transport);}
     Bridge(URI base, String key, HttpClient client) {
+        validate(base,key);this.base=base;this.key=key;this.client=client;
+    }
+    static void validate(URI base,String key){
         if (base == null || base.getHost() == null || base.getUserInfo() != null
                 || base.getQuery() != null || base.getFragment() != null
                 || !("https".equals(base.getScheme()) || ("http".equals(base.getScheme())
@@ -32,14 +39,17 @@ final class Bridge {
                 || !(base.getPath().isEmpty() || "/".equals(base.getPath()))
                 || key == null || key.length() < 32 || key.length() > 512
                 || key.chars().anyMatch(c -> c < 33 || c > 126)) throw new IllegalArgumentException("Invalid bridge configuration");
-        this.base = base;
-        this.key = key;
-        this.client = client;
+
     }
 
     static boolean enabled() { return "true".equals(System.getenv("ARMONEY_VERIFICATION_ENABLED")); }
     static Bridge configured() {
         return new Bridge(URI.create(required("ARMONEY_AUTH_BRIDGE_URL")), required("SSO_VERIFICATION_BRIDGE_KEY"));
+    }
+    static void validateConfiguration(){validate(URI.create(required("ARMONEY_AUTH_BRIDGE_URL")),required("SSO_VERIFICATION_BRIDGE_KEY"));}
+    static Bridge forContext(org.keycloak.authentication.RequiredActionContext context){
+        if(!"grpc".equals(System.getenv("INTERNAL_RPC_TRANSPORT")))return configured();
+        return StatusResourceFactory.owner(context.getSession().getKeycloakSessionFactory()).resources().bridge();
     }
     static String required(String name) {
         String value = System.getenv(name);
@@ -54,6 +64,7 @@ final class Bridge {
     JsonNode post(String path, Map<String, Object> body) {
         if (!path.matches("/internal/enrollments(?:/[0-9a-f-]{36}(?:/status|/challenges(?:/[0-9a-f-]{36}/consume)?)?)?"))
             throw new IllegalArgumentException("Invalid bridge path");
+        if(transport!=null)return transport.post(path,body);
         try {
             byte[] payload = JsonSerialization.writeValueAsBytes(body);
             if (payload.length > LIMIT) throw new Unavailable();

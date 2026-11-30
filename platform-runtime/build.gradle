@@ -1,4 +1,12 @@
+plugins { id 'java-test-fixtures' }
+
 dependencies {
+    api platform('io.grpc:grpc-bom:1.85.0')
+    api 'io.grpc:grpc-api'
+    api 'io.grpc:grpc-stub'
+    api 'io.grpc:grpc-services'
+    api 'com.google.protobuf:protobuf-java:3.25.9'
+    implementation 'io.grpc:grpc-netty-shaded'
     api 'com.fasterxml.jackson.core:jackson-databind:2.20.1'
     api 'io.javalin:javalin:7.2.3'
     api 'com.zaxxer:HikariCP:6.3.3'
@@ -8,3 +16,74 @@ dependencies {
     runtimeOnly 'org.postgresql:postgresql:42.7.8'
     runtimeOnly 'org.slf4j:slf4j-simple:2.0.17'
 }
+
+tasks.register('verifyRpcTestFixtureIsolation') {
+    dependsOn tasks.jar
+    doLast {
+        def fixtures = zipTree(tasks.jar.archiveFile).matching { include '**/RpcTestCertificates*' }
+        if (!fixtures.empty) throw new GradleException('Synthetic RPC fixture leaked into the normal runtime JAR')
+        def fixtureRuntime = configurations.runtimeClasspath.incoming.artifacts.artifacts.any { artifact ->
+            artifact.variant.capabilities.any { capability -> capability.name.endsWith('-test-fixtures') }
+        }
+        if (fixtureRuntime) throw new GradleException('Test fixtures leaked into the normal runtime classpath')
+    }
+}
+tasks.named('check') { dependsOn tasks.named('verifyRpcTestFixtureIsolation') }
+
+// Keycloak consumes only this capability, never the HTTP/database runtime graph.
+configurations {
+    rpcTransportDependencies {
+        canBeConsumed = false
+        canBeResolved = false
+    }
+}
+dependencies {
+    rpcTransportDependencies platform('io.grpc:grpc-bom:1.85.0')
+    rpcTransportDependencies 'io.grpc:grpc-api'
+    rpcTransportDependencies 'io.grpc:grpc-stub'
+    rpcTransportDependencies 'io.grpc:grpc-services'
+    rpcTransportDependencies 'io.grpc:grpc-netty-shaded'
+    rpcTransportDependencies 'com.google.protobuf:protobuf-java:3.25.9'
+}
+def rpcTransportJar = tasks.register('rpcTransportJar', Jar) {
+    archiveClassifier = 'rpc-transport'
+    from(sourceSets.main.output) { include 'com/arman/bank/runtime/rpc/**/*.class' }
+}
+['rpcTransportApiElements': Usage.JAVA_API,
+ 'rpcTransportRuntimeElements': Usage.JAVA_RUNTIME].each { variantName, usage ->
+    configurations.create(variantName) {
+        canBeConsumed = true
+        canBeResolved = false
+        extendsFrom configurations.rpcTransportDependencies
+        attributes {
+            attribute(Usage.USAGE_ATTRIBUTE, objects.named(Usage, usage))
+            attribute(Category.CATEGORY_ATTRIBUTE, objects.named(Category, Category.LIBRARY))
+            attribute(LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE, objects.named(LibraryElements, LibraryElements.JAR))
+            attribute(Bundling.BUNDLING_ATTRIBUTE, objects.named(Bundling, Bundling.EXTERNAL))
+            attribute(org.gradle.api.attributes.java.TargetJvmVersion.TARGET_JVM_VERSION_ATTRIBUTE, 21)
+        }
+        outgoing.capability("com.arman.bank:armoney-private-rpc-transport:${project.version}")
+        outgoing.artifact rpcTransportJar
+    }
+}
+tasks.register('verifyRpcTransportIsolation') {
+    dependsOn rpcTransportJar
+    doLast {
+        def entries = zipTree(rpcTransportJar.get().archiveFile).files
+        if (!entries.any { it.name == 'RpcServerHost.class' } ||
+                entries.any { it.name.startsWith('RpcTestCertificates') }) {
+            throw new GradleException('RPC transport artifact inventory rejected')
+        }
+        zipTree(rpcTransportJar.get().archiveFile).visit { entry ->
+            if (!entry.directory && entry.path != 'META-INF/MANIFEST.MF' &&
+                    !entry.path.startsWith('com/arman/bank/runtime/rpc/')) {
+                throw new GradleException('Non-transport class leaked into RPC capability')
+            }
+        }
+        def dependencies = configurations.rpcTransportDependencies.allDependencies
+        if (dependencies.any { it.group != 'io.grpc' && it.group != 'com.google.protobuf' }) {
+            throw new GradleException('Non-transport dependency leaked into RPC capability')
+        }
+    }
+}
+tasks.named('check') { dependsOn tasks.named('verifyRpcTransportIsolation') }

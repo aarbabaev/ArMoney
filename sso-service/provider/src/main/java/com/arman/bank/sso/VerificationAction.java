@@ -49,7 +49,7 @@ final class VerificationAction implements RequiredActionProvider {
             operation=operation(context);
             if("status".equals(operation)){projectionStatus(context);return;}
             var session = context.getAuthenticationSession();
-            var bridge = Bridge.configured();
+            var bridge = Bridge.forContext(context);
             // Re-resolve against current server contacts on every submission. UUID alone grants nothing.
             JsonNode enrollment = enroll(context, bridge);
             String enrollmentId = uuid(enrollment, "enrollment_id");
@@ -106,7 +106,7 @@ final class VerificationAction implements RequiredActionProvider {
             if(!SessionBinding.matches(projectionBinding(context,enrollment,email,phone),LoginProof.text(marker,"binding")))throw new Bridge.Unavailable();
             JsonNode observed;
             try{
-                observed=routingStatus==null?Bridge.configured().post("/internal/enrollments/"+enrollment+"/status",bindingFields(context)):routingStatus.apply(context,enrollment);
+                observed=routingStatus==null?Bridge.forContext(context).post("/internal/enrollments/"+enrollment+"/status",bindingFields(context)):routingStatus.apply(context,enrollment);
             }catch(Bridge.Unavailable unavailable){
                 // Only the already validated original routing marker permits retry UI.
                 // No current authority is inferred from an unavailable observation.
@@ -177,7 +177,7 @@ final class VerificationAction implements RequiredActionProvider {
             if(!encodedVersion.isIntegralNumber()||!encodedVersion.canConvertToInt()||encodedVersion.intValue()<1)throw new Bridge.Unavailable();
             int version=encodedVersion.intValue();
             if(!SessionBinding.matches(routeBinding(context,enrollment,version),LoginProof.text(marker,"binding")))throw new Bridge.Unavailable();
-            JsonNode current=routingStatus==null?status(context,Bridge.configured(),enrollment):routingStatus.apply(context,enrollment);
+            JsonNode current=routingStatus==null?status(context,Bridge.forContext(context),enrollment):routingStatus.apply(context,enrollment);
             current=EnrollmentObservation.enrollment(current);
             if(!enrollment.equals(uuid(current,"enrollment_id"))||version!=current.path("email_contact_version").intValue()
                     ||!permitsCompletion(purpose,current))throw new Bridge.Unavailable();

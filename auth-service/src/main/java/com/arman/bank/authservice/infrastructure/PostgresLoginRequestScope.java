@@ -34,6 +34,7 @@ final class PostgresLoginRequestScope {
         private boolean closed;
         private Request(String actor, PostgresLoginOperationGate.Permit permit) { this.actor = actor; this.permit = permit; }
         void check() {
+            AuthSsoRpcBudget.check();
             if (closed || Thread.currentThread() != owner || Thread.currentThread().isInterrupted())
                 throw new LoginProof.Failure(LoginProof.Error.UNAVAILABLE);
         }

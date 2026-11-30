@@ -134,7 +134,7 @@ class ManagedBankingIntegrationSpec extends Specification {
         execute(mutation)
         def calls=new java.util.concurrent.atomic.AtomicInteger()
         when:consumer({binding,start->calls.incrementAndGet();committedFacts(binding)}).exchange('registration.missing.authority',principal(input,input.userSessionId(),false))
-        then:thrown(L.Failure);calls.get()==0
+        then:def denial137=thrown(AuthFailure);denial137.kind()==AuthFailure.Kind.UNAUTHORIZED;calls.get()==0
         count('managed_banking_sessions')==0;count('managed_banking_event_consumptions')==0
         count('managed_banking_operations')==0;count('managed_banking_completions')==0
         where:
@@ -173,7 +173,7 @@ class ManagedBankingIntegrationSpec extends Specification {
         assert history.originalVersion==1 && history.currentReceiptCount==0L
         def calls=new java.util.concurrent.atomic.AtomicInteger()
         when:consumer({binding,start->calls.incrementAndGet();committedFacts(binding)}).exchange('registration.historical.receipt',principal(input,input.userSessionId(),false))
-        then:thrown(L.Failure);calls.get()==0
+        then:def denial176=thrown(AuthFailure);denial176.kind()==AuthFailure.Kind.UNAUTHORIZED;calls.get()==0
         count('managed_banking_operations')==0;count('managed_banking_sessions')==0
         count('managed_banking_event_consumptions')==0;count('managed_banking_completions')==0
     }
@@ -185,7 +185,7 @@ class ManagedBankingIntegrationSpec extends Specification {
         if(grant)status(enrollment.enrollmentId())
         def input=command()
         when:consumer().exchange('registration.no.proof',principal(input,input.userSessionId(),false))
-        then:thrown(L.Failure);count('managed_banking_operations')==0;count('managed_banking_sessions')==0
+        then:def denial188=thrown(AuthFailure);denial188.kind()==AuthFailure.Kind.UNAUTHORIZED;count('managed_banking_operations')==0;count('managed_banking_sessions')==0
         count('managed_banking_event_consumptions')==0;count('managed_banking_completions')==0
         where:grant << [false,true]
     }
@@ -195,7 +195,7 @@ class ManagedBankingIntegrationSpec extends Specification {
         execute("create function email_authority_late_change() returns trigger language plpgsql as 'begin perform nextval(''email_authority_rollback_witness''); update verification_authorities set state=''SUSPENDED'',verification_epoch=verification_epoch+1,revision=revision+1; return NEW; end'")
         execute('create trigger email_authority_late_change after insert on managed_banking_sessions for each row execute function email_authority_late_change()')
         when:consumer().exchange('registration.late.change',principal(input,input.userSessionId(),false))
-        then:thrown(L.Failure)
+        then:def denial198=thrown(AuthFailure);denial198.kind()==AuthFailure.Kind.UNAUTHORIZED
         database.transaction{it.fetchOne('select is_called from email_authority_rollback_witness').get(0,Boolean)}
         row('verification_authorities')==before
         count('managed_banking_sessions')==0;count('managed_banking_event_consumptions')==0;count('managed_banking_completions')==0
@@ -214,8 +214,12 @@ class ManagedBankingIntegrationSpec extends Specification {
     def 'different authenticated tokens for one event cannot mint a second session even after logout'(){
         given:def input=confirmed();def service=consumer();def session=service.exchange('first.token',principal(input))
         service.logout('Bearer '+session.accessToken())
+        when:service.exchange('first.token',principal(input))
+        then:def repeated=thrown(AuthFailure);repeated.kind()==AuthFailure.Kind.UNAUTHORIZED
+        count('managed_banking_sessions')==0;count('managed_banking_event_consumptions')==1
         when:service.exchange('second.token',principal(input))
-        then:thrown(L.Failure);count('managed_banking_sessions')==0;count('managed_banking_event_consumptions')==1
+        then:def alias=thrown(AuthFailure);alias.kind()==AuthFailure.Kind.UNAUTHORIZED
+        count('managed_banking_sessions')==0;count('managed_banking_event_consumptions')==1
     }
     def 'fresh negative synthetic provider commits suspension then denies without a session'(){
         given:def input=confirmed();long epoch=row('verification_authorities').verification_epoch
@@ -233,7 +237,7 @@ class ManagedBankingIntegrationSpec extends Specification {
     def 'wrong session binding denies before observer and leaves no admission'(){
         given:def input=confirmed();def calls=new java.util.concurrent.atomic.AtomicInteger()
         when:consumer({binding,start->calls.incrementAndGet();committedFacts(binding)}).exchange('wrong.sid.token',principal(input,'wrong-session'))
-        then:thrown(L.Failure);calls.get()==0;count('managed_banking_operations')==0;count('managed_banking_sessions')==0
+        then:def denial240=thrown(AuthFailure);denial240.kind()==AuthFailure.Kind.UNAUTHORIZED;calls.get()==0;count('managed_banking_operations')==0;count('managed_banking_sessions')==0
     }
     def 'native token #contact mismatch denies before observation without consuming genuine confirmed proof'(){
         given:
@@ -247,7 +251,7 @@ class ManagedBankingIntegrationSpec extends Specification {
         assert mismatched.emailVerified()
         assert mismatched.tokenContext()==original.tokenContext()
         when:service.exchange('authenticated.contact.fixture',mismatched)
-        then:thrown(L.Failure)
+        then:def denial254=thrown(AuthFailure);denial254.kind()==AuthFailure.Kind.UNAUTHORIZED
         calls.get()==0
         count('managed_banking_operations')==0
         count('managed_banking_sessions')==0
@@ -271,12 +275,12 @@ class ManagedBankingIntegrationSpec extends Specification {
     def 'receipt change during provider observation rolls back exchange and all consumption'(){
         given:def input=confirmed()
         when:consumer({binding,start->execute("update verification_challenges set state='EXPIRED' where purpose='REGISTRATION_EMAIL'");committedFacts(binding)}).exchange('changed.receipt.token',principal(input))
-        then:thrown(L.Failure);count('managed_banking_sessions')==0;count('managed_banking_event_consumptions')==0
+        then:def denial278=thrown(AuthFailure);denial278.kind()==AuthFailure.Kind.UNAUTHORIZED;count('managed_banking_sessions')==0;count('managed_banking_event_consumptions')==0
     }
     def 'concurrent one event exchange has exactly one winner'(){
         given:def input=confirmed();def executor=Executors.newFixedThreadPool(2);def start=new CountDownLatch(1)
         when:
-        def jobs=(1..2).collect{n->executor.submit({start.await(3,TimeUnit.SECONDS);try{consumer().exchange('concurrent.'+n,principal(input));true}catch(L.Failure denied){false}} as Callable<Boolean>)}
+        def jobs=(1..2).collect{n->executor.submit({start.await(3,TimeUnit.SECONDS);try{consumer().exchange('concurrent.'+n,principal(input));true}catch(AuthFailure denied){if(denied.kind()!=AuthFailure.Kind.UNAUTHORIZED)throw denied;false}catch(L.Failure denied){false}} as Callable<Boolean>)}
         start.countDown()
         def outcomes=jobs.collect{it.get(12,TimeUnit.SECONDS)}
         then:outcomes.count(true)==1;count('managed_banking_sessions')==1;count('managed_banking_event_consumptions')==1
@@ -311,7 +315,7 @@ class ManagedBankingIntegrationSpec extends Specification {
         when:consumer().exchange('uncertain.result',principal(input))
         then:thrown(RuntimeException);driver.fired.get()==1;count('managed_banking_sessions')==1;count('managed_banking_event_consumptions')==1
         when:consumer().exchange('other.token.same.event',principal(input))
-        then:thrown(L.Failure);count('managed_banking_sessions')==1
+        then:def denial318=thrown(AuthFailure);denial318.kind()==AuthFailure.Kind.UNAUTHORIZED;count('managed_banking_sessions')==1
         cleanup:java.sql.DriverManager.deregisterDriver(driver)
     }
     def 'final local expiry during consumption insert rolls back session and event'(){
@@ -357,6 +361,46 @@ class ManagedBankingIntegrationSpec extends Specification {
         }).exchange('empty.provider.lease',principal(input))
         then:thrown(L.Failure);row('verification_authorities')==before;count('managed_banking_sessions')==0;count('managed_banking_completions')==0
     }
+    def 'natural original proof expiry rejects held session before provider without changing stored effects'(){
+        given:
+        def input=confirmed() // Existing native-registration proof lifetime stays exactly 120 seconds.
+        def calls=new java.util.concurrent.atomic.AtomicInteger()
+        def service=consumer({binding,start->calls.incrementAndGet();committedFacts(binding)})
+        def session=service.exchange('natural.original.expiry',principal(input))
+        def sessionDigest=AuthService.digest(session.accessToken())
+        def storedProof=row('sso_login_proofs')
+        def storedSession=row('managed_banking_sessions')
+        boolean nativeSource=storedSession.eligibility_source=='REGISTRATION_DUAL_CONTACT'
+        boolean originalBound=session.expiresAt()==input.expiresAt() &&
+            storedProof.expires_at.toInstant()==input.expiresAt() && storedSession.expires_at.toInstant()==input.expiresAt()
+        assert nativeSource && originalBound
+        assert service.validate('Bearer '+session.accessToken())!=null
+        int beforeCalls=calls.get()
+        def beforeAuthority=row('verification_authorities')
+        def beforeProofs=snapshots()
+        def beforeCounts=['managed_banking_sessions','managed_banking_event_consumptions','managed_banking_operations','managed_banking_completions'].collectEntries{table->[(table):count(table)]}
+        long limit=System.nanoTime()+TimeUnit.SECONDS.toNanos(125)
+        boolean expired=false
+        while(!expired){
+            expired=database.transaction{sql->sql.fetchOne('''select p.expires_at<=clock_timestamp() and s.expires_at<=clock_timestamp()
+                from managed_banking_sessions s join sso_login_proofs p on p.id=s.proof_id where s.token_hash=?''',sessionDigest).get(0,Boolean)}
+            if(!expired){assert System.nanoTime()<limit:'original proof deadline did not elapse within fixture bound';Thread.sleep(100)}
+        }
+        when:service.validate('Bearer '+session.accessToken())
+        then:
+        def failure=thrown(L.Failure)
+        failure.error()==L.Error.UNAVAILABLE
+        calls.get()==beforeCalls
+        count('managed_banking_sessions')==1
+        count('managed_banking_event_consumptions')==1
+        ['managed_banking_sessions','managed_banking_event_consumptions','managed_banking_operations','managed_banking_completions'].every{table->count(table)==beforeCounts[table]}
+        boolean sessionUnchanged=row('managed_banking_sessions')==storedSession
+        boolean authorityUnchanged=row('verification_authorities')==beforeAuthority
+        boolean proofRowsUnchanged=snapshots()==beforeProofs
+        sessionUnchanged
+        authorityUnchanged
+        proofRowsUnchanged
+    }
     def 'local invalidation after session creation blocks validation before provider and cannot revive'(){
         given:def input=confirmed();def service=consumer();def session=service.exchange('session.current',principal(input))
         execute("update verification_authorities set state='SUSPENDED',verification_epoch=verification_epoch+1,revision=revision+1")
@@ -371,7 +415,7 @@ class ManagedBankingIntegrationSpec extends Specification {
         given:def input=confirmed();execute("update auth_verification_projection_tombstones set recovery_barrier=true")
         def calls=new java.util.concurrent.atomic.AtomicInteger()
         when:consumer({binding,start->calls.incrementAndGet();committedFacts(binding)}).exchange('recovery.barrier',principal(input))
-        then:thrown(L.Failure);calls.get()==0;count('managed_banking_operations')==0;count('managed_banking_sessions')==0
+        then:def denial378=thrown(AuthFailure);denial378.kind()==AuthFailure.Kind.UNAUTHORIZED;calls.get()==0;count('managed_banking_operations')==0;count('managed_banking_sessions')==0
     }
     /** Test-only post-real-COMMIT fault; not actual wire failure evidence. */
     static class BankingCommitFaultDriver implements java.sql.Driver {

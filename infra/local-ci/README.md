@@ -182,6 +182,26 @@ existing Linux guard tests and full backend/Compose acceptance.
 
 ## Toolchain and limits
 
+The backend job packages the installed distributions produced by its preceding
+successful Gradle checks with `Dockerfile.ci`. `BANK_SOURCE_REVISION` binds the
+generated provenance marker to the checked-out revision; missing or mismatched
+provenance fails image construction. The Dockerfile-specific context includes
+only the six service distributions, marker and runtime security properties,
+never runner credentials or home caches. Normal Compose builds retain the
+source-building `Dockerfile` when `BANK_DOCKERFILE` is unset. This avoids a second
+Gradle distribution download inside each isolated image build; it does not skip
+compilation, tests or Compose acceptance.
+
+SMS acceptance separately selects `Dockerfile.sms-ci` through
+`SMS_SANDBOX_DOCKERFILE`. `NEED_SMS_IMAGE=true` explicitly adds
+`:sms-sandbox:installDist` to the checked Gradle invocation, including SMS-only
+selections, and requires that distribution before issuing the same clean-source
+revision marker. Its Dockerfile-specific context allows only the SMS distribution,
+marker and runtime security properties. The sandbox retains its `bank` runtime
+user, private `/data` directory (mode 0700), launcher and health command. Normal
+SMS Compose builds retain `sms-sandbox/Dockerfile` when the override is unset.
+Actual isolated SMS smoke and cleanup still run after image construction.
+
 The image contains Temurin Java 21.0.8+9, Docker CLI/Compose/Buildx from the Docker
 29.8.1 CLI image, Python 3 from Ubuntu Noble with Playwright 1.55.0 and Chromium,
 and Actions runner 2.338.0 (including its bundled Node runtimes). The runner archive

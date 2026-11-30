@@ -22,12 +22,16 @@ public final class Main {
     }
 
     public static void main(String[] args) throws Exception {
+        var replicaRole = com.arman.bank.authservice.infrastructure.AuthReplicaRole.from(System.getenv());
+        var rpcConfiguration = com.arman.bank.runtime.rpc.RpcConfiguration.from(System.getenv());
         var deliveryConfig = new com.arman.bank.authservice.infrastructure.VerificationDeliveryConfiguration(System.getenv());
         var projectionConfig = new com.arman.bank.authservice.infrastructure.VerificationProjectionConfiguration(System.getenv());
         var authorityConfig = new com.arman.bank.authservice.infrastructure.VerificationAuthorityConfiguration(System.getenv());
         var bankingEligibilityConfig = new com.arman.bank.authservice.infrastructure.BankingEligibilityConfiguration(System.getenv());
         var loginProofConfig = new com.arman.bank.authservice.infrastructure.LoginProofConfiguration(System.getenv());
         var managedBankingConfig = new com.arman.bank.authservice.infrastructure.ManagedBankingConfiguration(System.getenv());
+        new com.arman.bank.authservice.infrastructure.LoginNotificationConfiguration(System.getenv());
+        var historicalNoticeConfig=new com.arman.bank.authservice.infrastructure.HistoricalNoticeConfiguration(System.getenv());
         var historicalAuthMode = historicalAuthMode(managedBankingConfig, System.getenv());
         var confirmationConfig = new com.arman.bank.authservice.infrastructure.CodeConfirmationConfiguration(System.getenv());
         var migrationConfig = com.arman.bank.authservice.infrastructure.LegacyMigrationConfiguration.from(System.getenv(), java.util.Map.of());
@@ -40,9 +44,11 @@ public final class Main {
         com.arman.bank.authservice.infrastructure.VerificationAuthorityConfiguration.Resources authorityResources = null;
         com.arman.bank.authservice.infrastructure.CodeConfirmationResources confirmationResources = null;
         ManagedResources managedResources = null;
+        com.arman.bank.authservice.infrastructure.LoginNotificationResources historicalNoticeResources=null;
         com.arman.bank.authservice.infrastructure.LegacyMigrationResources migrationResources = null;
         com.arman.bank.authservice.infrastructure.MigrationUserRevisionResources revisionResources = null;
         ServiceRuntime startedRuntime = null;
+        com.arman.bank.runtime.rpc.RpcServerHost startedRpc = null;
         try {
             authorityResources = authorityConfig.open(database);
             revisionResources = com.arman.bank.authservice.infrastructure.MigrationUserRevisionResources.open(
@@ -55,9 +61,11 @@ public final class Main {
             var confirmation = confirmationResources;
             managedResources = openManaged(database, managedBankingConfig, confirmationConfig, System.getenv(), migrationCrypto, userCurrent);
             var managed = managedResources;
+            historicalNoticeResources=com.arman.bank.authservice.infrastructure.LoginNotificationResources.openHistorical(database,historicalNoticeConfig).orElse(null);
+            var historicalNotices=historicalNoticeResources;
             var serviceKey = ServiceRuntime.required("INTERNAL_AUTH_KEY");
             profiles = new com.arman.bank.authservice.infrastructure.HttpRegistrationProfiles(
-                    java.net.URI.create(ServiceRuntime.required("USER_BASE_URL")), serviceKey);
+                    java.net.URI.create(ServiceRuntime.required("USER_BASE_URL")), serviceKey, System.getenv());
             var issuer = System.getenv("SSO_ISSUER");
             if (issuer != null && !issuer.isBlank()) sso = new com.arman.bank.authservice.infrastructure.KeycloakTokens(
                     java.net.URI.create(ServiceRuntime.required("SSO_INTROSPECTION_URL")), issuer,
@@ -73,7 +81,9 @@ public final class Main {
             var standaloneProjection = verificationProjection;
             var projectionWorker = authorityConfig.completionEnabled ? authorityResources.projectionWorker() : standaloneProjection;
             var loginProofRoutes = loginProofConfig.routes(database);
-            var auth = authService(bankingEligibilityConfig.store(database), new Argon2Passwords(), Clock.systemUTC(), registrationProfiles,
+            var authStore=bankingEligibilityConfig.store(database);
+            if(historicalNotices!=null)authStore.historicalNotices(historicalNotices.historicalIntents());
+            var auth = authService(authStore, new Argon2Passwords(), Clock.systemUTC(), registrationProfiles,
                     managed, managedBankingConfig, historicalAuthMode);
             migrationResources = com.arman.bank.authservice.infrastructure.LegacyMigrationResources.open(database, auth, migrationConfig).orElse(null);
             var migration = migrationResources;
@@ -83,11 +93,37 @@ public final class Main {
                 selectedRoutes.add(new com.arman.bank.runtime.InternalHttp.DedicatedRoute("POST", com.arman.bank.authservice.infrastructure.LegacyMigrationFinalizationRoutes.PREFIX + "publication-evidence"));
             }
             if (revision != null) selectedRoutes.add(new com.arman.bank.runtime.InternalHttp.DedicatedRoute("POST", com.arman.bank.authservice.infrastructure.MigrationUserMutationRoutes.PATH));
-            var routes = new AuthRoutes(auth,
-                    serviceKey, provider == null ? token -> {
-                        throw new com.arman.bank.authservice.application.AuthFailure(com.arman.bank.authservice.application.AuthFailure.Kind.UNAVAILABLE);
-                    } : provider);
-            java.util.function.BooleanSupplier readiness = database::ready;
+            com.arman.bank.authservice.application.SsoTokens currentSsoTokens = provider == null ? token -> {
+                throw new com.arman.bank.authservice.application.AuthFailure(com.arman.bank.authservice.application.AuthFailure.Kind.UNAVAILABLE);
+            } : provider;
+            var smsContacts = new com.arman.bank.authservice.infrastructure.PostgresSmsContacts(database, migrationCrypto);
+            var routes = new AuthRoutes(auth, serviceKey, currentSsoTokens, smsContacts);
+            java.util.function.BooleanSupplier ownerReadiness = database::ready;
+            final com.arman.bank.runtime.rpc.RpcServerHost rpc;
+            if (rpcConfiguration.enabled()) {
+                var services = new java.util.ArrayList<io.grpc.BindableService>();
+                var core = new com.arman.bank.authservice.infrastructure.AuthRpcAdapter(auth, currentSsoTokens, routes, smsContacts);
+                services.add(core);
+                var policies = new java.util.HashMap<String,com.arman.bank.runtime.rpc.RpcMethodPolicy>();
+                var corePolicy = com.arman.bank.runtime.rpc.RpcMethodPolicy.core(serviceKey);
+                for (var method : core.bindService().getMethods()) policies.put(method.getMethodDescriptor().getFullMethodName(), corePolicy);
+                policies.put(io.grpc.health.v1.HealthGrpc.getCheckMethod().getFullMethodName(), corePolicy);
+                if (migration != null) {
+                    var migrationRpc = com.arman.bank.authservice.infrastructure.AuthMigrationRpcAdapter.configured(
+                        migration.decisionRoutes(), migrationConfig, revision == null ? null : revision.mutationRoutes(), revisionConfig);
+                    services.add(migrationRpc); policies.putAll(migrationRpc.policies());
+                }
+                var ssoRpc = com.arman.bank.authservice.infrastructure.AuthSsoRpcAdapter.configured(
+                    verificationAuthority == null ? null : verificationAuthority.routes(), loginProofRoutes, confirmation);
+                if (ssoRpc.isPresent()) { services.add(ssoRpc.get()); policies.putAll(ssoRpc.get().policies()); }
+                if(historicalNotices!=null){
+                    var noticeRpc=new com.arman.bank.authservice.infrastructure.AuthHistoricalNoticeRpcAdapter(historicalNotices.historicalIntents(),historicalNoticeConfig);
+                    services.add(noticeRpc);policies.putAll(noticeRpc.policies());
+                }
+                rpc = com.arman.bank.runtime.rpc.RpcServerHost.start(rpcConfiguration, ownerReadiness, services, policies);
+            } else rpc = com.arman.bank.runtime.rpc.RpcServerHost.start(rpcConfiguration, ownerReadiness, java.util.List.of());
+            startedRpc = rpc;
+            java.util.function.BooleanSupplier readiness = () -> ownerReadiness.getAsBoolean() && rpc.isReady();
             var metrics = new OperationalMetrics();
             var runtime = ServiceRuntime.start("auth-service", Integer.parseInt(System.getenv().getOrDefault("PORT", "8080")),
                     readiness, database, config -> {
@@ -100,14 +136,17 @@ public final class Main {
                         configureMetrics(config, System.getenv(), metrics, readiness);
                     });
             startedRuntime = runtime;
-            if (migration != null) migration.startAfterHttpStartup();
-            managed.start();
-            if (confirmation != null) confirmation.start();
-            if (verificationWorker != null) verificationWorker.start();
-            if (projectionWorker != null) projectionWorker.start();
+            replicaRole.startBackgroundWorkers(
+                    () -> { if (migration != null) migration.startAfterHttpStartup(); },
+                    () -> {managed.start();if(historicalNotices!=null)historicalNotices.start();},
+                    () -> { if (confirmation != null) confirmation.start(); },
+                    () -> { if (verificationWorker != null) verificationWorker.start(); },
+                    () -> { if (projectionWorker != null) projectionWorker.start(); });
             Runtime.getRuntime().addShutdownHook(new Thread(() -> closeResources(null,
+                    rpc::close,
                     () -> { if (migration != null) migration.close(); },
                     managed::close,
+                    () -> {if(historicalNotices!=null)historicalNotices.close();},
                     () -> { if (confirmation != null) confirmation.close(); },
                     () -> { if (revision != null) revision.close(); },
                     () -> { if (verificationWorker != null) verificationWorker.close(); },
@@ -120,15 +159,19 @@ public final class Main {
             var migration = migrationResources;
             var revision = revisionResources;
             var managed = managedResources;
+            var historicalNotices=historicalNoticeResources;
             var authority = authorityResources;
             var projection = verificationProjection;
             var delivery = verificationDelivery;
             var registrationProfiles = profiles;
             var provider = sso;
             var runtime = startedRuntime;
+            var rpc = startedRpc;
             closeResources(failure,
+                    () -> { if (rpc != null) rpc.close(); },
                     () -> { if (migration != null) migration.close(); },
                     () -> { if (managed != null) managed.close(); },
+                    () -> { if (historicalNotices != null) historicalNotices.close(); },
                     () -> { if (confirmation != null) confirmation.close(); },
                     () -> { if (revision != null) revision.close(); },
                     () -> { if (authority != null) authority.close(); },
@@ -197,10 +240,13 @@ public final class Main {
             observer = com.arman.bank.authservice.infrastructure.HttpCodeSessionObservations.open(confirmation)
                     .orElseThrow(() -> new IllegalStateException("Managed observer unavailable"));
             var store = new com.arman.bank.authservice.infrastructure.PostgresManagedBankingStore(database,
-                    configuration.keys(), scope, environment.get("SSO_LOGIN_PROOF_WRITER_ID"), migrationCrypto, userCurrent);
+                    configuration.keys(), scope, environment.get("SSO_LOGIN_PROOF_WRITER_ID"), migrationCrypto, userCurrent,
+                    "true".equals(environment.get("AUTH_LOGIN_NOTIFICATIONS_ENABLED")));
             var service = new com.arman.bank.authservice.application.ManagedBankingService(true, store, observer, scope);
             var ownedObserver = observer;
-            return new ManagedResources(service, store::cleanup, ownedObserver::close);
+            var notices=com.arman.bank.authservice.infrastructure.LoginNotificationResources.open(database,
+                    new com.arman.bank.authservice.infrastructure.LoginNotificationConfiguration(environment),configuration.keys(),migrationCrypto).orElse(null);
+            return new ManagedResources(service, store::cleanup, ownedObserver::close,notices);
         } catch (RuntimeException | Error failure) {
             if (observer != null) try { observer.close(); }
             catch (RuntimeException | Error cleanup) { failure.addSuppressed(cleanup); }
@@ -212,9 +258,15 @@ public final class Main {
     static final class ManagedResources implements AutoCloseable {
         private final com.arman.bank.authservice.application.ManagedBankingService service;
         private final Runnable cleanup, closeObserver;
+        private final com.arman.bank.authservice.infrastructure.LoginNotificationResources notices;
         private java.util.concurrent.ScheduledExecutorService executor;
         private boolean closed;
         ManagedResources(com.arman.bank.authservice.application.ManagedBankingService service, Runnable cleanup, Runnable closeObserver) {
+            this(service,cleanup,closeObserver,null);
+        }
+        ManagedResources(com.arman.bank.authservice.application.ManagedBankingService service,Runnable cleanup,Runnable closeObserver,
+                         com.arman.bank.authservice.infrastructure.LoginNotificationResources notices) {
+            this.notices=notices;
             this.service = java.util.Objects.requireNonNull(service);
             this.cleanup = cleanup; this.closeObserver = closeObserver;
             if ((cleanup == null) != (closeObserver == null)) throw new IllegalArgumentException("Incomplete managed resources");
@@ -223,6 +275,7 @@ public final class Main {
         synchronized void start() {
             if (closed) throw new IllegalStateException("Managed resources closed");
             if (cleanup == null || executor != null) return;
+            if(notices!=null)notices.start();
             executor = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(action -> {
                 var thread = new Thread(action, "managed-banking-cleanup"); thread.setDaemon(true); return thread;
             });
@@ -234,7 +287,7 @@ public final class Main {
         @Override public synchronized void close() {
             if (closed) return; closed = true;
             var worker = executor; executor = null;
-            closeResources(null, () -> {
+            closeResources(null, () -> {if(notices!=null)notices.close();}, () -> {
                 if (worker == null) return;
                 worker.shutdownNow();
                 try {

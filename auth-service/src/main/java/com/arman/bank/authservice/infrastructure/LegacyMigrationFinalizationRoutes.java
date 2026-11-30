@@ -27,12 +27,24 @@ public final class LegacyMigrationFinalizationRoutes {
         this.store=Objects.requireNonNull(store);if(decisionKey==null||!decisionKey.matches("[!-~]{32,256}"))throw new IllegalArgumentException("Invalid migration decision credential");key=decisionKey.getBytes(StandardCharsets.US_ASCII);this.enabled=enabled;
     }
     public void configure(JavalinConfig config){if(!enabled)return;config.routes.post(PREFIX+"decision",ctx->handle(ctx,false));config.routes.post(PREFIX+"publication-evidence",ctx->handle(ctx,true));}
+    boolean enabled(){return enabled;}
+    private void acquireCall(){
+        if(!enabled)throw new Failure(Error.UNAVAILABLE);
+        if(!calls.tryAcquire())throw new Failure(Error.RATE_LIMITED);
+        if(!admit()){calls.release();throw new Failure(Error.RATE_LIMITED);}
+    }
+    Decision rpcDecision(java.util.function.Supplier<DecisionQuery> query){
+        acquireCall();try{return store.decision(query.get());}finally{calls.release();}
+    }
+    Evidence rpcEvidence(java.util.function.Supplier<EvidenceQuery> query){
+        acquireCall();try{return store.evidence(query.get());}finally{calls.release();}
+    }
     private synchronized boolean admit(){long now=System.nanoTime();if(now-window>=60_000_000_000L){window=now;budget=0;}return ++budget<=120;}
     private void authenticate(Context ctx){if(Collections.list(ctx.req().getHeaders(HEADER)).size()!=1)throw new Failure(Error.UNAUTHORIZED);String supplied=ctx.header(HEADER);if(supplied==null||!supplied.matches("[!-~]{32,256}")||!MessageDigest.isEqual(key,supplied.getBytes(StandardCharsets.US_ASCII)))throw new Failure(Error.UNAUTHORIZED);}
     private void handle(Context ctx,boolean evidence){
         boolean acquired=false;ctx.header("Cache-Control","no-store");
         try{
-            authenticate(ctx);acquired=calls.tryAcquire();if(!acquired||!admit())throw new Failure(Error.RATE_LIMITED);
+            authenticate(ctx);acquireCall();acquired=true;
             if(ctx.contentType()==null||!ctx.contentType().split(";",2)[0].strip().equalsIgnoreCase("application/json"))throw new Failure(Error.BAD_INPUT);
             Map<String,Object> body;
             try(var deadline=LoginProofBodyDeadline.begin(ctx.req())){body=parse(deadline.read(ctx.req().getInputStream(),12289));}

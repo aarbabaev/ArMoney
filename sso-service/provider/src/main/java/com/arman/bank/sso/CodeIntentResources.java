@@ -45,12 +45,23 @@ final class CodeIntentResources implements AutoCloseable {
             throw new IllegalArgumentException("Code-intent resources unavailable");
         }
     }
+    static CodeIntentResources openRpc(CodeIntentProviderConfiguration settings,AuthSsoRpcClient rpc){
+        var values=settings.environment();var material=settings.keyMaterial();
+        String[] ids=values.get("SSO_CODE_INTENT_CODE_KEY_IDS").split(",",-1);
+        CodeKeys keys=new CodeKeys(new CodeKeys.Key(ids[0],material.get(ids[0])),ids.length==2?new CodeKeys.Key(ids[1],material.get(ids[1])):null);
+        CodeIntentClient client=new CodeIntentClient((operation,fields,key,deadline)->{
+            String expected=values.get(switch(operation){case STAGE->"SSO_LOGIN_PROOF_WRITE_KEY";case KEY->"SSO_CODE_INTENT_LOOKUP_KEY";case CONFIRM->"SSO_LOGIN_PROOF_CONFIRM_KEY";});
+            if(!Objects.equals(expected,key))throw new CodeIntentHttp.Failure();
+            return rpc.codeIntent(operation,fields,deadline);
+        },values.get("SSO_LOGIN_PROOF_WRITE_KEY"),values.get("SSO_CODE_INTENT_LOOKUP_KEY"),values.get("SSO_LOGIN_PROOF_CONFIRM_KEY"),Clock.systemUTC(),settings.policy());
+        return new CodeIntentResources(null,client,keys); // RPC channel remains with StatusResourceFactory.
+    }
     CodeIntentClient client() { requireOpen(); return client; }
     CodeKeys keys() { requireOpen(); return keys; }
     private void requireOpen() { if(closed.get()) throw new IllegalStateException("Code-intent resources closed"); }
     @Override public void close() {
         if(closed.compareAndSet(false,true)) {
-            try { transport.close(); }
+            try { if(transport!=null)transport.close(); }
             catch(RuntimeException|Error failure) { throw new IllegalStateException("Code-intent resources unavailable"); }
         }
     }

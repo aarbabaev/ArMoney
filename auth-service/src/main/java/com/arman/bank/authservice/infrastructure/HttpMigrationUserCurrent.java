@@ -26,7 +26,14 @@ public final class HttpMigrationUserCurrent implements MigrationUserCurrentPort,
     private static final ObjectMapper JSON=new ObjectMapper().enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION).enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     private final MigrationUserRevisionConfiguration configuration;private final URI endpoint;private final HttpClient http;private volatile boolean closed;
     private final Set<CompletableFuture<?>> pendingRequests=ConcurrentHashMap.newKeySet();private final Set<BoundedBody> bodies=ConcurrentHashMap.newKeySet();
+    private GrpcUserBridges rpc;
     public static Optional<HttpMigrationUserCurrent> open(MigrationUserRevisionConfiguration c){Objects.requireNonNull(c);return c.enabled()?Optional.of(new HttpMigrationUserCurrent(c)):Optional.empty();}
+    static Optional<HttpMigrationUserCurrent> open(MigrationUserRevisionConfiguration c,AuthOutboundSettings outbound){
+        if(!outbound.selected())return open(c);return c.enabled()?Optional.of(new HttpMigrationUserCurrent(c,outbound)):Optional.empty();
+    }
+    private HttpMigrationUserCurrent(MigrationUserRevisionConfiguration c,AuthOutboundSettings outbound){
+        configuration=c;endpoint=c.userOrigin().resolve(PATH);http=null;rpc=GrpcUserBridges.current(outbound,c.userOrigin(),c.currentKey());
+    }
     private HttpMigrationUserCurrent(MigrationUserRevisionConfiguration c){this(c,c.userOrigin(),HttpCodeSessionObservations.privateClient());}
     /** Isolated loopback fixture only; owns supplied client. */
     HttpMigrationUserCurrent(MigrationUserRevisionConfiguration c,URI origin,HttpClient client){
@@ -41,6 +48,7 @@ public final class HttpMigrationUserCurrent implements MigrationUserCurrentPort,
         FailureCategory failureCategory=FailureCategory.TRANSPORT;
         try{
             var request=LiveUserRevision.current(configuration.currentWriter(),query.operationId(),query.identityId(),query.migrationId(),query.decisionId(),query.classificationGeneration(),query.epoch(),query.sourceRevision());
+            if(rpc!=null){var decoded=LiveUserRevision.currentResponse(request,rpc.current(request,Duration.ofNanos(remaining(started,budget))));remaining(started,budget);if(closed)throw unavailable();return new Observation(query,LiveUserRevision.object(decoded.get("current"),false));}
             byte[] bytes=JSON.writeValueAsBytes(request);if(bytes.length>4096)throw unavailable();remaining(started,budget);bodies.add(body);if(closed)throw unavailable();
             pending=http.sendAsync(HttpRequest.newBuilder(endpoint).timeout(Duration.ofNanos(remaining(started,budget))).header("Content-Type","application/json").header(HEADER,configuration.currentKey()).POST(HttpRequest.BodyPublishers.ofByteArray(bytes)).build(),info->body);
             pendingRequests.add(pending);body.attach(pending);if(closed)throw unavailable();
@@ -79,6 +87,6 @@ public final class HttpMigrationUserCurrent implements MigrationUserCurrentPort,
         synchronized void abort(){if(ended)return;ended=true;failed=true;bytes.reset();if(subscription!=null)subscription.cancel();if(transport!=null){transport.cancel(true);result.completeExceptionally(unavailable());}}
     }
 
-    @Override public void close(){closed=true;pendingRequests.forEach(f->f.cancel(true));bodies.forEach(BoundedBody::abort);http.shutdownNow();try{if(!http.awaitTermination(Duration.ofSeconds(2)))throw unavailable();}catch(InterruptedException e){Thread.currentThread().interrupt();}}
+    @Override public void close(){closed=true;if(rpc!=null){rpc.close();return;}pendingRequests.forEach(f->f.cancel(true));bodies.forEach(BoundedBody::abort);http.shutdownNow();try{if(!http.awaitTermination(Duration.ofSeconds(2)))throw unavailable();}catch(InterruptedException e){Thread.currentThread().interrupt();}}
     @Override public String toString(){return "HttpMigrationUserCurrent[redacted]";}
 }

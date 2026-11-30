@@ -30,6 +30,39 @@ class HttpPaymentPeersSpec extends Specification {
         new Payment(UUID.randomUUID(), alice, request, destination, debit, credit, request.hash(), 'PENDING', null, Instant.now(), Instant.now())
     }
     Map result(Payment p) { [payment_id:p.id().toString(), debit_account_id:debit.toString(), credit_account_id:credit.toString(), currency:'AED', amount_minor:125, outcome:'POSTED'] }
+    def 'primary reconciliation lookup retains requester id and validates the complete payment command'() {
+        given:
+        def p=payment()
+        def owner=new java.util.concurrent.atomic.AtomicReference()
+        route('/v1/ledger/transfers/'+p.id(),200,result(p)) { x -> owner.set(x.requestHeaders.getFirst('X-Identity-Id')) }
+        expect:
+        peers.lookup(p).get()==PaymentPeers.Outcome.POSTED
+        owner.get()==alice.toString()
+    }
+    def 'lookup absence permits same id replay while unavailable or forged results remain uncertain: #status'() {
+        given:
+        def p=payment()
+        def response=result(p);response.amount_minor=126
+        route('/v1/ledger/transfers/'+p.id(),status,response)
+        when:
+        def found=peers.lookup(p)
+        then:
+        status==404 ? found.empty : false
+        where:
+        status << [404]
+    }
+    def 'lookup never confirms mismatched command or authorization error: #status'() {
+        given:
+        def p=payment()
+        def response=result(p);response.amount_minor=126
+        route('/v1/ledger/transfers/'+p.id(),status,response)
+        when:
+        peers.lookup(p)
+        then:
+        thrown(IOException)
+        where:
+        status << [200,401,503]
+    }
     void route(String path, int status, Object response, Closure inspect = {}) {
         server.createContext(path) { exchange ->
             try {

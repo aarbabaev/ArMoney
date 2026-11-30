@@ -13,16 +13,22 @@ public final class MailtrapDelivery implements EmailDelivery, AutoCloseable {
     private final Transport transport;
     private final BoundedEmailHttp owned;
     private final MailtrapSmtp smtp;
-    public MailtrapDelivery(EmailConfiguration config) {
-        this.config=config; owned=new BoundedEmailHttp(); transport=owned::exchange;
+    private final EmailRecipientLookup lookup;
+    public MailtrapDelivery(EmailConfiguration config) { this(config, (EmailRecipientLookup) null); }
+    public MailtrapDelivery(EmailConfiguration config, EmailRecipientLookup lookup) {
+        this.config=config; this.lookup=lookup; owned=new BoundedEmailHttp(); transport=owned::exchange;
         smtp=config.transport.equals("smtp") ? new MailtrapSmtp(config) : null;
     }
     /** Injectable transport for isolated tests, never a configurable provider URL. */
     public MailtrapDelivery(EmailConfiguration config, Transport transport) {
-        this.config=config; this.transport=transport; owned=null;
+        this(config, transport, null);
+    }
+    public MailtrapDelivery(EmailConfiguration config, Transport transport, EmailRecipientLookup lookup) {
+        this.config=config; this.transport=transport; this.lookup=lookup; owned=null;
         smtp=config.transport.equals("smtp") ? new MailtrapSmtp(config) : null;
     }
     @Override public Recipient recipient(UUID owner) throws Exception {
+        if (lookup != null) return lookup.recipient(owner);
         var response=transport.exchange(HttpRequest.newBuilder(config.auth.resolve("/v1/internal/identities/"+owner+"/email"))
             .timeout(Duration.ofSeconds(5)).header("X-Service-Key",config.key).GET().build());
         if (response.status()==404) return new Recipient(null,false);

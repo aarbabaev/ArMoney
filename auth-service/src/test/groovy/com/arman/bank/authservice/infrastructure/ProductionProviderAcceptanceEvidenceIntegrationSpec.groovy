@@ -15,6 +15,35 @@ import java.time.*
 /** Real PG/Flyway and actual Auth use cases with synthetic observations/delivery ACK.
  * This spec tests read predicates, not SMTP/SMS delivery or genuine provider acceptance. */
 class ProductionProviderAcceptanceEvidenceIntegrationSpec extends Specification {
+    def dbObservation(String purpose,boolean readyExpected=false){
+        def observation=new ProductionProviderAcceptanceController.ReadObservation(purpose);boolean ready=false
+        try{evidence.currentDelivery(purpose,deadline(),observation);ready=true}catch(ProductionProviderAcceptanceController.Rejected rejected){assert rejected.status==503}
+        assert ready==readyExpected
+        observation.fail(ProductionProviderAcceptanceController.ReadFailureKind.OTHER).database()
+    }
+    def 'existing enrollment query projection distinguishes no enrollment no issue and genuine pending claimed accepted terminal states'(){
+        when:def missing=dbObservation('REGISTRATION_EMAIL')
+        then:missing.challenge()==ProductionProviderAcceptanceController.ChallengeState.ENROLLMENT_MISSING
+        missing.outbox()==ProductionProviderAcceptanceController.OutboxState.NONE
+        when:def id=enroll().enrollmentId();def noIssue=dbObservation('REGISTRATION_EMAIL')
+        then:noIssue.challenge()==ProductionProviderAcceptanceController.ChallengeState.NONE;noIssue.attempts()==ProductionProviderAcceptanceController.AttemptBucket.NONE
+        when:def challenge=issue(id,Purpose.REGISTRATION_EMAIL);def pending=dbObservation('REGISTRATION_EMAIL');def otherPurpose=dbObservation('REGISTRATION_PHONE')
+        then:pending.challenge()==ProductionProviderAcceptanceController.ChallengeState.PENDING_DELIVERY;pending.outbox()==ProductionProviderAcceptanceController.OutboxState.PENDING;pending.attempts()==ProductionProviderAcceptanceController.AttemptBucket.ZERO
+        otherPurpose.challenge()==ProductionProviderAcceptanceController.ChallengeState.NONE;otherPurpose.outbox()==ProductionProviderAcceptanceController.OutboxState.NONE
+        when:def store=new PostgresVerificationStore(database,crypto);def lease=store.claimDelivery().orElseThrow();def claimed=dbObservation('REGISTRATION_EMAIL')
+        then:claimed.outbox()==ProductionProviderAcceptanceController.OutboxState.LEASED;claimed.attempts()==ProductionProviderAcceptanceController.AttemptBucket.NONZERO
+        when:boolean finished=store.finishDelivery(lease.deliveryId(),lease.fence(),true);def accepted=dbObservation('REGISTRATION_EMAIL',true)
+        then:finished;accepted.challenge()==ProductionProviderAcceptanceController.ChallengeState.OPEN;accepted.outbox()==ProductionProviderAcceptanceController.OutboxState.ACCEPTED
+        when:database.transaction{sql->sql.execute("update verification_challenges set state='EXPIRED' where id=?",challenge.challengeId())};def terminal=dbObservation('REGISTRATION_EMAIL')
+        then:terminal.challenge()==ProductionProviderAcceptanceController.ChallengeState.EXPIRED;terminal.outbox()==ProductionProviderAcceptanceController.OutboxState.ACCEPTED
+    }
+    def 'genuine rejected outbox finish is cached RETRY_WAIT with nonzero attempt without changing retry budget'(){
+        given:def id=enroll().enrollmentId();issue(id,Purpose.REGISTRATION_EMAIL)
+        def store=new PostgresVerificationStore(database,crypto);def lease=store.claimDelivery().orElseThrow()
+        when:boolean finished=store.finishDelivery(lease.deliveryId(),lease.fence(),false);def failed=dbObservation('REGISTRATION_EMAIL')
+        then:finished;failed.challenge()==ProductionProviderAcceptanceController.ChallengeState.PENDING_DELIVERY
+        failed.outbox()==ProductionProviderAcceptanceController.OutboxState.RETRY_WAIT;failed.attempts()==ProductionProviderAcceptanceController.AttemptBucket.NONZERO
+    }
     static final String ISSUER='https://acceptance.example.test/sso/realms/armoney'
     static final String PHONE='+971501234567', EMAIL='fixture@example.test', WRITER='fixture-auth'
     PostgreSQLContainer postgres
@@ -198,5 +227,13 @@ class ProductionProviderAcceptanceEvidenceIntegrationSpec extends Specification 
         database.transaction{it.fetchOne('select count(*) from sso_login_events').get(0,Long)}==0L
         when:def expected=confirmedEvents(1)
         then:evidence.outcomes(deadline()).confirmed_event_ids==expected
+    }
+    def 'notice evidence reads cannot manufacture registration login event or intent'(){
+        when:evidence.loginNotices(deadline())
+        then:thrown(ProductionProviderAcceptanceController.Rejected)
+        when:projected();def before=database.transaction{sql->['login_notification_outbox','sso_login_events','managed_banking_event_consumptions'].collectEntries{table->[(table):sql.fetchOne('select count(*) from '+table).get(0,Long)]}}
+        def result=evidence.loginNotices(deadline())
+        then:result==[intent_count:0,sent_count:0,pending_count:0,trusted_event_count:0]
+        database.transaction{sql->before.every{table,count->sql.fetchOne('select count(*) from '+table).get(0,Long)==count}}
     }
 }

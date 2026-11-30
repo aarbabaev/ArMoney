@@ -65,7 +65,7 @@ public final class PostgresCodeIntentStore implements CodeIntentStore {
     }
     @Override public CodeIntent.Snapshot stage(String actor,LoginProof.Write input){return inRequest(actor,request->request.stage(input));}
     private CodeIntent.Snapshot stage(PostgresLoginRequestScope.Request request,LoginProof.Write input){
-        request.check();long monotonicStart=System.nanoTime(); String actor=request.actor();
+        request.check();long monotonicStart=AuthSsoRpcBudget.originalStartedOrNow(); String actor=request.actor();
         CodeIntent.validate(input,actor,policy);
         StageCheckpoint checkpoint=StageCheckpoint.ADMISSION;
         try {

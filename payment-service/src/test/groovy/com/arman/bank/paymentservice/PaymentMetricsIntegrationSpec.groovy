@@ -18,7 +18,7 @@ class PaymentMetricsIntegrationSpec extends Specification {
         db = new Database(postgres.jdbcUrl, postgres.username, postgres.password)
     }
     def cleanupSpec() { db?.close(); postgres?.stop() }
-    def setup() { db.transaction { it.execute('truncate email_outbox,notifications,payments') } }
+    def setup() { db.transaction { it.execute('truncate payment_message_quarantine,payment_message_inbox,payment_message_outbox,payment_sagas,sms_outbox,email_outbox,notifications,payments,payment_history_versions') } }
 
     def pending(PostgresPayments payments) {
         payments.create(UUID.randomUUID(), UUID.randomUUID().toString(),
@@ -26,7 +26,7 @@ class PaymentMetricsIntegrationSpec extends Specification {
             new PaymentPeers.Mapping(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID()))
     }
 
-    def 'counts unresolved mapped payments and all pending email including leased and delayed work'() {
+    def 'counts unresolved mapped payments and both pending notification channels including leased and delayed work'() {
         given:
         def payments = new PostgresPayments(db)
         // A durable rejection generates one notification/outbox entry, without any ledger success.
@@ -53,7 +53,7 @@ class PaymentMetricsIntegrationSpec extends Specification {
         new PaymentMetrics(db, metrics).run()
         then:
         metrics.render().contains('armoney_recovery_backlog 3\n')
-        metrics.render().contains('armoney_outbox_backlog 1\n')
+        metrics.render().contains('armoney_outbox_backlog 5\n')
         !metrics.render().contains('failures_total')
         !metrics.render().contains('lag_seconds')
         db.transaction { it.fetchOne("select count(*) from payments where status='PENDING'").get(0, Long) } == 4L
@@ -133,7 +133,7 @@ class PaymentMetricsIntegrationSpec extends Specification {
 
     def snapshot() {
         db.transaction { sql ->
-            ['payments', 'email_outbox', 'notifications'].collectEntries { table ->
+            ['payments', 'email_outbox', 'sms_outbox', 'notifications'].collectEntries { table ->
                 [(table): sql.fetch('select row_to_json(r)::text as row from ' + table + ' r order by id')*.get('row')]
             }
         }

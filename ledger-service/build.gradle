@@ -1,2 +1,44 @@
 // Application conventions are configured in the root build.
-dependencies { testImplementation 'org.flywaydb:flyway-core:11.13.2' }
+dependencies {
+    implementation 'org.apache.kafka:kafka-clients:4.3.1'
+    implementation project(':rpc-contracts:ledger')
+    testImplementation(testFixtures(project(':platform-runtime')))
+    testImplementation 'org.flywaydb:flyway-core:11.13.2'
+}
+
+// Explicit CI-only artifact. Neither main output nor normal distributions include this source set.
+sourceSets {
+    sagaAcceptance {
+        compileClasspath += sourceSets.main.output
+        runtimeClasspath += sourceSets.main.output
+    }
+}
+configurations {
+    sagaAcceptanceImplementation.extendsFrom implementation
+    sagaAcceptanceRuntimeOnly.extendsFrom runtimeOnly
+}
+tasks.register('sagaAcceptanceJar', Jar) {
+    description = 'Builds the isolated Saga crash-boundary fixture, excluded from normal distributions.'
+    archiveClassifier = 'saga-acceptance'
+    from sourceSets.sagaAcceptance.output
+    dependsOn tasks.named('sagaAcceptanceClasses')
+}
+tasks.register('verifySagaAcceptanceIsolation') {
+    description = 'Verifies the normal application JAR excludes the isolated acceptance launcher.'
+    dependsOn tasks.named('jar')
+    doLast {
+        def normalJar = tasks.named('jar', Jar).get().archiveFile.get().asFile
+        def acceptanceClasses = ['**/LedgerSagaAcceptanceMain*.class', '**/SagaAcceptanceOwnership*.class']
+        if (!zipTree(normalJar).matching { include acceptanceClasses }.isEmpty()) {
+            throw new GradleException('Acceptance launcher leaked into normal ledger JAR')
+        }
+        if (configurations.runtimeClasspath.files.any { artifact ->
+            artifact.name.contains('saga-acceptance') ||
+                (artifact.name.endsWith('.jar') && !zipTree(artifact).matching { include acceptanceClasses }.isEmpty()) ||
+                (artifact.isDirectory() && !fileTree(artifact).matching { include acceptanceClasses }.isEmpty())
+        }) {
+            throw new GradleException('Acceptance artifact leaked into normal runtime distribution')
+        }
+    }
+}
+tasks.named('check') { dependsOn tasks.named('verifySagaAcceptanceIsolation') }
