@@ -149,10 +149,10 @@ def closed_targeted_logs(value):
     return out
 
 
-def closed_dependency_states(value):
+def closed_dependency_states(value, services=SSO_DEPENDENCIES):
     if type(value) is not dict:return {}
     out={}
-    for service in SSO_DEPENDENCIES:
+    for service in services:
         state=value.get(service)
         if type(state) is not dict:continue
         row={}
@@ -574,9 +574,21 @@ def closed_historical_clock(value):
     return out
 
 
+PACKAGED_SUBSTEPS=frozenset(('DATABASES','BASELINE_STOP','BASELINE_REMOVE','TOOLS_START','TOOLS_FILES','TOOLS_INJECT','PEER_STOP','PEER_REMOVE','PEER_START','PEER_INJECT','PEER_RELEASE','PEER_READY','SSO_STOP','SSO_REMOVE','SSO_START','SSO_INJECT','SSO_RELEASE','SSO_READY'))
+def closed_packaged_failure(value):
+    if type(value) is not dict:return {}
+    out={}
+    if type(value.get('packaged_substep')) is str and value['packaged_substep'] in PACKAGED_SUBSTEPS:out['packaged_substep']=value['packaged_substep']
+    if value.get('packaged_snapshot_timing')=='before_adapter_close':out['packaged_snapshot_timing']='before_adapter_close'
+    states=closed_dependency_states(value.get('packaged_states'),PACKAGED_SERVICES)
+    if states:out['packaged_states']=states
+    return out
+
+
 def closed_runtime_failure(error, current=None):
     metadata=error.metadata if isinstance(error,CommandFailure) else {}
     out=closed_duplex_failure(metadata)
+    out.update(closed_packaged_failure(getattr(error,"packaged_failure_facts",{})))
     for key in ('timeout','output_overflow','incomplete_stream'):
         if type(metadata.get(key)) is bool:out[key]=metadata[key]
     if type(metadata.get('exit_code')) is int and -65536<=metadata['exit_code']<=65535:out['exit_code']=metadata['exit_code']
@@ -608,6 +620,7 @@ def sanitized_child_receipts(buffers):
         if type(value) is not dict or type(value.get('phase')) is not str or type(value.get('status')) is not str or value['phase'] not in phases or value['status'] not in ('not_verified','cleanup_failed'):continue
         row={'phase':value['phase'],'status':value['status']}
         row.update(closed_historical_clock(value))
+        row.update(closed_packaged_failure(value))
         row.update(closed_targeted_logs(value))
         if type(value.get('checkpoint')) is str and value['checkpoint'] in checkpoints:row['checkpoint']=value['checkpoint']
         if type(value.get('category')) is str and value['category'] in categories:row['category']=value['category']
@@ -1437,6 +1450,7 @@ class Runner:
         for name,seconds,operation in phases:
             self.phase='packaged_'+name
             adapter=PackagedAdapter(self,seconds)
+            original_failure=None
             try:
                 adapter.setup()
                 if name=='setup':
@@ -1447,7 +1461,15 @@ class Runner:
                     if name!='lifecycle':adapter.start(assertions.Mode.BOTH,adapter.budget(120))
                     cases=operation(adapter)
                 require(type(cases) is tuple and cases and all(type(case) is str for case in cases))
-            finally:adapter.close()
+            except BaseException as error:
+                original_failure=error
+                try:error.packaged_failure_facts=adapter.failure_facts()
+                except Exception:error.packaged_failure_facts={'packaged_substep':getattr(adapter,'substep','DATABASES'),'packaged_snapshot_timing':'before_adapter_close','packaged_states':{role:{'state':'unavailable'} for role in PACKAGED_SERVICES}}
+                raise
+            finally:
+                try:adapter.close()
+                except Exception:
+                    if original_failure is None:raise
             phase='sso_packaged_'+name
             require(cases==PACKAGED_CASES[phase])
             image_ids={role:self.call(['docker','image','inspect','--format','{{.Id}}',self.data['images'][role]]).decode('ascii').strip() for role in self.data['built_sources']}
@@ -1501,31 +1523,59 @@ class PackagedAdapter:
         require(len(raw)<=16384)
         return json.loads(raw)
 
+    def failure_facts(self):
+        facts={'packaged_substep':getattr(self,'substep','DATABASES'),'packaged_snapshot_timing':'before_adapter_close'}
+        states={role:{'state':'unavailable'} for role in PACKAGED_SERVICES}
+        end=min(self.deadline,time.monotonic()+15)
+        for role in PACKAGED_SERVICES:
+            try:
+                require(time.monotonic()<end)
+                identifier=self.runner.cid(role,deadline=end)
+                remaining=end-time.monotonic();require(remaining>0)
+                raw=self.runner.call(['docker','inspect','--format','{{json .State}}',identifier],timeout=min(3,remaining))
+                require(len(raw)<=32768);state=json.loads(raw)
+                states.update(closed_dependency_states({role:{'state':state.get('Status'),'exit_code':state.get('ExitCode'),'oom_killed':state.get('OOMKilled')}},PACKAGED_SERVICES))
+            except Exception:pass
+        facts['packaged_states']=states
+        return closed_packaged_failure(facts)
+
     def setup(self):
+        self.substep='DATABASES'
         for database in ('auth-db','user-db','sso-db'):
             state=json.loads(self.runner.call(['docker','inspect','--format','{{json .State}}',self.runner.cid(database)]))
             require(state.get('Running') is True and state.get('Health',{}).get('Status')=='healthy')
+        self.substep='BASELINE_STOP'
         self.mutate(['stop','--timeout','5','tools','auth-service'],self.budget(15))
+        self.substep='BASELINE_REMOVE'
         self.mutate(['rm','-f','tools','auth-service'],self.budget(15))
+        self.substep='TOOLS_START'
         self.mutate(['--profile','packaged','up','--no-build','--no-deps','-d','packaged-tools'],self.budget(30))
+        self.substep='TOOLS_FILES'
         sources={'provision.py':ROOT/'scripts/provision-production-provider-fixture.py',
             'test_production_provider_acceptance.py':ROOT/'sso-service/provider/acceptance-fixture/test_production_provider_acceptance.py',
             'replica-managed-witness.py':ROOT/'scripts/replica-managed-witness.py'}
         entries={name:path.read_bytes() for name,path in sources.items()}
         for name in ('acceptance.json','packaged-victim.json','provision.json','ca.crt','control.key'):
             entries[name]=(self.runner.directory/self.runner.data['inject']['tools'][name]).read_bytes()
+        self.substep='TOOLS_INJECT'
         self.runner.inject_bytes('packaged-tools',entries)
         self.restart_peer(self.budget(30))
 
     def restart_peer(self,timeout):
         end=time.monotonic()+self.budget(timeout)
+        self.substep='PEER_STOP'
         self.mutate(['--profile','packaged','stop','--timeout','5','packaged-peer'],min(10,end-time.monotonic()))
+        self.substep='PEER_REMOVE'
         self.mutate(['--profile','packaged','rm','-f','packaged-peer'],min(10,end-time.monotonic()))
+        self.substep='PEER_START'
         self.mutate(['--profile','packaged','up','--no-build','--no-deps','-d','packaged-peer'],min(15,end-time.monotonic()))
         entries={name:(self.runner.directory/path).read_bytes() for name,path in self.runner.data['inject']['auth-service'].items()}
         properties=entries['peer.properties'].decode('ascii');require(properties.count('mode=peer\n')==1)
         entries['peer.properties']=properties.replace('mode=peer\n','mode=packaged-peer\n').encode('ascii')
-        self.runner.inject_bytes('packaged-peer',entries);self.runner.release('packaged-peer')
+        self.substep='PEER_INJECT'
+        self.runner.inject_bytes('packaged-peer',entries)
+        self.substep='PEER_RELEASE';self.runner.release('packaged-peer')
+        self.substep='PEER_READY'
         # Ownership/readiness of the real listener, never a synthetic serving flag.
         while True:
             require(time.monotonic()<end)
@@ -1573,15 +1623,21 @@ class PackagedAdapter:
     def start(self,mode,timeout):
         end=time.monotonic()+self.budget(timeout)
         require(type(mode.value) is tuple and mode.value in ((True,False),(False,True),(True,True)))
+        self.substep='SSO_STOP'
         self.stop(min(25,end-time.monotonic()))
+        self.substep='SSO_REMOVE'
         self.mutate(['rm','-f','sso-service'],min(15,end-time.monotonic()))
         path=self.runner.directory/('packaged-mode-'+secrets.token_hex(8)+'.json')
         flags={'INTERNAL_RPC_TRANSPORT':'grpc' if mode.value[0] else 'http','INTERNAL_GRPC_ENABLED':'true' if mode.value[1] else 'false'}
         descriptor=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
         with os.fdopen(descriptor,'w') as stream:json.dump({'services':{'sso-service':{'environment':flags}}},stream,separators=(',',':'))
         self.runner.compose+=['--file',str(path)]
+        self.substep='SSO_START'
         self.mutate(['--profile','runtime','up','--no-build','--no-deps','-d','sso-service'],min(30,end-time.monotonic()))
-        self.runner.inject('sso-service',self.runner.data['inject']['sso-service']);self.runner.release('sso-service')
+        self.substep='SSO_INJECT'
+        self.runner.inject('sso-service',self.runner.data['inject']['sso-service'])
+        self.substep='SSO_RELEASE';self.runner.release('sso-service')
+        self.substep='SSO_READY'
         self.mode=mode
         while True:
             require(time.monotonic()<end)

@@ -21,6 +21,56 @@ R = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(R)
 
 
+class PackagedFailureFactsTests(unittest.TestCase):
+    def runner(self):
+        runner=R.Runner.__new__(R.Runner);runner.data={'packaged_victim':{},'packaged_tls_modes':{},'built_sources':{},'images':{},'source_revision':'a'*40,'source_archive_sha256':'b'*64};runner.cases=list(R.RUNTIME_CASES);runner.execution_kind='manual-owned-dind';runner.victim_enrolled=True
+        return runner
+    def test_preclose_failure_snapshot_preserves_original_and_cleanup_even_on_snapshot_failure(self):
+        for broken in (False,True):
+            events=[];original=R.CommandFailure(7)
+            class Adapter:
+                substep='PEER_READY'
+                def __init__(self,*args):pass
+                def setup(self):events.append('setup');raise original
+                def failure_facts(self):
+                    events.append('snapshot')
+                    if broken:raise RuntimeError('PRIVATE_CANARY')
+                    return {'packaged_substep':'PEER_READY','packaged_snapshot_timing':'before_adapter_close','packaged_states':{'packaged-peer':{'state':'exited','exit_code':7,'oom_killed':False,'private':'PRIVATE_CANARY'}}}
+                def close(self):events.append('close');raise RuntimeError('PRIVATE_CLEANUP')
+            with patch.object(R,'PackagedAdapter',Adapter),patch.object(R,'verify_source'),self.assertRaises(R.CommandFailure) as caught:list(self.runner().execute_packaged())
+            self.assertIs(original,caught.exception);self.assertEqual(['setup','snapshot','close'],events)
+            safe=R.closed_runtime_failure(original)
+            self.assertEqual(safe['packaged_substep'],'PEER_READY');self.assertNotIn('PRIVATE',repr(safe));self.assertEqual(7,safe['exit_code'])
+    def test_actual_setup_latches_before_each_baseline_mutation(self):
+        for failure_index,expected in ((1,'BASELINE_STOP'),(2,'BASELINE_REMOVE'),(3,'TOOLS_START')):
+            runner=self.runner();runner.directory=Path('.')
+            adapter=R.PackagedAdapter.__new__(R.PackagedAdapter);adapter.runner=runner;adapter.deadline=R.time.monotonic()+30
+            runner.cid=Mock(return_value='a'*64);runner.call=Mock(return_value=b'{"Running":true,"Health":{"Status":"healthy"}}')
+            calls=[]
+            def mutate(*args):
+                calls.append(args)
+                if len(calls)==failure_index:raise R.CommandFailure(7)
+            adapter.mutate=mutate
+            with self.assertRaises(R.CommandFailure):adapter.setup()
+            self.assertEqual(expected,adapter.substep);self.assertEqual(failure_index,len(calls))
+
+    def test_unknown_metadata_is_never_rendered(self):
+        self.assertEqual({},R.closed_packaged_failure({'packaged_substep':'PRIVATE_CANARY','packaged_states':{'other':{'state':'running'}}}))
+        value=R.closed_packaged_failure({'packaged_substep':'TOOLS_INJECT','packaged_snapshot_timing':'before_adapter_close','packaged_states':{'packaged-tools':{'state':'running','exit_code':True,'oom_killed':False,'raw':'PRIVATE_CANARY'}}})
+        self.assertNotIn('PRIVATE',repr(value));self.assertNotIn('exit_code',value['packaged_states']['packaged-tools'])
+    def test_success_does_not_snapshot(self):
+        events=[]
+        class Adapter:
+            def __init__(self,*args):pass
+            def setup(self):pass
+            def start(self,*args):pass
+            def budget(self,*args):return 1
+            def close(self):events.append('close')
+            def failure_facts(self):raise AssertionError('Success must not inspect')
+        with patch.object(R,'PackagedAdapter',Adapter),patch.object(R,'verify_source'):
+            result=next(self.runner().execute_packaged())
+        self.assertEqual(result['status'],'scoped_passed');self.assertEqual(events,['close'])
+
 class PackagedCohortLifecycleTests(unittest.TestCase):
     def test_actual_duplex_rejects_missing_duplicate_out_of_order_and_wrong_mode_victim(self):
         import sys,time
