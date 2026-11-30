@@ -25,6 +25,7 @@ public final class ProductionProviderAcceptanceController implements AutoCloseab
         long millis(){return Math.max(1,TimeUnit.NANOSECONDS.toMillis(remaining()));}
     }
     interface Operations {
+        default void observeDelivery(String purpose,ReadObservation observation) {}
         default Map<String,?> delivery(String purpose,Deadline deadline,ReadObservation observation) throws Exception {return delivery(purpose,deadline);}
         default Map<String,?> notices(Deadline deadline){throw new Rejected(503);}
         Map<String,?> delivery(String purpose,Deadline deadline) throws Exception;
@@ -34,15 +35,20 @@ public final class ProductionProviderAcceptanceController implements AutoCloseab
     }
     enum ReadStage { ADMISSION,DB_ACCEPTANCE,CAPTURE,METADATA,FENCE,READY,CLOSED }
     enum ReadFailureKind { DEADLINE,INTERRUPTED,SQL_OR_UNAVAILABLE,OTHER }
-    record ReadSnapshot(ReadStage stage,ReadFailureKind kind) {
-        Map<String,?> body(){return Map.of("diagnostic","NATIVE_DELIVERY_READ_V1","read_stage",stage.name(),"failure_kind",kind.name());}
+    enum WorkerState { NOT_CLAIMED,CLAIMED,VALIDATED,TRANSPORT_REJECTED,TRANSPORT_ACK,RECEIVE_REJECTED,CAPTURED,FINISH_REJECTED,ACCEPTED,BLOCKED }
+    enum SmtpHealth { HEALTHY,FAILED_BEFORE_ACK,FAILED_AFTER_ACK,CLOSED }
+    record ReadFacts(WorkerState worker,SmtpHealth smtp) {}
+    record ReadSnapshot(ReadStage stage,ReadFailureKind kind,ReadFacts facts) {
+        Map<String,?> body(){return Map.of("diagnostic","NATIVE_DELIVERY_READ_V2","read_stage",stage.name(),"failure_kind",kind.name(),"worker_state",facts.worker().name(),"smtp_health",facts.smtp().name());}
     }
     /** One admitted request only; never shared between targets or worker attempts. */
     static final class ReadObservation {
         private ReadStage stage=ReadStage.ADMISSION;
         private ReadSnapshot failure;
+        private java.util.function.Supplier<ReadFacts> facts=()->new ReadFacts(WorkerState.NOT_CLAIMED,SmtpHealth.HEALTHY);
+        synchronized void facts(java.util.function.Supplier<ReadFacts> value){if(failure==null)facts=Objects.requireNonNull(value);}
         synchronized void stage(ReadStage value){if(failure==null)stage=Objects.requireNonNull(value);}
-        synchronized ReadSnapshot fail(ReadFailureKind kind){if(failure==null)failure=new ReadSnapshot(stage,kind);return failure;}
+        synchronized ReadSnapshot fail(ReadFailureKind kind){if(failure==null)failure=new ReadSnapshot(stage,kind,facts.get());return failure;}
     }
     static final class ReadFailure extends RuntimeException {
         final ReadSnapshot snapshot;
@@ -131,7 +137,7 @@ public final class ProductionProviderAcceptanceController implements AutoCloseab
                     if(operation.equals("bind_migration_context")||operation.equals("historical_bind")||operation.equals("historical_observe"))for(String field:fields){if(!body.path(field).isTextual())throw new Rejected(400);context.put(field,body.path(field).textValue());}
                     UUID issue=operation.equals("migration_read_delivery")?ProductionProviderAcceptanceTransport.uuid(body.path("issue_command_id").asText("")):null;
                     migrationReadAuthorized=operation.equals("migration_read_delivery");
-                    if(operation.equals("read_delivery"))nativeRead=new ReadObservation();
+                    if(operation.equals("read_delivery")){nativeRead=new ReadObservation();selected.observeDelivery(purpose,nativeRead);}
                     ReadObservation readObservation=nativeRead;
                     pending=executor.submit(()->{deadline.remaining();return switch(operation){
                         case "capabilities"->Map.of("version",migration==null?2:3,"production_provider_only",true,"operations",migration==null?OPERATIONS:supported());

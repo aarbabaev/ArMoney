@@ -35,7 +35,7 @@ class ProductionProviderAcceptanceControllerSpec extends Specification {
         def invalid=post('read_delivery',[username:USER,purpose:'OTHER'])
         then:denied.statusCode()==401;denied.body()=='';outsider.statusCode()==400;outsider.body()=='';invalid.statusCode()==400;invalid.body()=='';calls.get()==0
         when:def actual=post('read_delivery',[username:USER,purpose:'REGISTRATION_EMAIL'])
-        then:actual.statusCode()==503;new JsonSlurper().parseText(actual.body())==[diagnostic:'NATIVE_DELIVERY_READ_V1',read_stage:'DB_ACCEPTANCE',failure_kind:'SQL_OR_UNAVAILABLE'];calls.get()==1
+        then:actual.statusCode()==503;new JsonSlurper().parseText(actual.body())==[diagnostic:'NATIVE_DELIVERY_READ_V2',read_stage:'DB_ACCEPTANCE',failure_kind:'SQL_OR_UNAVAILABLE',worker_state:'NOT_CLAIMED',smtp_health:'HEALTHY'];calls.get()==1
         when:def other=post('outcomes',[username:USER])
         then:other.statusCode()==503;other.body()=='';!actual.body().contains('PRIVATE_SQL_CANARY')
     }
@@ -53,7 +53,7 @@ class ProductionProviderAcceptanceControllerSpec extends Specification {
             void restorePolicy(ProductionProviderAcceptanceController.Deadline d){}
         });controller.start('127.0.0.1',0)
         when:long before=System.nanoTime();def actual=post('read_delivery',[username:USER,purpose:'REGISTRATION_PHONE']);long elapsed=System.nanoTime()-before
-        then:actual.statusCode()==503;new JsonSlurper().parseText(actual.body())==[diagnostic:'NATIVE_DELIVERY_READ_V1',read_stage:'FENCE',failure_kind:'DEADLINE']
+        then:actual.statusCode()==503;new JsonSlurper().parseText(actual.body())==[diagnostic:'NATIVE_DELIVERY_READ_V2',read_stage:'FENCE',failure_kind:'DEADLINE',worker_state:'NOT_CLAIMED',smtp_health:'HEALTHY']
         elapsed<TimeUnit.SECONDS.toNanos(6);cancelled.await(1,TimeUnit.SECONDS)
     }
     def 'historical namespace authenticates before bind and returns only six closed counts'(){

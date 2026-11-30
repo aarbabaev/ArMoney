@@ -43,6 +43,9 @@ final class ProductionProviderAcceptanceTransport {
         private final AtomicBoolean closed=new AtomicBoolean();
         private final Map<String,BlockingQueue<String>> messages=new HashMap<>();
         private volatile boolean failed;
+        private volatile ProductionProviderAcceptanceController.SmtpHealth health=ProductionProviderAcceptanceController.SmtpHealth.HEALTHY;
+        private boolean connectionAck;
+        ProductionProviderAcceptanceController.SmtpHealth health(){return closed.get()?ProductionProviderAcceptanceController.SmtpHealth.CLOSED:health;}
         private String recipient;
         LocalSmtp(String username,String password) throws Exception {this(username,password,OtpPurpose.REGISTRATION);}
         LocalSmtp(String username,String password,OtpPurpose purpose) throws Exception {
@@ -84,9 +87,9 @@ final class ProductionProviderAcceptanceTransport {
         }
         private void serve(){
             while(!closed.get())try{
-                active=listener.accept();active.setSoTimeout(5000);conversation(active);
+                active=listener.accept();connectionAck=false;active.setSoTimeout(5000);conversation(active);
             }catch(SocketTimeoutException idle){/* Owned finite listener wait. */}
-            catch(Exception invalid){if(!closed.get())failed=true;}
+            catch(Exception invalid){if(!closed.get()){failed=true;if(health==ProductionProviderAcceptanceController.SmtpHealth.HEALTHY)health=connectionAck?ProductionProviderAcceptanceController.SmtpHealth.FAILED_AFTER_ACK:ProductionProviderAcceptanceController.SmtpHealth.FAILED_BEFORE_ACK;}}
             finally{Socket socket=active;active=null;if(socket!=null)try{socket.close();}catch(IOException ignored){}}
         }
         private void conversation(Socket socket) throws Exception {
@@ -128,7 +131,7 @@ final class ProductionProviderAcceptanceTransport {
                         else if(message.isMimeType("text/plain"))text=content.toString();
                         synchronized(this){var inbox=messages.get(acceptedAddress);if(inbox==null||!inbox.offer(otp(text,purpose)))throw new Rejected(503);}
                     }finally{Arrays.fill(raw,(byte)0);bytes.reset();}
-                    reply(output,"250 Accepted");
+                    reply(output,"250 Accepted");connectionAck=true;
                 }else if(command.equals("QUIT")){reply(output,"221 Closed");return;}
                 else throw new Rejected(503);
             }

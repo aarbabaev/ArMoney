@@ -17,6 +17,20 @@ final class ProductionProviderAcceptanceDelivery implements AutoCloseable {
     }
     private final Map<UUID,Capture> captures=new LinkedHashMap<>();
     private final Set<UUID> acceptedFences=new HashSet<>();
+    private record WorkerFact(UUID delivery,UUID fence,String purpose,WorkerState state) {}
+    static final class WorkerObservations {
+        private final Set<String> targets;
+        private final Map<String,WorkerFact> facts=new HashMap<>();
+        WorkerObservations(Set<String> targets){if(targets==null||targets.isEmpty()||targets.size()>2||targets.stream().anyMatch(Objects::isNull))throw new Rejected(503);this.targets=Set.copyOf(targets);}
+        synchronized void claimed(String target,UUID delivery,UUID fence,String purpose){if(!targets.contains(target))return;facts.put(target,new WorkerFact(delivery,fence,purpose,WorkerState.CLAIMED));}
+        synchronized void state(String target,UUID delivery,UUID fence,WorkerState state){var prior=facts.get(target);if(prior!=null&&prior.delivery().equals(delivery)&&prior.fence().equals(fence))facts.put(target,new WorkerFact(delivery,fence,prior.purpose(),state));}
+        synchronized WorkerState get(String target,String purpose){var fact=facts.get(target);return fact==null||!fact.purpose().equals(purpose)?WorkerState.NOT_CLAIMED:fact.state();}
+    }
+    private final WorkerObservations workerFacts;
+    private void claimed(String target,UUID delivery,UUID fence,String purpose){workerFacts.claimed(target,delivery,fence,purpose);}
+    private void state(String target,UUID delivery,UUID fence,WorkerState state){workerFacts.state(target,delivery,fence,state);}
+    WorkerState workerState(String target,String purpose){return workerFacts.get(target,purpose);}
+    void observe(String target,String purpose,ReadObservation observation){if(targets.stream().noneMatch(t->t.username.equals(target)))throw new Rejected(400);observation.facts(()->new ReadFacts(workerState(target,purpose),smtp.health()));}
     private final ProductionProviderAcceptanceEvidence evidence;
     private final List<ProductionProviderAcceptanceEvidence> targets;
     private final ProductionProviderAcceptanceTransport.LocalSmtp smtp;
@@ -34,6 +48,7 @@ final class ProductionProviderAcceptanceDelivery implements AutoCloseable {
         if(targets==null||targets.isEmpty()||targets.size()>2||targets.stream().anyMatch(Objects::isNull))throw new Rejected(503);
         this.targets=List.copyOf(targets);this.evidence=this.targets.getFirst();
         if(this.targets.stream().map(t->t.username).distinct().count()!=this.targets.size()||this.targets.stream().map(t->t.email).distinct().count()!=this.targets.size()||this.targets.stream().anyMatch(t->!t.issuer.equals(evidence.issuer)))throw new Rejected(503);
+        workerFacts=new WorkerObservations(this.targets.stream().map(t->t.username).collect(java.util.stream.Collectors.toUnmodifiableSet()));
         smsOrigin=contractPeer==null?URI.create(ProductionProviderAcceptanceTransport.required(env,"VERIFICATION_SMS_BASE_URL")):contractPeer;
         if(contractPeer==null){if(!URI.create("http://sms-sandbox:8080").equals(smsOrigin))throw new Rejected(503);}
         else if(!"http".equals(smsOrigin.getScheme())||!"127.0.0.1".equals(smsOrigin.getHost())||smsOrigin.getPort()<1||smsOrigin.getRawUserInfo()!=null||smsOrigin.getRawQuery()!=null||smsOrigin.getRawFragment()!=null||!Set.of("","/").contains(smsOrigin.getRawPath()))throw new Rejected(503);
@@ -57,11 +72,13 @@ final class ProductionProviderAcceptanceDelivery implements AutoCloseable {
             worker=new VerificationDeliveryWorker(new VerificationDeliveryWorker.Outbox(){
                 public Optional<PostgresVerificationStore.DeliveryLease> claim(){return outbox.claimDelivery();}
                 public boolean finish(UUID delivery,UUID fence,boolean accepted){
-                    boolean finished=outbox.finishDelivery(delivery,fence,accepted);
+                    boolean finished;
+                    try{finished=outbox.finishDelivery(delivery,fence,accepted);}catch(RuntimeException failure){synchronized(ProductionProviderAcceptanceDelivery.this){for(var target:ProductionProviderAcceptanceDelivery.this.targets)state(target.username,delivery,fence,WorkerState.FINISH_REJECTED);}throw failure;}
                     if(finished&&accepted)synchronized(captures){
                         Capture capture=captures.get(delivery);
                         if(capture!=null&&capture.fence.equals(fence))acceptedFences.add(fence);
                     }
+                    if(accepted)for(var target:ProductionProviderAcceptanceDelivery.this.targets)state(target.username,delivery,fence,finished?WorkerState.ACCEPTED:WorkerState.FINISH_REJECTED);
                     return finished;
                 }
             },crypto,new VerificationDeliveryWorker.Sender(){
@@ -70,9 +87,15 @@ final class ProductionProviderAcceptanceDelivery implements AutoCloseable {
                     ProductionProviderAcceptanceEvidence selected=null;
                     for(var target:ProductionProviderAcceptanceDelivery.this.targets)if(target.matchesEnrollment(lease.enrollmentId(),new Deadline())){if(selected!=null)throw new Rejected(503);selected=target;}
                     if(selected==null)throw new Rejected(503);
-                    UUID owner=selected.leaseOwner(lease,payload.destination(),new Deadline());
-                    synchronized(captures){if(captures.size()>=16||captures.values().stream().anyMatch(c->c.metadata.enrollmentId().equals(lease.enrollmentId())&&c.metadata.purpose().equals(lease.purpose().name())&&!c.metadata.deliveryId().equals(lease.deliveryId())))return false;}
-                    if(!transport.send(lease,payload))return false;
+                    claimed(selected.username,lease.deliveryId(),lease.fence(),lease.purpose().name());
+                    UUID owner;
+                    try{owner=selected.leaseOwner(lease,payload.destination(),new Deadline());}catch(RuntimeException failure){state(selected.username,lease.deliveryId(),lease.fence(),WorkerState.BLOCKED);throw failure;}
+                    state(selected.username,lease.deliveryId(),lease.fence(),WorkerState.VALIDATED);
+                    synchronized(captures){if(captures.size()>=16||captures.values().stream().anyMatch(c->c.metadata.enrollmentId().equals(lease.enrollmentId())&&c.metadata.purpose().equals(lease.purpose().name())&&!c.metadata.deliveryId().equals(lease.deliveryId()))){state(selected.username,lease.deliveryId(),lease.fence(),WorkerState.BLOCKED);return false;}}
+                    boolean sent;
+                    try{sent=transport.send(lease,payload);}catch(RuntimeException failure){state(selected.username,lease.deliveryId(),lease.fence(),WorkerState.TRANSPORT_REJECTED);throw failure;}
+                    if(!sent){state(selected.username,lease.deliveryId(),lease.fence(),WorkerState.TRANSPORT_REJECTED);return false;}
+                    state(selected.username,lease.deliveryId(),lease.fence(),WorkerState.TRANSPORT_ACK);
                     try{
                         // Read the received transport message, never return payload.code().
                         String code;
@@ -86,12 +109,13 @@ final class ProductionProviderAcceptanceDelivery implements AutoCloseable {
                             if(!selected.username.equals(message.path("destination").asText())||!"REGISTRATION_PHONE".equals(message.path("purpose").asText()))throw new Rejected(503);
                             code=ProductionProviderAcceptanceTransport.otp(message.path("text").textValue());
                         }else return false;
-                        if(!code.equals(payload.code())||closed.get())return false;
+                        if(!code.equals(payload.code())||closed.get()){state(selected.username,lease.deliveryId(),lease.fence(),WorkerState.RECEIVE_REJECTED);return false;}
                         var metadata=new ProductionProviderAcceptanceEvidence.Delivery(lease.deliveryId(),lease.challengeId(),lease.enrollmentId(),owner,lease.purpose().name(),lease.contactVersion(),payload.destination(),lease.expiresAt());
                         synchronized(captures){if(captures.putIfAbsent(lease.deliveryId(),new Capture(metadata,lease.fence(),code))!=null)return false;}
+                        state(selected.username,lease.deliveryId(),lease.fence(),WorkerState.CAPTURED);
                         return true;
                     }catch(InterruptedException interrupted){Thread.currentThread().interrupt();throw interrupted;}
-                    catch(Exception unavailable){return false;}
+                    catch(Exception unavailable){state(selected.username,lease.deliveryId(),lease.fence(),WorkerState.RECEIVE_REJECTED);return false;}
                 }
                 public void close(){transport.close();}
             },Clock.systemUTC());
@@ -106,6 +130,7 @@ final class ProductionProviderAcceptanceDelivery implements AutoCloseable {
     Map<String,?> read(String username,String purpose,Deadline deadline,ReadObservation observation){
         var selected=targets.stream().filter(t->t.username.equals(username)).findFirst().orElseThrow(()->new Rejected(400));
         if(!Set.of("REGISTRATION_EMAIL","REGISTRATION_PHONE").contains(purpose))throw new Rejected(400);
+        observe(username,purpose,observation);
         try{
         while(true){
             deadline.remaining();if(closed.get()){observation.stage(ReadStage.CLOSED);throw new ReadFailure(observation.fail(ReadFailureKind.OTHER));}

@@ -13,6 +13,45 @@ import java.util.concurrent.atomic.*
  * Synthetic transport leases do not prove OTP custody, worker fencing or provider delivery.
  * SMS coverage is local HTTP payload parsing only, never the real sandbox or a carrier. */
 class ProductionProviderAcceptanceTransportSpec extends Specification {
+    static void smtpReply(BufferedReader reader,String expected){
+        String line
+        do{line=reader.readLine();if(line==null||!line.startsWith(expected))throw new IllegalStateException('Fixture SMTP response rejected')}while(line.length()>3&&line.charAt(3)==45)
+    }
+    static void smtpCommand(BufferedWriter writer,String command){writer.write(command+'\r\n');writer.flush()}
+    boolean failOwnedTlsConnection(ProductionProviderAcceptanceTransport.LocalSmtp smtp,EmailConfiguration mail,boolean afterAck){
+        Socket socket=new Socket('localhost',smtp.port())
+        try{
+            def input=new BufferedReader(new InputStreamReader(socket.inputStream,java.nio.charset.StandardCharsets.US_ASCII))
+            def output=new BufferedWriter(new OutputStreamWriter(socket.outputStream,java.nio.charset.StandardCharsets.US_ASCII))
+            smtpReply(input,'220');smtpCommand(output,'EHLO localhost');smtpReply(input,'250');smtpCommand(output,'STARTTLS');smtpReply(input,'220')
+            socket=smtp.clientTls.socketFactory.createSocket(socket,'localhost',smtp.port(),true)
+            def parameters=socket.SSLParameters;parameters.endpointIdentificationAlgorithm='HTTPS';socket.SSLParameters=parameters;socket.startHandshake()
+            input=new BufferedReader(new InputStreamReader(socket.inputStream,java.nio.charset.StandardCharsets.US_ASCII))
+            output=new BufferedWriter(new OutputStreamWriter(socket.outputStream,java.nio.charset.StandardCharsets.US_ASCII))
+            smtpCommand(output,'EHLO localhost');smtpReply(input,'250')
+            smtpCommand(output,'AUTH PLAIN '+Base64.encoder.encodeToString(('\u0000'+mail.smtpUsername+'\u0000'+mail.smtpPassword).getBytes(java.nio.charset.StandardCharsets.UTF_8)));smtpReply(input,'235')
+            if(afterAck){
+                smtpCommand(output,'MAIL FROM:<sender@example.test>');smtpReply(input,'250');smtpCommand(output,'RCPT TO:<'+ADDRESS+'>');smtpReply(input,'250')
+                smtpCommand(output,'DATA');smtpReply(input,'354')
+                smtpCommand(output,'To: '+ADDRESS+'\r\nContent-Type: text/plain; charset=us-ascii\r\n\r\n'+VerificationEmail.render(CODE).text()+'\r\n.')
+                smtpReply(input,'250') // Actual remote DATA250 flush occurred before provoking failure.
+            }
+            smtpCommand(output,'UNSUPPORTED');input.readLine();return true
+        }finally{socket.close()}
+    }
+    def 'sticky SMTP health distinguishes actual verified TLS connection failure before versus after DATA acknowledgement #afterAck'(){
+        given:def mail=configuration();def smtp=new ProductionProviderAcceptanceTransport.LocalSmtp(mail.smtpUsername,mail.smtpPassword);smtp.recipient(ADDRESS)
+        when:boolean protocolCompleted=failOwnedTlsConnection(smtp,mail,afterAck)
+        long end=System.nanoTime()+java.util.concurrent.TimeUnit.SECONDS.toNanos(1)
+        while(smtp.health()==ProductionProviderAcceptanceController.SmtpHealth.HEALTHY&&System.nanoTime()<end)Thread.sleep(5)
+        def health=smtp.health();boolean captureUnavailable=!readable(smtp)
+        then:protocolCompleted;captureUnavailable
+        health==(afterAck?ProductionProviderAcceptanceController.SmtpHealth.FAILED_AFTER_ACK:ProductionProviderAcceptanceController.SmtpHealth.FAILED_BEFORE_ACK)
+        when:smtp.close()
+        then:smtp.health()==ProductionProviderAcceptanceController.SmtpHealth.CLOSED
+        cleanup:smtp?.close()
+        where:afterAck<<[false,true]
+    }
     static final String ADDRESS='recipient@example.test'
     static final String CODE='314159'
     def configuration(){new EmailConfiguration([LOGIN_NOTIFICATIONS_ENABLED:'true',MAILTRAP_SMTP_USERNAME:'synthetic-local-smtp-user',
