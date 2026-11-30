@@ -530,6 +530,49 @@ class CapacityPrincipalIsolation(unittest.TestCase):
         self.assertEqual(count[0],4098);self.assertEqual(value['new_owner_allows'],4096);self.assertEqual(value['new_owner_exhausted'],1)
         self.assertEqual(calls[-1],('CLOSE',));self.assertTrue(value['existing_owner_retained'])
 
+class AssistantQuotaDiagnostics(unittest.TestCase):
+    def fixture(self,statuses,error_at=None,close_failure=False):
+        from unittest.mock import Mock
+        run=object.__new__(runner.Run);run.owner_sessions=Mock();run.inventory=Mock();run.owner_pair=Mock(return_value=object());run.credentials={'sender':{'tokens':['held0','held1']}}
+        quota=Mock();quota.command.side_effect=lambda *args:['120','0'] if args[0]=='TIME' else '60' if args[0]=='HGET' else 1 if args[0]=='HLEN' else ['10']
+        if close_failure:quota.close.side_effect=OSError('PRIVATE_CLOSE')
+        run.quota=Mock(return_value=quota);run.snapshots=Mock(return_value={});count=[0]
+        def auth(*args,**kwargs):count[0]+=1;return (401 if count[0]<=60 else 429),{}
+        run.http=Mock(side_effect=auth);calls=[]
+        def assistant(*args,**kwargs):
+            index=len(calls);calls.append((args,kwargs))
+            if error_at is not None and index==error_at[0]:raise error_at[1]
+            return statuses[index],{'error':'PRIVATE_BODY_CANARY'}
+        run.owner_http=Mock(side_effect=assistant);return run,quota,calls
+    def test_existing_eleven_calls_strict_vector_and_private_body_closed(self):
+        for statuses in ([503]+[200]*9+[429],[200]*10+[401],[200]*11):
+            run,quota,calls=self.fixture(statuses)
+            with patch.object(runner.time,'sleep'),self.assertRaises(runner.Failed)as error:run.public_quotas({})
+            witness=runner.failure_metadata(error.exception)
+            self.assertEqual(witness['phase'],'ASSISTANT_QUOTA');self.assertEqual(len(witness['quota_witness']['observations']),11)
+            self.assertEqual([v['status']for v in witness['quota_witness']['observations']],statuses)
+            self.assertEqual([v['gateway']for v in witness['quota_witness']['observations']],['G1','G2']*5+['G1'])
+            self.assertNotIn('PRIVATE',json.dumps(witness));self.assertEqual(len(calls),11);self.assertEqual(run.http.call_count,62);quota.close.assert_called_once()
+    def test_partial_original_exception_survives_cleanup_and_parent_strictly_validates(self):
+        primary=TimeoutError('PRIVATE_CANARY');run,quota,calls=self.fixture([200]*11,(3,primary),True)
+        with patch.object(runner.time,'sleep'),self.assertRaises(TimeoutError)as actual:run.public_quotas({})
+        self.assertIs(actual.exception,primary);value=runner.failure_metadata(primary);self.assertEqual(len(value['quota_witness']['observations']),3);self.assertNotIn('PRIVATE',json.dumps(value));self.assertEqual(len(calls),4)
+        spec=importlib.util.spec_from_file_location('quota_parent',SOURCE.with_name('prepare-replica-process.py'));parent=importlib.util.module_from_spec(spec);spec.loader.exec_module(parent)
+        parent.validate_optional_qa_failure({'failure_metadata':value})
+        bad=copy.deepcopy(value);bad['quota_witness']['raw']='PRIVATE'
+        with self.assertRaises(RuntimeError):parent.validate_optional_qa_failure({'failure_metadata':bad})
+    def test_strict_schema_and_unchanged_success(self):
+        run,quota,calls=self.fixture([200]*10+[429])
+        with patch.object(runner.time,'sleep'):result=run.public_quotas({})
+        self.assertEqual(result[1]['successful_turns'],10);self.assertEqual(len(calls),11)
+        base={'scope':'ASSISTANT_OWNER_BURST','observations':[{'gateway':'G1','slot':0,'status':503,'error_code':'service_unavailable'}]}
+        self.assertIsNotNone(runner.validated_quota_witness(base))
+        for field,bad in (('gateway','PRIVATE'),('slot',True),('status',True),('status',600),('error_code','PRIVATE')):
+            value=copy.deepcopy(base);value['observations'][0][field]=bad;self.assertIsNone(runner.validated_quota_witness(value))
+        self.assertIsNone(runner.validated_quota_witness(dict(base,raw='PRIVATE')))
+        self.assertIsNone(runner.validated_quota_witness(dict(base,observations=base['observations']*12)))
+        value=dict(phase='AUTH_QUOTA',service='OTHER',exception_type='Failed',trace=[],quota_witness=base);self.assertIsNone(runner.validated_failure_metadata(value))
+
 class FinancialIOWitness(unittest.TestCase):
     def fixture(self):
         run=object.__new__(runner.Run);run.edge_context=object();run.samples=[];runner.qa_checkpoint('FINANCIAL');return run

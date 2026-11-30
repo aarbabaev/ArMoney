@@ -137,8 +137,22 @@ NEGATIVE_EFFECT_TABLES={
 }
 NEGATIVE_EFFECT_QUERIES={service:'SELECT json_build_array('+','.join("(SELECT coalesce(json_agg(json_build_array("+columns+") ORDER BY "+order+"),'[]'::json) FROM "+table+")"for table,columns,order in tables)+')::text;'for service,tables in NEGATIVE_EFFECT_TABLES.items()}
 
+QUOTA_RESPONSE_CODES=('invalid_request','invalid_credentials','request_too_large','server_busy','request_rejected','service_unavailable','OTHER','ABSENT')
+
+def validated_quota_witness(value):
+    if type(value)is not dict or set(value)!={'scope','observations'} or value['scope']!='ASSISTANT_OWNER_BURST':return None
+    rows=value['observations']
+    if type(rows)is not list or len(rows)>11:return None
+    for index,row in enumerate(rows):
+        if type(row)is not dict or set(row)!={'gateway','slot','status','error_code'}:return None
+        if row['gateway']!=('G1','G2')[index%2] or type(row['slot'])is not int or row['slot']!=index%2:return None
+        if type(row['status'])is not int or not 100<=row['status']<=599:return None
+        if type(row['error_code'])is not str or row['error_code']not in QUOTA_RESPONSE_CODES:return None
+    return {'scope':'ASSISTANT_OWNER_BURST','observations':[dict(row)for row in rows]}
+
 def validated_failure_metadata(value):
-    if type(value) is not dict or set(value) not in ({'phase','service','exception_type','trace'},{'phase','service','exception_type','trace','read_witness'},{'phase','service','exception_type','trace','metrics_witness'},{'phase','service','exception_type','trace','financial_io'},{'phase','service','exception_type','trace','negative_response'}):return None
+    if type(value) is not dict or set(value) not in ({'phase','service','exception_type','trace'},{'phase','service','exception_type','trace','read_witness'},{'phase','service','exception_type','trace','metrics_witness'},{'phase','service','exception_type','trace','financial_io'},{'phase','service','exception_type','trace','negative_response'},{'phase','service','exception_type','trace','quota_witness'}):return None
+    if 'quota_witness' in value and (value['phase']!='ASSISTANT_QUOTA' or value['service']!='OTHER' or validated_quota_witness(value['quota_witness']) is None):return None
     if 'read_witness' in value and (value['phase']!='ELIGIBILITY' or validated_read_witness(value['read_witness']) is None):return None
     if 'metrics_witness' in value and (value['phase']!='ELIGIBILITY' or validated_metrics_witness(value['metrics_witness']) is None or value['service']!=value['metrics_witness']['service']):return None
     if 'financial_io' in value and (value['phase']!='FINANCIAL' or value['service']!='edge' or validated_financial_io(value['financial_io']) is None):return None
@@ -154,6 +168,7 @@ def validated_failure_metadata(value):
     if 'metrics_witness' in value:result['metrics_witness']=validated_metrics_witness(value['metrics_witness'])
     if 'financial_io' in value:result['financial_io']=validated_financial_io(value['financial_io'])
     if 'negative_response' in value:result['negative_response']=validated_negative_response(value['negative_response'])
+    if 'quota_witness' in value:result['quota_witness']=validated_quota_witness(value['quota_witness'])
     return result
 def failure_metadata(error):
     context=getattr(error,'qa_context',None)
@@ -168,6 +183,7 @@ def failure_metadata(error):
     if hasattr(error,'qa_metrics_witness'):value['metrics_witness']=error.qa_metrics_witness
     if hasattr(error,'qa_financial_io'):value['financial_io']=error.qa_financial_io
     if hasattr(error,'qa_negative_response'):value['negative_response']=error.qa_negative_response
+    if hasattr(error,'qa_quota_witness'):value['quota_witness']=error.qa_quota_witness
     return validated_failure_metadata(value)
 
 
@@ -853,6 +869,7 @@ class Run:
         self.owner_sessions()
         self.inventory()
         quota = self.quota(config)
+        assistant_failure=None
         def fresh_window():
             seconds, _ = map(int, quota.command('TIME'))
             time.sleep(60 - seconds % 60 + 0.1)
@@ -878,21 +895,35 @@ class Run:
                             'exhausted_requests_auth_client_start_delta': 0,
                             'auth_hash_starts_per_process': 'NOT_INSTRUMENTED_NOT_CLAIMED'}
             fresh_window()
-            assistant_lease=self.owner_pair('sender',minimum=32)
-            tokens = self.credentials['sender']['tokens']
-            replies = []
-            for index in range(11):
-                code, _ = self.owner_http(('gateway-g1', 'gateway-g2')[index % 2], 'POST', '/v1/assistant/messages',
-                                    slot=index % 2, body={'message': 'Explain the AED minor-unit policy without account details.'}, lease=assistant_lease)
-                replies.append(code)
-            need(replies[:10] == [200] * 10 and replies[10] == 429)
-            need(quota.command('HLEN', 'armoney:quota:v1:owners') == 1)
-            need(quota.command('HVALS', 'armoney:quota:v1:owners') == ['10'])
+            qa_checkpoint('ASSISTANT_QUOTA')
+            observations=[]
+            try:
+                assistant_lease=self.owner_pair('sender',minimum=32)
+                tokens = self.credentials['sender']['tokens']
+                replies = []
+                for index in range(11):
+                    code, body = self.owner_http(('gateway-g1', 'gateway-g2')[index % 2], 'POST', '/v1/assistant/messages',
+                                        slot=index % 2, body={'message': 'Explain the AED minor-unit policy without account details.'}, lease=assistant_lease)
+                    replies.append(code)
+                    kind=body.get('error') if type(body)is dict and 'error' in body else None
+                    category='ABSENT' if type(body)is not dict or 'error'not in body else kind if type(kind)is str and kind in QUOTA_RESPONSE_CODES[:-2] else 'OTHER'
+                    observations.append({'gateway':('G1','G2')[index%2],'slot':index%2,'status':code,'error_code':category})
+                need(replies[:10] == [200] * 10 and replies[10] == 429)
+                need(quota.command('HLEN', 'armoney:quota:v1:owners') == 1)
+                need(quota.command('HVALS', 'armoney:quota:v1:owners') == ['10'])
+            except (Exception,KeyboardInterrupt)as error:
+                assistant_failure=error
+                error.qa_quota_witness=validated_quota_witness({'scope':'ASSISTANT_OWNER_BURST','observations':observations})
+                error.qa_context={'phase':'ASSISTANT_QUOTA','service':'OTHER'}
+                raise
             return auth_witness, {'scope': 'two_real_auth_tokens_same_owner_two_public_gateways',
                                   'successful_turns': 10, 'shared_exhausted': 1,
                                   'owner_slots': 1, 'carrier_or_financial_claim': False}
         finally:
-            quota.close()
+            if assistant_failure is None:quota.close()
+            else:
+                try:quota.close()
+                except Exception:pass
 
     def quota(self, config, capacity=False):
         quota = Quota(config,capacity=True) if capacity else Quota(config)
