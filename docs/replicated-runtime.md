@@ -287,6 +287,22 @@ payment attempts use a preacquired frozen lease. Cleanup reports bounded logout
 observations separately from destruction of the disposable project; expiry or
 unavailability is not proof that an individual token was revoked.
 
+Full tests self-recipient rejection with an exact 400 response and foreign-source
+wallet rejection with a separate, otherwise valid request requiring 404. Both
+negative requests preserve the recipient-scoped idempotency key and must leave
+payment reservations, Payment/Ledger identity projections and account balances unchanged. These
+SELECT-only snapshots remain private; failure receipts expose only closed scope,
+status and error-code fields.
+
+Only the existing managed sender payment replay after Payment B stops permits a
+30-second configured socket wait. Gateway validation and submission can consume
+sequential five- and twenty-second RPC budgets. Other requests retain their
+20-second cap. The replay remains bounded by its original 180-second case budget,
+the 1200-second Full budget and the conservative session expiry. This is not an
+aggregate wall-clock guarantee. A transport timeout still fails; it never becomes
+a synthetic 503 or another retry. The existing explicit HTTP-response replay loop,
+request identity and financial assertions remain unchanged.
+
 After restarting the secondaries, technical pool-metrics readmission uses one
 absolute deadline bounded by the original 45 seconds and the remaining Full
 budget. Only connection-refused, connection-reset or timeout failures from the
