@@ -16,6 +16,31 @@ spec.loader.exec_module(W)
 
 
 class Witness(unittest.TestCase):
+    def test_initial503_exact_static_provenance_and_no_private_response_retention(self):
+        from email.message import Message
+        core,_=W.drivers()
+        auth=b'<!doctype html><html lang="en"><head><meta charset="UTF-8"><title>ArMoney migration</title></head><body>Migration request unavailable.</body></html>'
+        samples=[({'Content-Type':'text/plain; charset=utf-8'},b'Migration request rejected','GATEWAY_REJECTION'),({'Content-Type':'text/html; charset=utf-8'},auth,'AUTH_UNAVAILABLE'),({'Content-Type':'text/plain; charset=utf-8'},b'Migration request rejected PRIVATE_CANARY','UNKNOWN'),({'Content-Type':'text/html; charset=utf-8'},auth.replace(b'unavailable',b'PRIVATE_CANARY'),'UNKNOWN'),({'Content-Type':'other'},auth,'UNKNOWN')]
+        duplicate=Message();duplicate['Content-Type']='text/plain; charset=utf-8';duplicate['Content-Type']='text/plain; charset=utf-8';samples.append((duplicate,b'Migration request rejected','UNKNOWN'))
+        for headers,body,expected in samples:
+            observation={};factory=W.migration_initial_status_factory(core,observation);wire=factory.__new__(factory)
+            def operation():
+                response=wire.request('https://fixture.local:8443/migration/legacy')
+                core.expected_status(response[0],200)
+            with patch.object(core.Wire,'request',return_value=(503,headers,body)) as request:
+                with self.assertRaises(core.Rejected) as caught:W.with_initial_migration_status(operation,observation)
+            result=W.failure_diagnostic(caught.exception,'migration');self.assertEqual(expected,result['migration_response_provenance'])
+            self.assertNotIn('PRIVATE',json.dumps(result));self.assertEqual({},observation);request.assert_called_once()
+        for status in (200,404):
+            observation={};factory=W.migration_initial_status_factory(core,observation);wire=factory.__new__(factory)
+            with patch.object(core.Wire,'request',return_value=(status,samples[0][0],samples[0][1])):wire.request('https://fixture.local:8443/migration/legacy')
+            self.assertNotIn('provenance',observation)
+        gateway=(Path(__file__).resolve().parents[1]/'app-gateway/src/main/java/com/arman/bank/appgateway/MigrationBrowserProxy.java').read_text()
+        authsource=(Path(__file__).resolve().parents[1]/'auth-service/src/main/java/com/arman/bank/authservice/infrastructure/LegacyMigrationBrowserRoutes.java').read_text()
+        self.assertIn('contentType("text/plain; charset=utf-8").result("Migration request rejected")',gateway)
+        self.assertIn('html(context, 503, "Migration request unavailable.")',authsource)
+        self.assertIn('contentType("text/html; charset=utf-8")',authsource)
+
     def test_initial_migration_same_wire_status_original_exception_once_and_context_reset(self):
         core,_=W.drivers()
         for status in (502,503,404):

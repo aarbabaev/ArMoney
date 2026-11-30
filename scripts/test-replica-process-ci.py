@@ -31,6 +31,21 @@ class ReplicaBuilder(unittest.TestCase):
         for value in (True,1,'0','01','+1',' 1','1\n','١','4102444800000000','9999999999999999'):
             with self.assertRaises(RuntimeError):m.quota_marker_bootstrap(dict(boot,not_before_us=value))
 
+    def test_initial_migration503_provenance_exact_optional_parent_contract(self):
+        def envelope(value):return json.dumps({'managed_failure':value})+'\nManaged replica preparation non-PASS; private diagnostics withheld'
+        base={'phase':'migration','exception_type':'OTHER','http_status':503,'trace':[]}
+        for label in ('GATEWAY_REJECTION','AUTH_UNAVAILABLE','UNKNOWN'):
+            value=dict(base,migration_response_provenance=label)
+            self.assertEqual(value,m.managed_failure_metadata(envelope(value)))
+        for value in (dict(base,migration_response_provenance='PRIVATE_CANARY'),dict(base,migration_response_provenance=True),dict(base,migration_response_provenance='UNKNOWN',http_status=404),dict(base,migration_response_provenance='UNKNOWN',phase='enroll_sender')):
+            self.assertIsNone(m.managed_failure_metadata(envelope(value)))
+        spec=importlib.util.spec_from_file_location('same_wire_provenance',ROOT/'scripts/replica-managed-witness.py');w=importlib.util.module_from_spec(spec);spec.loader.exec_module(w)
+        core,_=w.drivers();observation={};factory=w.migration_initial_status_factory(core,observation);wire=factory.__new__(factory)
+        def operation():core.expected_status(wire.request('https://fixture.local:8443/migration/legacy')[0],200)
+        with patch.object(core.Wire,'request',return_value=(503,{'Content-Type':'text/plain; charset=utf-8'},b'Migration request rejected')):
+            with self.assertRaises(core.Rejected) as caught:w.with_initial_migration_status(operation,observation)
+        result=w.failure_diagnostic(caught.exception,'migration');self.assertEqual(result,m.managed_failure_metadata(envelope(result)))
+
     def test_v3_parent_accepts_only_exact_nine_fields_and_rejects_duplicate_projection(self):
         native={'diagnostic':'NATIVE_DELIVERY_READ_V3','read_stage':'CAPTURE','failure_kind':'DEADLINE','worker_state':'CAPTURED','smtp_health':'HEALTHY','read_purpose':'REGISTRATION_PHONE','challenge_state':'OPEN','outbox_state':'ACCEPTED','attempt_bucket':'NONZERO'}
         def envelope(value):return json.dumps({'managed_failure':{'phase':'enroll_recipient','exception_type':'OTHER','http_status':503,'trace':[],'native_delivery_read':value}})+'\nManaged replica preparation non-PASS; private diagnostics withheld'

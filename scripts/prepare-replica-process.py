@@ -847,6 +847,7 @@ def managed_failure_metadata(stderr):
     expected={'phase','exception_type','http_status','trace'}
     if value.get('phase')=='provision':expected.add('provision_stage')
     if 'native_delivery_read' in value:expected.add('native_delivery_read')
+    if 'migration_response_provenance' in value:expected.add('migration_response_provenance')
     if set(value)!=expected:return None
     if value.get('phase')=='provision' and value['provision_stage'] not in ('config','token','absent','create','clients','roles','flows','actions','profiles','policies','activate','readback'):return None
     if value['phase'] not in ('provision','historical','enroll_sender','enroll_recipient','migration','OTHER'):return None
@@ -855,6 +856,8 @@ def managed_failure_metadata(stderr):
         native=value['native_delivery_read']
         if value.get('phase') not in ('enroll_sender','enroll_recipient') or value.get('http_status')!=503:return None
         if not valid_native_delivery_diagnostic(native):return None
+    if 'migration_response_provenance' in value:
+        if value.get('phase')!='migration' or value.get('http_status')!=503 or type(value['migration_response_provenance']) is not str or value['migration_response_provenance'] not in ('GATEWAY_REJECTION','AUTH_UNAVAILABLE','UNKNOWN'):return None
     status=value['http_status']
     if status is not None and (type(status) is not int or not 100<=status<=599):return None
     if type(value['trace']) is not list or len(value['trace'])>6:return None

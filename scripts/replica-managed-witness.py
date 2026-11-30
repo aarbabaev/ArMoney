@@ -102,6 +102,19 @@ def native_delivery_wire(core,data):
     return NativeDeliveryWire(data)
 
 
+def initial_migration_provenance(headers,body):
+    if type(body) is not bytes:return 'UNKNOWN'
+    try:
+        if hasattr(headers,'get_all'):
+            types=headers.get_all('Content-Type',[])
+        else:types=[value for key,value in headers.items() if type(key) is str and key.lower()=='content-type']
+        if len(types)!=1:return 'UNKNOWN'
+        if types[0]=='text/plain; charset=utf-8' and body==b'Migration request rejected':return 'GATEWAY_REJECTION'
+        if types[0]=='text/html; charset=utf-8' and body==b'<!doctype html><html lang="en"><head><meta charset="UTF-8"><title>ArMoney migration</title></head><body>Migration request unavailable.</body></html>':return 'AUTH_UNAVAILABLE'
+    except (TypeError,AttributeError):pass
+    return 'UNKNOWN'
+
+
 def migration_initial_status_factory(core,observation):
     class InitialMigrationWire(core.Wire):
         def request(self,url,**kwargs):
@@ -110,6 +123,7 @@ def migration_initial_status_factory(core,observation):
             if url=='https://fixture.local:8443/migration/legacy' and not kwargs:
                 status=response[0]
                 if type(status) is int and 100<=status<=599:observation['status']=status
+                if status==503:observation['provenance']=initial_migration_provenance(response[1],response[2])
             return response
     return InitialMigrationWire
 
@@ -118,8 +132,10 @@ def with_initial_migration_status(operation,observation):
     try:return operation()
     except Exception as error:
         error.__dict__.pop('migration_initial_http_status',None)
+        error.__dict__.pop('migration_response_provenance',None)
         status=observation.get('status')
         if type(status) is int and 100<=status<=599 and status!=200:error.migration_initial_http_status=status
+        if status==503 and observation.get('provenance') in ('GATEWAY_REJECTION','AUTH_UNAVAILABLE','UNKNOWN'):error.migration_response_provenance=observation['provenance']
         raise
     finally:observation.clear()
 
@@ -669,6 +685,8 @@ def failure_diagnostic(error, phase):
     if type(control_status) is int and 100<=control_status<=599 and control_status!=200:status=control_status
     result={'phase':phase if phase in phases else 'OTHER','exception_type':type(error).__name__ if type(error).__name__ in names else 'OTHER',
             'http_status':status if type(status) is int and 100<=status<=599 else None,'trace':frames[-6:]}
+    provenance=getattr(error,'migration_response_provenance',None)
+    if phase=='migration' and status==503 and type(provenance) is str and provenance in ('GATEWAY_REJECTION','AUTH_UNAVAILABLE','UNKNOWN'):result['migration_response_provenance']=provenance
     native=getattr(error,'native_delivery_read',None)
     if valid_native_delivery_diagnostic(native) and status==503 and phase in ('enroll_sender','enroll_recipient'):
         result['native_delivery_read']=dict(native)
