@@ -30,6 +30,67 @@ class AuthRpcAdapterSpec extends Specification {
     }
     def loginRequest() { LoginRequest.newBuilder().setEmail('synthetic@example.test').setPassword('synthetic password 123').build() }
 
+    def useValidationDiagnostics(List<String> lines, boolean throwFromLogger=false) {
+        def type=Class.forName('com.arman.bank.authservice.infrastructure.AuthValidationFailureDiagnostics')
+        def factory=type.getDeclaredConstructor(java.util.function.LongSupplier,java.util.function.Consumer);factory.accessible=true
+        def diagnostics=factory.newInstance({0L} as java.util.function.LongSupplier,{String line->
+            if(throwFromLogger)throw new IllegalStateException('PRIVATE_CANARY')
+            lines.add(line)
+        } as java.util.function.Consumer)
+        def constructor=AuthRpcAdapter.getDeclaredConstructor(AuthService,SsoTokens,AuthRoutes,SmsContacts,type);constructor.accessible=true
+        adapter=constructor.newInstance(service,provider,routes,{id->null} as SmsContacts,diagnostics)
+    }
+    def 'only existing unavailable validate replies emit direct fixed category and keep identical proto'(){
+        given:
+        def lines=[];useValidationDiagnostics(lines)
+        store.findSession(_,_) >> {throw failure}
+        when:def result=call('validateSession',Empty.defaultInstance,'Bearer '+token)
+        then:
+        result.reply==IdentityReply.newBuilder().setRejection(Rejection.newBuilder().setCode(RejectionCode.SERVICE_UNAVAILABLE)).build()
+        !result.containsKey('error')
+        lines==['AUTH_VALIDATE_FAILURE '+category]
+        where:
+        failure | category
+        new com.arman.bank.authservice.domain.LoginProof.Failure(com.arman.bank.authservice.domain.LoginProof.Error.RATE_LIMITED) | 'LOGIN_RATE_LIMITED'
+        new com.arman.bank.authservice.domain.LoginProof.Failure(com.arman.bank.authservice.domain.LoginProof.Error.UNAVAILABLE) | 'LOGIN_OTHER_UNAVAILABLE'
+        new AuthFailure(AuthFailure.Kind.UNAVAILABLE) | 'AUTH_UNAVAILABLE'
+        new IllegalStateException('PRIVATE_CANARY') | 'OTHER_UNAVAILABLE'
+    }
+    def 'logger failure keeps unavailable proto and transport exception identity unchanged'(){
+        given:
+        def lines=[];useValidationDiagnostics(lines,true)
+        store.findSession(_,_) >> {throw failure}
+        when:def result=call('validateSession',Empty.defaultInstance,'Bearer '+token)
+        then:
+        transport ? result.error.is(failure) : result.reply.rejection.code==RejectionCode.SERVICE_UNAVAILABLE
+        lines.empty
+        where:
+        failure | transport
+        new com.arman.bank.authservice.domain.LoginProof.Failure(com.arman.bank.authservice.domain.LoginProof.Error.RATE_LIMITED) | false
+        io.grpc.Status.UNAVAILABLE.asRuntimeException() | true
+    }
+    def 'validate success non503 rejections and other methods never emit unavailable diagnostics'(){
+        given:
+        def lines=[];useValidationDiagnostics(lines)
+        store.findSession(_,_) >> {throw new AuthFailure(kind)}
+        when:def reply=call('validateSession',Empty.defaultInstance,'Bearer '+token).reply
+        then:reply.rejection.code==code;lines.empty
+        where:
+        kind | code
+        AuthFailure.Kind.UNAUTHORIZED | RejectionCode.INVALID_CREDENTIALS
+        AuthFailure.Kind.BAD_INPUT | RejectionCode.INVALID_REQUEST
+        AuthFailure.Kind.RATE_LIMITED | RejectionCode.TOO_MANY_ATTEMPTS
+    }
+    def 'successful validate and failed login remain outside unavailable telemetry'(){
+        given:
+        def lines=[];useValidationDiagnostics(lines)
+        store.findSession(_,_) >> Optional.of(new Identity(owner,null))
+        store.allowAttempt(_,_) >> {throw new AuthFailure(AuthFailure.Kind.UNAVAILABLE)}
+        expect:
+        call('validateSession',Empty.defaultInstance,'Bearer '+token).reply.identity.id==owner.toString()
+        call('login',loginRequest()).reply.rejection.code==RejectionCode.SERVICE_UNAVAILABLE
+        lines.empty
+    }
     def 'login keeps unknown user indistinguishable and always verifies a hash'() {
         given:
         store.allowAttempt(_, now) >> true

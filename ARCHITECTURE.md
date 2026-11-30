@@ -266,10 +266,13 @@ The same generated variant orders SNI rejection before proxy handlers and adds
 unmatched-Host 404 fallbacks on both private listeners. Independent QA must verify
 all six cross-origin rejections and both valid owner-scoped routes; collecting a
 technical matrix does not establish runtime or banking acceptance.
-Full's sequential replica-eligibility reads respect the existing shared Auth
-admission rate within QA's original deadline after the authority seal, retaining all 240
+Full's sequential replica-eligibility reads limit foreground Auth load within
+QA's original deadline after the authority seal, retaining all 240
 requests and correctness assertions. This is paced routing evidence, not a
 throughput claim; quota and concurrent financial cases remain separate checks.
+Shared cleanup still consumes Auth admission credits. Code-only, bounded Auth
+validation failure diagnostics preserve replies and authority checks; temporal
+fixture observations cannot establish request-level causality or runtime success.
 
 ### Kafka and Saga implementation candidate
 

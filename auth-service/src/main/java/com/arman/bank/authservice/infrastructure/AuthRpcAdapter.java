@@ -17,6 +17,7 @@ import java.util.function.Supplier;
 /** Typed private adapter; bearer validation remains the Auth authority. Never log wire messages. */
 public final class AuthRpcAdapter extends AuthRpcGrpc.AuthRpcImplBase {
     private final AuthService service;
+    private final AuthValidationFailureDiagnostics validationDiagnostics;
     private final SsoTokens sso;
     private final Semaphore hashingSlots;
     private final com.arman.bank.authservice.application.SmsContacts smsContacts;
@@ -25,6 +26,11 @@ public final class AuthRpcAdapter extends AuthRpcGrpc.AuthRpcImplBase {
             com.arman.bank.authservice.application.SmsContacts.Error.UNAVAILABLE);});
     }
     public AuthRpcAdapter(AuthService service,SsoTokens sso,AuthRoutes routes,com.arman.bank.authservice.application.SmsContacts smsContacts) {
+        this(service,sso,routes,smsContacts,AuthValidationFailureDiagnostics.DEFAULT);
+    }
+    AuthRpcAdapter(AuthService service,SsoTokens sso,AuthRoutes routes,com.arman.bank.authservice.application.SmsContacts smsContacts,
+                   AuthValidationFailureDiagnostics validationDiagnostics) {
+        this.validationDiagnostics=Objects.requireNonNull(validationDiagnostics);
         this.smsContacts=Objects.requireNonNull(smsContacts);
         this.service = Objects.requireNonNull(service);
         this.sso = Objects.requireNonNull(sso);
@@ -52,10 +58,16 @@ public final class AuthRpcAdapter extends AuthRpcGrpc.AuthRpcImplBase {
     }
     @Override public void validateSession(Empty request, StreamObserver<IdentityReply> observer) {
         invoke(observer, () -> {
-            var identity = service.me(RpcIdentity.authorization().orElse(null));
-            var wire = Identity.newBuilder().setId(identity.id().toString());
-            if (identity.email() != null) wire.setEmail(identity.email());
-            return IdentityReply.newBuilder().setIdentity(wire).build();
+            try {
+                var identity = service.me(RpcIdentity.authorization().orElse(null));
+                var wire = Identity.newBuilder().setId(identity.id().toString());
+                if (identity.email() != null) wire.setEmail(identity.email());
+                return IdentityReply.newBuilder().setIdentity(wire).build();
+            } catch (RuntimeException error) {
+                if (!(error instanceof StatusRuntimeException) && failure(error).getCode() == RejectionCode.SERVICE_UNAVAILABLE)
+                    validationDiagnostics.report(AuthValidationFailureDiagnostics.classify(error));
+                throw error;
+            }
         }, r -> IdentityReply.newBuilder().setRejection(r).build());
     }
     @Override public void logout(Empty request, StreamObserver<EmptyReply> observer) {

@@ -241,10 +241,12 @@ Managed Full replica-eligibility reads verify sequential routing, retirement and
 readmission correctness, not throughput. They preserve all 240 requests (96 with
 both replicas up, 48 with secondaries stopped, 96 after readmission), gateway and
 token alternation, strict HTTP-200 checks, and endpoint-attempt/age assertions.
-Their first attempts are spaced at least 0.5 seconds apart to respect the
-existing shared Auth writer admission budget: a 20-credit burst and two credits
-per second across both Auth instances. No rejected request is retried, and no
-admission credit is reset or increased.
+Their first attempts are spaced at least 0.5 seconds apart, limiting foreground
+reads to at most two per second. Both Auth instances still share a 20-credit
+burst and two-credit-per-second refill; primary cleanup and other shared work
+also consume that budget. Pacing reserves no credits and does not guarantee
+admission. No rejected request is retried, and no admission credit is reset or
+increased.
 
 Pacing and each read consume the original 1200-second QA managed-proof deadline,
 anchored before QA ReplicaLive/session/wallet preparation, after the parent's

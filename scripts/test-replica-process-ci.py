@@ -33,6 +33,64 @@ class ReplicaBuilder(unittest.TestCase):
             with self.assertRaises(RuntimeError):m.validate_optional_qa_failure({'failure_metadata':dict(metadata,read_witness=changed)})
         with self.assertRaises(RuntimeError):m.acceptance_receipt({'failure_metadata':metadata},'full','a'*40,'b'*64)
 
+    def temporal_fixture(self):
+        ids={'auth-service':'a'*64,'auth-b':'b'*64};runtime=SimpleNamespace(ids=ids,project='owned-project',nonce='nonce',probe_deadline=100,model={'services':{r:{}for r in ids}},admit_row=lambda row,spec:None)
+        qa={'failure_metadata':dict(phase='ELIGIBILITY',service='OTHER',exception_type='Failed',trace=[],read_witness=dict(stage='BOTH_UP_INITIAL',endpoint='USER_ME',gateway='G1',iteration=0,status=503,response_code='service_unavailable'))}
+        rows={identity:[{'Id':identity,'Name':'/owned-project-'+role+'-1','Config':{'Labels':{'com.docker.compose.project':'owned-project','com.docker.compose.service':role,m.LABEL:'nonce'}}}]for role,identity in ids.items()}
+        return runtime,qa,rows
+    def test_temporal_parser_exact_both_streams_no_cause_claim_and_all_ambiguities(self):
+        for index in (0,1):
+            streams={'auth-service':(b'',b''),'auth-b':(b'',b'')};parts=[b'',b''];parts[index]=b'INFO: AUTH_VALIDATE_FAILURE LOGIN_RATE_LIMITED\n';streams['auth-b']=tuple(parts)
+            value=m.parse_auth_temporal(streams);self.assertEqual(value['category'],'LOGIN_RATE_LIMITED');self.assertEqual(value['ambiguity'],'NONE');self.assertEqual(value['scope'],'TEMPORAL_SUPPORT_NOT_SAME_RESPONSE_CAUSE');self.assertIsNotNone(m.validated_auth_temporal(value))
+        for raw,ambiguity in ((b'','NO_EVENTS'),(b'AUTH_VALIDATE_FAILURE SUPPRESSED\n','SUPPRESSED'),(b'AUTH_VALIDATE_FAILURE AUTH_UNAVAILABLE\nAUTH_VALIDATE_FAILURE AUTH_UNAVAILABLE\n','MULTIPLE_EVENTS'),(b'WARNING: AUTH_VALIDATE_FAILURE AUTH_UNAVAILABLE\n','MALFORMED'),(b'INFO: AUTH_VALIDATE_FAILURE AUTH_UNAVAILABLE PRIVATE_CANARY\n','MALFORMED'),(b'AUTH_VALIDATE_FAILURE PRIVATE_CANARY\n','MALFORMED')):
+            value=m.parse_auth_temporal({'auth-service':(raw,b''),'auth-b':(b'',b'')});self.assertEqual(value['category'],'UNKNOWN');self.assertEqual(value['ambiguity'],ambiguity);self.assertNotIn('PRIVATE_CANARY',json.dumps(value));self.assertIsNotNone(m.validated_auth_temporal(value))
+        value=m.parse_auth_temporal({'auth-service':(b'AUTH_VALIDATE_FAILURE AUTH_UNAVAILABLE\n',b''),'auth-b':(b'',b'AUTH_VALIDATE_FAILURE OTHER_UNAVAILABLE\n')});self.assertEqual(value['ambiguity'],'MULTIPLE_EVENTS')
+        for malformed in ({},{'PRIVATE_CANARY':(b'',b'')},{'auth-service':(b'',b''),'auth-b':(b'',b''),'raw':b'PRIVATE_CANARY'}):self.assertEqual(m.parse_auth_temporal(malformed)['category'],'UNKNOWN')
+    def test_temporal_collector_requires_exact_custody_budget_and_failed_response(self):
+        runtime,qa,rows=self.temporal_fixture();since='2026-11-30T10:00:00.000000Z';calls=[]
+        def inspect(*args,**kwargs):calls.append(args);return json.dumps(rows[args[1]])
+        with patch.object(m.time,'monotonic',return_value=90),patch.object(m,'docker',side_effect=inspect,create=True),patch.object(m,'bounded_auth_logs',side_effect=[((b'',b'INFO: AUTH_VALIDATE_FAILURE AUTH_UNAVAILABLE\n'),None),((b'',b''),None)])as logs:
+            result=m.collect_auth_temporal(runtime,qa,since)
+        self.assertEqual(result['category'],'AUTH_UNAVAILABLE');self.assertEqual(len(calls),2);self.assertTrue(all(call.args[2]==95 for call in logs.call_args_list))
+        for mode in ('id','label','shape','deadline','nonqualifying','exception'):
+            runtime,qa,rows=self.temporal_fixture()
+            if mode=='id':runtime.ids['auth-b']=runtime.ids['auth-service']
+            if mode=='label':rows['a'*64][0]['Config']['Labels'][m.LABEL]='foreign'
+            if mode=='shape':runtime.admit_row=lambda *a:(_ for _ in ()).throw(RuntimeError('PRIVATE_CANARY'))
+            if mode=='deadline':runtime.probe_deadline=90
+            if mode=='nonqualifying':qa['failure_metadata']['read_witness']['response_code']='auth_unavailable'
+            with patch.object(m.time,'monotonic',return_value=90),patch.object(m,'docker',side_effect=(RuntimeError('PRIVATE_CANARY')if mode=='exception'else inspect),create=True),patch.object(m,'bounded_auth_logs')as logs:
+                value=m.collect_auth_temporal(runtime,qa,since);logs.assert_not_called()
+            if mode=='nonqualifying':self.assertIsNone(value)
+            else:self.assertEqual(value['category'],'UNKNOWN');self.assertNotIn('PRIVATE_CANARY',json.dumps(value))
+    def test_temporal_bounded_log_reader_caps_both_streams_without_persisting(self):
+        import io
+        def child(stdout,stderr):return SimpleNamespace(stdout=io.BytesIO(stdout),stderr=io.BytesIO(stderr),returncode=0,poll=lambda:0)
+        for stdout,stderr,expected in ((b'public',b'INFO: AUTH_VALIDATE_FAILURE AUTH_UNAVAILABLE\n',None),(b'x'*16385,b'','TRUNCATED'),(b'x'*9000,b'y'*9000,'TRUNCATED')):
+            with patch.object(m.time,'monotonic',return_value=0),patch.object(m.subprocess,'Popen',return_value=child(stdout,stderr))as spawned:
+                value,error=m.bounded_auth_logs('a'*64,'2026-11-30T10:00:00.000000Z',5)
+            self.assertEqual(error,expected);self.assertEqual(spawned.call_args.args[0],['docker','--host',m.HOST,'logs','--since','2026-11-30T10:00:00.000000Z','a'*64])
+        with patch.object(m.time,'monotonic',return_value=5),patch.object(m.subprocess,'Popen')as spawned:self.assertEqual(m.bounded_auth_logs('a'*64,'unused',5),(None,'DEADLINE'));spawned.assert_not_called()
+    def test_temporal_log_timeout_kills_only_owned_cli_and_reports_unknown(self):
+        import io
+        tick=[0];killed=[]
+        def clock():tick[0]+=1;return tick[0]
+        child=SimpleNamespace(stdout=io.BytesIO(b''),stderr=io.BytesIO(b''),poll=lambda:-9 if killed else None,kill=lambda:killed.append(True),wait=lambda **kw:-9)
+        with patch.object(m.time,'monotonic',side_effect=clock),patch.object(m.time,'sleep'),patch.object(m.subprocess,'Popen',return_value=child):
+            value,error=m.bounded_auth_logs('a'*64,'2026-11-30T10:00:00.000000Z',3)
+        self.assertEqual((value,error),(None,'DEADLINE'));self.assertEqual(killed,[True])
+
+    def test_temporal_schema_and_finally_preserve_original_failure_before_cleanup(self):
+        import inspect,copy
+        value=m.auth_temporal_result('NONE',{'auth-service':1},'AUTH_UNAVAILABLE');self.assertIsNotNone(m.validated_auth_temporal(value))
+        for changed in (dict(value,raw='PRIVATE_CANARY'),dict(value,category='PRIVATE_CANARY'),dict(value,scope='SAME_RESPONSE_CAUSE'),dict(value,roles=[])):
+            self.assertIsNone(m.validated_auth_temporal(changed))
+        changed=copy.deepcopy(value);changed['roles'][0]['count']=True;self.assertIsNone(m.validated_auth_temporal(changed))
+        source=inspect.getsource(m.main);self.assertLess(source.index('report[\'failure_metadata\']=runtime_failure(error)'),source.index('collect_auth_temporal(runtime'))
+        self.assertLess(source.index('collect_auth_temporal(runtime'),source.index('runtime.cleanup()'));self.assertIn("if report['result']=='failed':",source)
+        self.assertLess(source.index('qa_started_at=datetime.datetime.now'),source.index("runtime.dc('start','replica-proof-probe')"))
+        self.assertIn('runtime.probe_deadline=deadline',inspect.getsource(m.wait_probe_exit))
+
     def test_probe_exit_failure_checkpoint_overrides_successful_tmpfs_admission(self):
         identity='a'*64;project='armoney-replicated-test-'+'b'*32
         runtime=SimpleNamespace(ids={'replica-proof-probe':identity},project=project,nonce='b'*32,model={'services':{'replica-proof-probe':{}}},admit_row=lambda row,spec:m.runtime_checkpoint('ROW_TMPFS','replica-proof-probe'))

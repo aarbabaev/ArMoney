@@ -5,6 +5,7 @@ Financial assertions and guarded clearing SQL belong exclusively to the independ
 replicated-runtime acceptance module. Missing full cases always remain non-PASS.
 """
 import ast
+import datetime
 import hashlib
 import importlib.util
 import json
@@ -23,6 +24,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import threading
 import urllib.error
 import urllib.request
 import uuid
@@ -1348,8 +1350,107 @@ def acceptance_receipt(value,mode,revision,archive_sha):
     need(all(value['cases'][case]==('PASS_SCOPED' if case in required else 'NOT_RUN') for case in CASES))
     return {'result':'passed_scoped','verified':False,'full_verified':False,'scoped_verified':True,'legacy_scope_verified':mode=='available','required_cases':required,'scope':value['scope']}
 
+AUTH_LOG_CATEGORIES=frozenset(('LOGIN_RATE_LIMITED','LOGIN_OTHER_UNAVAILABLE','AUTH_UNAVAILABLE','OTHER_UNAVAILABLE','SUPPRESSED'))
+AUTH_LOG_ROLES=('auth-service','auth-b')
+
+def auth_temporal_result(ambiguity='COLLECTION_FAILED',counts=None,category='UNKNOWN'):
+    counts=counts or {};known=category if ambiguity=='NONE' else 'UNKNOWN'
+    return {'scope':'TEMPORAL_SUPPORT_NOT_SAME_RESPONSE_CAUSE','category':known,'ambiguity':ambiguity,
+            'roles':[{'role':role,'count':min(2,counts.get(role,0)),'category':known if counts.get(role)==1 else 'UNKNOWN'}for role in AUTH_LOG_ROLES]}
+
+def validated_auth_temporal(value):
+    if type(value)is not dict or set(value)!={'scope','category','ambiguity','roles'}:return None
+    if value['scope']!='TEMPORAL_SUPPORT_NOT_SAME_RESPONSE_CAUSE':return None
+    if type(value['category'])is not str or value['category']not in AUTH_LOG_CATEGORIES|{'UNKNOWN'}:return None
+    if type(value['ambiguity'])is not str or value['ambiguity']not in ('NONE','NO_EVENTS','MULTIPLE_EVENTS','SUPPRESSED','MALFORMED','TRUNCATED','CUSTODY','DEADLINE','COLLECTION_FAILED'):return None
+    if type(value['roles'])is not list or len(value['roles'])!=2:return None
+    for role,row in zip(AUTH_LOG_ROLES,value['roles']):
+        if type(row)is not dict or set(row)!={'role','count','category'}or row['role']!=role:return None
+        if type(row['count'])is not int or not 0<=row['count']<=2 or type(row['category'])is not str or row['category']not in AUTH_LOG_CATEGORIES|{'UNKNOWN'}:return None
+    if value['ambiguity']!='NONE' and (value['category']!='UNKNOWN'or any(row['category']!='UNKNOWN'for row in value['roles'])):return None
+    if value['ambiguity']=='NONE' and (value['category']in('UNKNOWN','SUPPRESSED')or sum(row['count']for row in value['roles'])!=1 or any(row['category']!=(value['category']if row['count']==1 else 'UNKNOWN')for row in value['roles'])):return None
+    return value
+
+def parse_auth_temporal(streams):
+    if type(streams)is not dict or set(streams)!=set(AUTH_LOG_ROLES)or any(type(streams[role])is not tuple or len(streams[role])!=2 or any(type(raw)is not bytes for raw in streams[role])or sum(map(len,streams[role]))>16384 for role in AUTH_LOG_ROLES):return auth_temporal_result('MALFORMED')
+    counts={};categories=[]
+    for role in AUTH_LOG_ROLES:
+        count=0
+        for raw in streams[role]:
+            for line in raw.splitlines():
+                if b'AUTH_VALIDATE_FAILURE' not in line:continue
+                # Default JUL INFO is source-bound; bare line is the helper's fixed message ABI.
+                match=re.fullmatch(rb'(?:INFO: )?AUTH_VALIDATE_FAILURE (LOGIN_RATE_LIMITED|LOGIN_OTHER_UNAVAILABLE|AUTH_UNAVAILABLE|OTHER_UNAVAILABLE|SUPPRESSED)',line)
+                if match is None:return auth_temporal_result('MALFORMED')
+                count+=1;categories.append(match.group(1).decode('ascii'))
+        counts[role]=count
+    if 'SUPPRESSED' in categories:return auth_temporal_result('SUPPRESSED',counts)
+    if len(categories)==0:return auth_temporal_result('NO_EVENTS',counts)
+    if len(categories)!=1:return auth_temporal_result('MULTIPLE_EVENTS',counts)
+    return auth_temporal_result('NONE',counts,categories[0])
+
+def bounded_auth_logs(identity,since,deadline):
+    remaining=deadline-time.monotonic()
+    if remaining<=0:return None,'DEADLINE'
+    child=None;readers=[];chunks=[bytearray(),bytearray()];lock=threading.Lock();overflow=threading.Event();failed=threading.Event()
+    try:
+        child=subprocess.Popen(['docker','--host',HOST,'logs','--since',since,identity],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        def drain(index,stream):
+            try:
+                while True:
+                    block=stream.read(1024)
+                    if not block:return
+                    with lock:
+                        total=sum(len(value)for value in chunks)
+                        if total+len(block)>16384:overflow.set();return
+                        chunks[index].extend(block)
+            except Exception:failed.set()
+        for index,stream in enumerate((child.stdout,child.stderr)):
+            reader=threading.Thread(target=drain,args=(index,stream),daemon=True);readers.append(reader);reader.start()
+        while child.poll() is None:
+            if overflow.is_set():return None,'TRUNCATED'
+            if time.monotonic()>=deadline:return None,'DEADLINE'
+            time.sleep(min(.02,max(0,deadline-time.monotonic())))
+        for reader in readers:reader.join(max(0,deadline-time.monotonic()))
+        if overflow.is_set():return None,'TRUNCATED'
+        if any(reader.is_alive()for reader in readers)or failed.is_set()or child.returncode!=0:return None,'COLLECTION_FAILED'
+        return tuple(bytes(value)for value in chunks),None
+    except (Exception,KeyboardInterrupt):return None,'COLLECTION_FAILED'
+    finally:
+        if child is not None and child.poll() is None:
+            try:child.kill();child.wait(timeout=.2)
+            except (Exception,KeyboardInterrupt):pass
+
+def collect_auth_temporal(runtime,qa,since):
+    try:
+        if type(qa)is not dict or 'failure_metadata'not in qa:return None
+        validate_optional_qa_failure(qa)
+        if qa['failure_metadata'].get('read_witness',{}).get('response_code')!='service_unavailable':return None
+        if runtime is None or type(since)is not str or re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z',since)is None:return auth_temporal_result('CUSTODY')
+        deadline=getattr(runtime,'probe_deadline',None)
+        if type(deadline)not in(int,float)or not math.isfinite(deadline)or deadline<=time.monotonic():return auth_temporal_result('DEADLINE')
+        deadline=min(deadline,time.monotonic()+5)
+        ids=[runtime.ids.get(role)for role in AUTH_LOG_ROLES]
+        if len(set(ids))!=2 or any(type(value)is not str or re.fullmatch('[a-f0-9]{64}',value)is None for value in ids):return auth_temporal_result('CUSTODY')
+        streams={}
+        for role,identity in zip(AUTH_LOG_ROLES,ids):
+            remaining=deadline-time.monotonic()
+            if remaining<=0:return auth_temporal_result('DEADLINE')
+            rows=json.loads(docker('inspect',identity,timeout=min(2,remaining)))
+            if type(rows)is not list or len(rows)!=1:return auth_temporal_result('CUSTODY')
+            row=rows[0];labels=row['Config'].get('Labels')or{}
+            if row['Id']!=identity or row['Name']!='/'+runtime.project+'-'+role+'-1' or labels.get('com.docker.compose.project')!=runtime.project or labels.get('com.docker.compose.service')!=role or labels.get(LABEL)!=runtime.nonce:return auth_temporal_result('CUSTODY')
+            try:runtime.admit_row(row,runtime.model['services'][role])
+            except (Exception,KeyboardInterrupt):return auth_temporal_result('CUSTODY')
+            data,error=bounded_auth_logs(identity,since,deadline)
+            if error:return auth_temporal_result(error)
+            streams[role]=data
+        return parse_auth_temporal(streams)
+    except (Exception,KeyboardInterrupt):return auth_temporal_result('COLLECTION_FAILED')
+
 def wait_probe_exit(runtime,timeout=1800):
     identity=runtime.ids['replica-proof-probe'];deadline=time.monotonic()+timeout
+    runtime.probe_deadline=deadline
     while True:
         row=json.loads(docker('inspect',identity))[0]
         labels=row['Config'].get('Labels') or {}
@@ -1381,7 +1482,7 @@ def main():
             'phase':'CANONICAL_SOURCE','github_ci_green':False,'whole_issue_34_complete':False,'verified':False,'full_verified':False,'scoped_verified':False,'legacy_scope_verified':False}
     private(result,report)
     directory=Path(tempfile.mkdtemp(prefix='replica-proof-',dir='/work'));directory.chmod(0o700)
-    runtime=None;kafka=None;stage='CANONICAL_SOURCE';qa_path=output/'qa.json'
+    runtime=None;kafka=None;stage='CANONICAL_SOURCE';qa_path=output/'qa.json';qa_started_at=None
     def interrupted(signum,frame):raise KeyboardInterrupt()
     signal.signal(signal.SIGTERM,interrupted);signal.signal(signal.SIGINT,interrupted)
     try:
@@ -1525,6 +1626,7 @@ def main():
         report['model_sha256']=runtime.hash;report['images']=marker['images']
         QA=module(ROOT/'scripts/replicated-runtime-acceptance.py','replica_qa_contract');QA.marker_contract(marker,os.environ)
         stage='INDEPENDENT_'+mode.upper()+'_ACCEPTANCE'
+        qa_started_at=datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
         runtime.dc('start','replica-proof-probe')
         wait_probe_exit(runtime)
         need(qa_path.is_file() and not qa_path.is_symlink())
@@ -1545,6 +1647,9 @@ def main():
                 validate_optional_qa_failure(evidence)
                 report['qa']=evidence
             except (Exception,KeyboardInterrupt):pass
+        if report['result']=='failed':
+            temporal=collect_auth_temporal(runtime,report['qa'],qa_started_at)
+            if temporal is not None:report['auth_validation_temporal_support']=validated_auth_temporal(temporal) or auth_temporal_result()
         report['probe_exit_code']=getattr(runtime,'probe_exit_code',None)
         if runtime is not None:
             try:runtime.cleanup();runtime_clean=True

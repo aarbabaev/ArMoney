@@ -183,6 +183,25 @@ six cross-origin SNI/Host/listener combinations to return 404 while both valid
 authenticated routes retain their owner checks. Technical matrix collection
 alone is not a passing origin check or banking acceptance.
 
+## Auth validation failure diagnostics
+
+Only private Auth `ValidateSession` failures already mapped to
+`SERVICE_UNAVAILABLE` emit bounded, code-only diagnostics. The fixed
+`AUTH_VALIDATE_FAILURE` categories distinguish a direct login-proof admission
+denial from other login-proof, Auth or unexpected unavailability. Success,
+credential rejection, client throttling and transport exceptions retain their
+existing behavior. No message, cause, throwable, identity, token, request body or
+header is passed to the logger; replies and original exceptions are unchanged.
+
+The process-local sampler emits a category and at most one suppression marker
+before a quiet interval. Logger calls happen outside its state lock. Runtime
+logger failures cannot replace the original failure. This telemetry is not authority or
+a request-correlation cache. A failed Full probe may collect only allowlisted
+categories from the exact owned Auth containers within its QA time window;
+missing, multiple, suppressed or ambiguous observations remain `UNKNOWN`.
+Temporal observations support diagnosis but never prove which request failed,
+and cannot turn a failed acceptance into success.
+
 ## Evidence required before deployment is Done
 
 Run the cheap offline guard/configuration checks:
