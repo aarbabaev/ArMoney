@@ -67,6 +67,34 @@ def stale_diagnostic(error):
     if value['substep'] not in STALE_STEPS or value['assertion_category'] not in STALE_STEPS or value['service_role'] not in ('payment','ledger') or value['last_retry_category'] not in RETRY_CATEGORIES:return None
     return dict(value)
 
+HTTP_STAGES=frozenset(('CREATE','ADMIT','ATTACH','EXIT_ADMIT','REMOVE'))
+HTTP_COMMANDS=frozenset(('UNKNOWN','LOCK_WAIT','DOCKER_CREATE','DOCKER_INSPECT','DOCKER_START','DOCKER_REMOVE','DOCKER_LIST','DOCKER_IMAGE','DOCKER_NETWORK','DOCKER_VOLUME','DOCKER_COMPOSE','DOCKER_OTHER'))
+HTTP_FIELDS={'stage','target_role','http_status','command_category','returncode','container_exit_code','timeout_category'}
+def validated_http(value):
+    if type(value) is not dict or set(value)!=HTTP_FIELDS:return None
+    if type(value['stage']) is not str or value['stage'] not in HTTP_STAGES or type(value['target_role']) is not str or value['target_role'] not in APPS:return None
+    if type(value['command_category']) is not str or value['command_category'] not in HTTP_COMMANDS:return None
+    if type(value['timeout_category']) is not str or value['timeout_category'] not in ('NONE','SUBPROCESS_TIMEOUT','OPERATION_DEADLINE'):return None
+    if value['http_status'] is not None and (type(value['http_status']) is not int or not 100<=value['http_status']<=599):return None
+    for key in ('returncode','container_exit_code'):
+        if value[key] is not None and (type(value[key]) is not int or not -2**31<=value[key]<2**31):return None
+    return dict(value)
+def http_begin(role):
+    _DIAGNOSTIC.http_context={'stage':'ADMIT','target_role':role,'http_status':None,'command_category':'UNKNOWN','returncode':None,'container_exit_code':None,'timeout_category':'NONE'}
+    _DIAGNOSTIC.last_http_result=None
+def http_fact(**facts):
+    value=getattr(_DIAGNOSTIC,'http_context',None)
+    if type(value) is dict:_DIAGNOSTIC.http_context={**value,**facts}
+def snapshot_http(error):
+    if validated_http(getattr(error,'http_failure',None)) is None:
+        value=validated_http(getattr(_DIAGNOSTIC,'http_context',None))
+        if value is not None:error.http_failure=value
+def validated_retry(value):
+    if type(value) is not dict or set(value)!={'category','http'} or type(value['category']) is not str or value['category'] not in RETRY_CATEGORIES:return None
+    http=validated_http(value['http'])
+    if value['http'] is not None and http is None:return None
+    return {'category':value['category'],'http':http}
+
 def load_step(step):
     _DIAGNOSTIC.stale_context=None
     _DIAGNOSTIC.step=step if step in LOAD_STEPS else 'UNKNOWN'
@@ -106,6 +134,10 @@ def closed_failure(error):
               'errors': [], 'format_stage': 'UNKNOWN', 'format_reason': 'UNCLASSIFIED',
               'storage_tool_category': 'UNKNOWN'}
     record['saga_diagnostic']=load_diagnostic(error)
+    http=validated_http(getattr(error,'http_failure',None))
+    if http is not None:record['http_failure']=http
+    retry=validated_retry(getattr(error,'retry_failure',None))
+    if retry is not None:record['retry_failure']=retry
     if getattr(error,'inventory_reason',None)=='INSPECT_LISTED_CONTAINER':record['inventory_reason']='INSPECT_LISTED_CONTAINER'
     if getattr(error,'http_cleanup_verified',None) is False:record['http_cleanup_verified']=False
     stale=stale_diagnostic(error)
@@ -181,6 +213,7 @@ def need(ok):
         error.load_context={'substep':getattr(_DIAGNOSTIC,'step','UNKNOWN'),'inventory_clause':getattr(_DIAGNOSTIC,'clause','NONE'),'service_role':getattr(_DIAGNOSTIC,'role','NONE')}
         stale=getattr(_DIAGNOSTIC,'stale_context',None)
         if type(stale) is dict:error.stale_context={**stale,'last_retry_category':getattr(_DIAGNOSTIC,'last_retry_category','NONE')}
+        snapshot_http(error)
         raise error
 
 
@@ -330,6 +363,7 @@ class SagaSmoke:
 
     @contextlib.contextmanager
     def control(self):
+        http_fact(command_category='LOCK_WAIT',returncode=None)
         deadline=getattr(_DIAGNOSTIC,'http_deadline',None)
         wait=90 if deadline is None else max(0,deadline-time.monotonic())
         need(wait>0 and self.control_lock.acquire(timeout=wait))
@@ -340,8 +374,14 @@ class SagaSmoke:
         deadline=getattr(_DIAGNOSTIC,'http_deadline',None)
         if deadline is not None:
             remaining=deadline-time.monotonic();need(remaining>0);timeout=min(timeout,remaining)
-        result = subprocess.run(['docker', '--host', HOST, *args], env=self.kafka.env,
-                                input=input, text=True, capture_output=True, timeout=timeout)
+        categories={'create':'DOCKER_CREATE','inspect':'DOCKER_INSPECT','start':'DOCKER_START','rm':'DOCKER_REMOVE','ps':'DOCKER_LIST','image':'DOCKER_IMAGE','network':'DOCKER_NETWORK','volume':'DOCKER_VOLUME','compose':'DOCKER_COMPOSE'}
+        http_fact(command_category=categories.get(args[0] if args else None,'DOCKER_OTHER'),returncode=None)
+        try:
+            result = subprocess.run(['docker', '--host', HOST, *args], env=self.kafka.env,
+                                    input=input, text=True, capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired as error:
+            http_fact(timeout_category='SUBPROCESS_TIMEOUT');snapshot_http(error);raise
+        http_fact(returncode=result.returncode)
         if check:
             need(result.returncode == 0)
         return result
@@ -568,34 +608,56 @@ class SagaSmoke:
 
     def eventually(self, action, predicate=lambda value: bool(value), seconds=180):
         deadline = time.monotonic() + seconds
+        last_retry=None;last_retry_cleanup=None;_DIAGNOSTIC.last_http_result=None
         while True:
+            _DIAGNOSTIC.last_http_result=None
             try:
                 value = action()
                 if predicate(value):
+                    _DIAGNOSTIC.last_http_result=None
                     return value
                 _DIAGNOSTIC.last_retry_category='PREDICATE_NOT_MET'
+                last_retry={'category':'PREDICATE_NOT_MET','http':validated_http(getattr(_DIAGNOSTIC,'last_http_result',None))}
+                last_retry_cleanup=None
             except (Failed, K.Failed) as retry_error:
                 _DIAGNOSTIC.last_retry_category='KAFKA_GUARD' if isinstance(retry_error,K.Failed) else 'SAGA_GUARD'
-            need(time.monotonic() < deadline)
+                last_retry={'category':_DIAGNOSTIC.last_retry_category,'http':validated_http(getattr(retry_error,'http_failure',None))}
+                last_retry_cleanup=False if getattr(retry_error,'http_cleanup_verified',None) is False else None
+            try:need(time.monotonic() < deadline)
+            except Failed as deadline_error:
+                retry=validated_retry(last_retry)
+                if retry is not None:deadline_error.retry_failure=retry
+                if last_retry_cleanup is False:deadline_error.http_cleanup_verified=False
+                _DIAGNOSTIC.last_http_result=None
+                raise
             time.sleep(1)
 
     def http(self, method, service, path, owner=None, body=None, key=None):
-        need(service in APPS and (path.startswith('/v1/') or path == '/health/ready' or service == 'user-service' and path == '/internal/registrations/me'))
-        need('\n' not in path and '\r' not in path)
-        config = ['url = ' + json.dumps('http://' + service + ':8080' + path), 'request = ' + json.dumps(method),
-                  'header = ' + json.dumps('X-Service-Key: ' + self.env['SAGA_INTERNAL_KEY'])]
-        if owner is not None:
-            config += ['header = ' + json.dumps('X-Identity-Id: ' + canonical(owner))]
-        if key is not None:
-            need(re.fullmatch('[A-Za-z0-9_-]{1,128}', key) is not None)
-            config += ['header = ' + json.dumps('Idempotency-Key: ' + key)]
-        if body is not None:
-            config += ['header = "Content-Type: application/json"', 'data = ' + json.dumps(json.dumps(body))]
-        self.inventory()
-        result = self.http_probe('\n'.join(config))
-        raw, status = result.stdout.rsplit('\n', 1)
-        need(len(raw.encode()) <= 131072 and re.fullmatch('[0-9]{3}', status) is not None)
-        return int(status), json.loads(raw) if raw else None
+        http_begin(service)
+        try:
+            need(service in APPS and (path.startswith('/v1/') or path == '/health/ready' or service == 'user-service' and path == '/internal/registrations/me'))
+            need('\n' not in path and '\r' not in path)
+            config = ['url = ' + json.dumps('http://' + service + ':8080' + path), 'request = ' + json.dumps(method),
+                      'header = ' + json.dumps('X-Service-Key: ' + self.env['SAGA_INTERNAL_KEY'])]
+            if owner is not None:
+                config += ['header = ' + json.dumps('X-Identity-Id: ' + canonical(owner))]
+            if key is not None:
+                need(re.fullmatch('[A-Za-z0-9_-]{1,128}', key) is not None)
+                config += ['header = ' + json.dumps('Idempotency-Key: ' + key)]
+            if body is not None:
+                config += ['header = "Content-Type: application/json"', 'data = ' + json.dumps(json.dumps(body))]
+            self.inventory()
+            result = self.http_probe('\n'.join(config))
+            raw, status = result.stdout.rsplit('\n', 1)
+            need(len(raw.encode()) <= 131072 and re.fullmatch('[0-9]{3}', status) is not None)
+            http_fact(stage='EXIT_ADMIT',http_status=int(status) if 100<=int(status)<=599 else None,command_category='DOCKER_START',returncode=result.returncode)
+            result_value=(int(status), json.loads(raw) if raw else None)
+            _DIAGNOSTIC.last_http_result=validated_http(getattr(_DIAGNOSTIC,'http_context',None))
+            return result_value
+        except BaseException as error:
+            snapshot_http(error);raise
+        finally:
+            _DIAGNOSTIC.http_context=None
 
     def admit_http_probe(self,row,identity,name,args,defaults):
         need(self.http_owned.get(identity)==name)
@@ -610,6 +672,7 @@ class SagaSmoke:
 
     def http_probe(self,config):
         # The original initial inventory precedes the single45second operation.
+        http_fact(stage='CREATE',command_category='UNKNOWN',returncode=None,container_exit_code=None,http_status=None,timeout_category='NONE')
         deadline=time.monotonic()+45;_DIAGNOSTIC.http_deadline=deadline
         args=('--silent','--show-error','--max-time','25','--max-filesize','131072','--write-out','\n%{http_code}','--config','-')
         name=self.project+'-probe-'+uuid.uuid4().hex;identity=None;defaults=None;primary=None;created=False
@@ -624,17 +687,22 @@ class SagaSmoke:
                 created=True
                 identity=self.docker(*command,self.marker['images']['curl'],*args).stdout.strip();need(re.fullmatch('[a-f0-9]{64}',identity))
                 self.http_owned[identity]=name
+                http_fact(stage='ADMIT')
                 self.admit_http_probe(json.loads(self.docker('inspect',identity).stdout)[0],identity,name,args,defaults)
             # Attach/network waiting is deliberately outside the shared control lock.
             remaining=deadline-time.monotonic()-8;need(remaining>0)
+            http_fact(stage='ATTACH')
             result=self.docker('start','--attach','--interactive',identity,input=config,timeout=remaining)
+            http_fact(stage='EXIT_ADMIT')
             with self.control():
                 row=self.admit_http_probe(json.loads(self.docker('inspect',identity).stdout)[0],identity,name,args,defaults)
+                http_fact(container_exit_code=row['State']['ExitCode'])
                 need(not row['State']['Running'] and row['State']['ExitCode']==0)
             return result
         except BaseException as error:
-            primary=error;raise
+            snapshot_http(error);primary=error;raise
         finally:
+            http_fact(stage='REMOVE')
             cleanup_ok=not created
             if identity in self.http_owned:
                 try:
@@ -649,7 +717,7 @@ class SagaSmoke:
             if not cleanup_ok:
                 if primary is not None:primary.http_cleanup_verified=False
                 else:
-                    error=Failed('HTTP probe cleanup unverified; private details withheld');error.http_cleanup_verified=False;raise error
+                    error=Failed('HTTP probe cleanup unverified; private details withheld');error.http_cleanup_verified=False;snapshot_http(error);raise error
 
     def expect(self, statuses, result):
         need(result[0] in statuses)

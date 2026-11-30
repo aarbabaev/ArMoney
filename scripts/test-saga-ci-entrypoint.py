@@ -158,6 +158,23 @@ class HttpProbeLifecycle(unittest.TestCase):
             with self.assertRaises(SAGA.Failed):smoke.http_probe('PRIVATE_CONFIG_CANARY')
             self.assertFalse(any(args[0] in ('start','rm')for args,_,_ in calls));self.assertTrue(smoke.http_owned)
 
+    def test_exit_admission_failure_records_container_code_before_cleanup(self):
+        with tempfile.TemporaryDirectory()as directory:
+            smoke,rows,calls=self.fixture(directory);original=smoke.docker;started=[False]
+            def inspect_failed_exit(*args,**kwargs):
+                value=original(*args,**kwargs)
+                if args[0]=='start':started[0]=True
+                if args[0]=='inspect' and started[0]:
+                    data=json.loads(value.stdout);data[0]['State']['ExitCode']=17;value.stdout=json.dumps(data);SAGA.http_fact(command_category='DOCKER_INSPECT',returncode=0)
+                return value
+            smoke.docker=inspect_failed_exit;SAGA.http_begin('payment-a')
+            try:
+                try:smoke.http_probe('PRIVATE_CONFIG_CANARY')
+                except SAGA.Failed as error:failure=SAGA.closed_failure(error)
+                else:self.fail('Container nonzero exit must fail')
+                self.assertEqual(failure['http_failure']['stage'],'EXIT_ADMIT');self.assertEqual(failure['http_failure']['container_exit_code'],17);self.assertFalse(rows);self.assertNotIn('PRIVATE_',json.dumps(failure))
+            finally:SAGA._DIAGNOSTIC.http_context=None
+
     def test_listed_container_inspect_failure_reports_only_closed_reason(self):
         smoke=SAGA.SagaSmoke.__new__(SAGA.SagaSmoke);smoke.resources=lambda:(['a'*64],[],[])
         def disappeared(*args,**kw):raise SAGA.Failed('PRIVATE_INSPECT_STDERR_CANARY')
@@ -199,6 +216,61 @@ class HttpProbeLifecycle(unittest.TestCase):
                 if cleanup or bad:self.assertFalse(failure['http_cleanup_verified']);self.assertTrue(smoke.http_owned)
                 else:self.assertFalse(rows)
                 self.assertNotIn('PRIVATE_CONFIG_CANARY',json.dumps(failure));self.assertFalse(hasattr(SAGA._DIAGNOSTIC,'http_deadline'))
+
+
+class HttpRetryDiagnostics(unittest.TestCase):
+    def test_actual_http_503_predicate_deadline_preserves_status_role_and_no_stale_next_retry(self):
+        smoke=SAGA.SagaSmoke.__new__(SAGA.SagaSmoke);smoke.env={'SAGA_INTERNAL_KEY':'PRIVATE_HEADER_CANARY'};smoke.inventory=lambda:None
+        responses=[]
+        def response(config):
+            responses.append(config);return subprocess.CompletedProcess([],0,'{"private":"PRIVATE_BODY_CANARY"}\n503','')
+        smoke.http_probe=response
+        with patch.object(SAGA.time,'monotonic',side_effect=[0,1]):
+            try:smoke.eventually(lambda:smoke.http('GET','user-service','/health/ready'),lambda value:value[0]==200,seconds=0)
+            except SAGA.Failed as error:failure=SAGA.closed_failure(error)
+            else:self.fail('Readiness must remain nonPASS')
+        retry=failure['retry_failure'];self.assertEqual(retry['category'],'PREDICATE_NOT_MET');self.assertEqual(retry['http']['http_status'],503);self.assertEqual(retry['http']['target_role'],'user-service');self.assertEqual(len(responses),1)
+        self.assertNotIn('PRIVATE_',json.dumps(failure));self.assertIsNone(SAGA._DIAGNOSTIC.http_context)
+        with patch.object(SAGA.time,'monotonic',side_effect=[0,1]):
+            try:smoke.eventually(lambda:False,seconds=0)
+            except SAGA.Failed as error:next_failure=SAGA.closed_failure(error)
+        self.assertIsNone(next_failure['retry_failure']['http'])
+    def test_actual_cli_nonzero_and_timeout_snapshots_survive_later_cleanup_context(self):
+        from types import SimpleNamespace
+        smoke=SAGA.SagaSmoke.__new__(SAGA.SagaSmoke);smoke.kafka=SimpleNamespace(env={})
+        for timeout in (False,True):
+            SAGA.http_begin('payment-a');SAGA.http_fact(stage='ATTACH')
+            result=subprocess.CompletedProcess([],7,'PRIVATE_STDOUT_CANARY','PRIVATE_STDERR_CANARY')
+            side=subprocess.TimeoutExpired(['PRIVATE_ARG_CANARY'],1) if timeout else None
+            with patch.object(SAGA.subprocess,'run',return_value=result,side_effect=side)as command:
+                try:smoke.docker('start','--attach','--interactive','known')
+                except BaseException as error:
+                    SAGA.http_fact(stage='REMOVE',command_category='DOCKER_LIST',returncode=0)
+                    failure=SAGA.closed_failure(error)
+                else:self.fail('Expected real command guard')
+            self.assertEqual(command.call_count,1);http=failure['http_failure'];self.assertEqual(http['stage'],'ATTACH');self.assertEqual(http['command_category'],'DOCKER_START')
+            self.assertEqual(http['returncode'],None if timeout else 7);self.assertEqual(http['timeout_category'],'SUBPROCESS_TIMEOUT' if timeout else 'NONE');self.assertNotIn('PRIVATE_',json.dumps(failure))
+            SAGA._DIAGNOSTIC.http_context=None
+    def test_eventual_deadline_keeps_last_actual_cli_failure_after_http_context_clears(self):
+        from types import SimpleNamespace
+        smoke=SAGA.SagaSmoke.__new__(SAGA.SagaSmoke);smoke.env={'SAGA_INTERNAL_KEY':'PRIVATE_HEADER_CANARY'};smoke.kafka=SimpleNamespace(env={});smoke.inventory=lambda:None
+        def failed_probe(config):
+            SAGA.http_fact(stage='ATTACH')
+            try:return SAGA.SagaSmoke.docker(smoke,'start','--attach','known')
+            except SAGA.Failed as error:error.http_cleanup_verified=False;raise
+        smoke.http_probe=failed_probe;result=subprocess.CompletedProcess([],7,'PRIVATE_STDOUT_CANARY','PRIVATE_STDERR_CANARY')
+        with patch.object(SAGA.subprocess,'run',return_value=result)as command,patch.object(SAGA.time,'monotonic',side_effect=[0,1]):
+            try:smoke.eventually(lambda:smoke.http('GET','ledger-b','/health/ready'),lambda value:value[0]==200,seconds=0)
+            except SAGA.Failed as error:failure=SAGA.closed_failure(error)
+            else:self.fail('Expected deadline failure')
+        self.assertEqual(command.call_count,1);retry=failure['retry_failure'];self.assertEqual(retry['category'],'SAGA_GUARD');self.assertEqual(retry['http']['stage'],'ATTACH');self.assertEqual(retry['http']['returncode'],7);self.assertEqual(retry['http']['target_role'],'ledger-b');self.assertFalse(failure['http_cleanup_verified']);self.assertIsNone(SAGA._DIAGNOSTIC.http_context);self.assertNotIn('PRIVATE_',json.dumps(failure))
+
+    def test_closed_http_and_retry_reject_unknown_fields_types_and_private_canaries(self):
+        SAGA.http_begin('user-service');valid=SAGA.validated_http(SAGA._DIAGNOSTIC.http_context)
+        for change in ({'raw':'PRIVATE_CANARY'},{'http_status':True},{'http_status':999},{'command_category':['PRIVATE_CANARY']},{'stage':'PRIVATE_CANARY'},{'target_role':'PRIVATE_CANARY'},{'returncode':False}):
+            error=SAGA.Failed('PRIVATE_CANARY');error.http_failure={**valid,**change};error.retry_failure={'category':'SAGA_GUARD','http':error.http_failure}
+            failure=SAGA.closed_failure(error);self.assertNotIn('http_failure',failure);self.assertNotIn('retry_failure',failure);self.assertNotIn('PRIVATE_CANARY',json.dumps(failure))
+        SAGA._DIAGNOSTIC.http_context=None
 
 
 class StaleDiagnostics(unittest.TestCase):
