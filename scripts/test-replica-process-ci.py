@@ -18,6 +18,23 @@ spec=importlib.util.spec_from_file_location('replica_builder',ROOT/'scripts/prep
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 
 class ReplicaBuilder(unittest.TestCase):
+    def test_first_email_send_feedback_is_closed_and_bound_only_to_matching_native_v3_failure(self):
+        native={'diagnostic':'NATIVE_DELIVERY_READ_V3','read_stage':'DB_ACCEPTANCE','failure_kind':'DEADLINE','worker_state':'NOT_CLAIMED','smtp_health':'HEALTHY','read_purpose':'REGISTRATION_EMAIL','challenge_state':'ENROLLMENT_MISSING','outbox_state':'NONE','attempt_bucket':'NONE'}
+        value={'phase':'enroll_recipient','exception_type':'OTHER','http_status':503,'trace':[],'native_delivery_read':native,'registration_send_feedback':{'read_purpose':'REGISTRATION_EMAIL','kind':'VERIFICATION_UNAVAILABLE'}}
+        def envelope(value):return json.dumps({'managed_failure':value})+'\nManaged replica preparation non-PASS; private diagnostics withheld'
+        for phase in ('enroll_sender','enroll_recipient'):
+            for kind in ('ACKNOWLEDGED','BRIDGE_REJECTED','VERIFICATION_UNAVAILABLE','UNKNOWN'):
+                actual=copy.deepcopy(value);actual['phase']=phase;actual['registration_send_feedback']['kind']=kind
+                self.assertEqual(actual,m.managed_failure_metadata(envelope(actual)))
+        bad=[]
+        for key,entry in (('phase','migration'),('http_status',200),('http_status',502)):
+            actual=copy.deepcopy(value);actual[key]=entry;bad.append(actual)
+        for feedback in ({'read_purpose':'REGISTRATION_PHONE','kind':'UNKNOWN'},{'read_purpose':'REGISTRATION_EMAIL','kind':'PRIVATE_CANARY'},{'read_purpose':'REGISTRATION_EMAIL','kind':True},{'read_purpose':'REGISTRATION_EMAIL','kind':'UNKNOWN','extra':True}):
+            actual=copy.deepcopy(value);actual['registration_send_feedback']=feedback;bad.append(actual)
+        actual=copy.deepcopy(value);actual.pop('native_delivery_read');bad.append(actual)
+        actual=copy.deepcopy(value);actual['native_delivery_read']['read_purpose']='REGISTRATION_PHONE';bad.append(actual)
+        actual=copy.deepcopy(value);actual['native_delivery_read']={'diagnostic':'NATIVE_DELIVERY_READ_V1','read_stage':'CAPTURE','failure_kind':'DEADLINE'};bad.append(actual)
+        for actual in bad:self.assertIsNone(m.managed_failure_metadata(envelope(actual)))
     def test_quota_bootstrap_wire_string_converts_once_into_actual_strict_marker(self):
         import importlib.util
         spec=importlib.util.spec_from_file_location('qa_quota_contract',ROOT/'scripts/replicated-runtime-acceptance.py');qa=importlib.util.module_from_spec(spec);spec.loader.exec_module(qa)

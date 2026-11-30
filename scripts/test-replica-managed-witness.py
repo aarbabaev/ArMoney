@@ -4,6 +4,7 @@ import importlib.util
 from pathlib import Path
 import json
 import os
+import re
 import time
 from types import SimpleNamespace
 import unittest
@@ -16,6 +17,71 @@ spec.loader.exec_module(W)
 
 
 class Witness(unittest.TestCase):
+    def test_feedback_contract_matches_actual_provider_literals_and_ftl_sibling_structure(self):
+        root=Path(__file__).resolve().parents[1]
+        source=(root/'sso-service/provider/src/main/java/com/arman/bank/sso/VerificationAction.java').read_text()
+        template=(root/'sso-service/themes/armoney/login/armoney-code.ftl').read_text()
+        for text in ('If delivery is available, enter the six-digit code.','Code not accepted. Request a new code or try again.','Verification is unavailable. Please try again.'):self.assertIn('"'+text+'"',source)
+        self.assertIsNotNone(re.search(r'<p>\$\{verificationMessage\}</p>\s*<form id="armoney-verification" action="\$\{url.loginAction\}" method="post">',template))
+    @staticmethod
+    def feedback_page(message,extra='',form='armoney-verification'):
+        return (200,{},('<html><body><div>'+extra+'<p>'+message+'</p><form id="'+form+'" method="post" action="https://fixture.test/action"></form></div></body></html>').encode(),'https://fixture.test/action')
+    def test_first_send_classifies_only_exact_plain_preceding_sibling_and_never_private_echo(self):
+        messages={'If delivery is available, enter the six-digit code.':'ACKNOWLEDGED','Code not accepted. Request a new code or try again.':'BRIDGE_REJECTED','Verification is unavailable. Please try again.':'VERIFICATION_UNAVAILABLE'}
+        for text,kind in messages.items():self.assertEqual(kind,W.first_send_feedback(self.feedback_page(text)))
+        good=self.feedback_page(next(iter(messages)))[2].decode()
+        bad=[good.replace('<p>','<p class="echo">'),good.replace('<p>','<p><span>').replace('</p>','</span></p>'),
+             good.replace('</p><form','</p>PRIVATE_CANARY<form'),good.replace('</p><form','</p><!--echo--><form'),good.replace('</p><form','</p><!DOCTYPE html><form'),good.replace('</p><form','</p><?xml synthetic?><form'),
+             good.replace('<form','<section></section><form'),good.replace('method="post"','method="get"'),
+             good.replace('</div>','<form id="armoney-verification" method="post" action="/other"></form></div>'),
+             good.replace('</p>','<!--echo--></p>'),good.replace('</p><form','</p></div><div><form'),
+             good.replace('If delivery is available, enter the six-digit code.','PRIVATE_CANARY'),
+             good.replace('If delivery is available, enter the six-digit code.','x'*257)]
+        for raw in bad:
+            result=W.first_send_feedback((200,{},raw.encode(),'https://fixture.test/action'))
+            self.assertEqual('UNKNOWN',result);self.assertNotIn('PRIVATE',result)
+        self.assertEqual('UNKNOWN',W.first_send_feedback(self.feedback_page('PRIVATE_CANARY',extra='<p>'+next(iter(messages))+'</p>')))
+        self.assertEqual('UNKNOWN',W.first_send_feedback((503,{},good.encode(),'https://fixture.test/action')))
+        self.assertEqual('UNKNOWN',W.first_send_feedback((200,{},b'\xff','https://fixture.test/action')))
+    def test_first_email_send_keeps_control_order_and_same_exception_with_closed_feedback_only(self):
+        core,_=W.drivers();native={'diagnostic':'NATIVE_DELIVERY_READ_V3','read_stage':'DB_ACCEPTANCE','failure_kind':'DEADLINE','worker_state':'NOT_CLAIMED','smtp_health':'HEALTHY','read_purpose':'REGISTRATION_EMAIL','challenge_state':'ENROLLMENT_MISSING','outbox_state':'NONE','attempt_bucket':'NONE'}
+        for status,version,purpose in ((503,'NATIVE_DELIVERY_READ_V3','REGISTRATION_EMAIL'),(503,'NATIVE_DELIVERY_READ_V3','REGISTRATION_PHONE'),(502,'NATIVE_DELIVERY_READ_V3','REGISTRATION_EMAIL'),(503,'NATIVE_DELIVERY_READ_V2','REGISTRATION_EMAIL')):
+            calls=[];error=core.Rejected('PRIVATE_CANARY');error.native_control_http_status=status;error.native_delivery_read=dict(native,diagnostic=version,read_purpose=purpose);error.registration_send_feedback={'kind':'PRIVATE_STALE'}
+            page=self.feedback_page('Verification is unavailable. Please try again.')
+            def control(operation,payload):
+                calls.append(('control',operation))
+                if operation=='capabilities':return {'version':2,'production_provider_only':True,'operations':sorted(core.OPERATIONS)}
+                raise error
+            def submit(wire,page,form,fields):calls.append(('submit',form,fields.get('operation')));return self.feedback_page('Verification is unavailable. Please try again.')
+            wire=SimpleNamespace(data={key:'synthetic' for key in ('username','email','first_name','last_name','password')},control=control)
+            with patch.object(core,'authorize',return_value=(page,None,None,None)),patch.object(core,'submit',side_effect=submit),patch.object(core,'follow',side_effect=lambda wire,page:page):
+                with self.assertRaises(core.Rejected) as caught:W.enroll(core,wire,time.monotonic()+10)
+            self.assertIs(error,caught.exception)
+            self.assertEqual(calls,[('control','capabilities'),('submit','kc-register-form',None),('submit','armoney-verification','send'),('control','read_delivery')])
+            eligible=status==503 and version=='NATIVE_DELIVERY_READ_V3' and purpose=='REGISTRATION_EMAIL'
+            self.assertEqual(eligible,hasattr(error,'registration_send_feedback'))
+            if eligible:
+                self.assertEqual({'read_purpose':'REGISTRATION_EMAIL','kind':'VERIFICATION_UNAVAILABLE'},error.registration_send_feedback)
+                result=W.failure_diagnostic(error,'enroll_recipient');self.assertEqual(error.registration_send_feedback,result['registration_send_feedback']);self.assertNotIn('PRIVATE',json.dumps(result))
+    def test_feedback_cannot_annotate_phone_other_phase_or_reused_pacer_failure(self):
+        core,_=W.drivers();native={'diagnostic':'NATIVE_DELIVERY_READ_V3','read_stage':'DB_ACCEPTANCE','failure_kind':'DEADLINE','worker_state':'NOT_CLAIMED','smtp_health':'HEALTHY','read_purpose':'REGISTRATION_EMAIL','challenge_state':'NONE','outbox_state':'NONE','attempt_bucket':'NONE'}
+        error=core.Rejected('synthetic');error.native_control_http_status=503;error.native_delivery_read=native;error.registration_send_feedback={'read_purpose':'REGISTRATION_EMAIL','kind':'UNKNOWN'}
+        for phase in ('migration','historical','OTHER'):self.assertNotIn('registration_send_feedback',W.failure_diagnostic(error,phase))
+        wire,_=self.native_wire(core,b'{}');wire.control_pacer.before_post.side_effect=error
+        with self.assertRaises(core.Rejected) as caught:wire.control('read_delivery',{'purpose':'REGISTRATION_EMAIL'})
+        self.assertIs(error,caught.exception);self.assertFalse(hasattr(error,'registration_send_feedback'));self.assertNotIn('registration_send_feedback',W.failure_diagnostic(error,'enroll_recipient'))
+    def test_feedback_does_not_change_synthetic_success_call_sequence_or_registration_assertions(self):
+        # Pure orchestration only: synthetic collaborators do not establish runtime enrollment/financial success.
+        core,_=W.drivers();calls=[];page=self.feedback_page('If delivery is available, enter the six-digit code.')
+        def control(operation,payload):
+            calls.append(operation)
+            return {'version':2,'production_provider_only':True,'operations':sorted(core.OPERATIONS)} if operation=='capabilities' else {'code':'314159','challenge_id':str(uuid.uuid4())}
+        def submit(wire,page,form,fields):calls.append(form+':'+fields.get('operation','register'));return self.feedback_page('If delivery is available, enter the six-digit code.')
+        wire=SimpleNamespace(data={key:'synthetic' for key in ('username','email','first_name','last_name','password')},control=control)
+        with patch.object(core,'authorize',return_value=(page,None,None,None)),patch.object(core,'submit',side_effect=submit),patch.object(core,'follow',side_effect=lambda wire,page:page),patch.object(core,'require_phone_transition',side_effect=lambda wire,page:calls.append('phone_transition')),patch.object(core,'await_registration_info',side_effect=lambda wire,page:calls.append('await')),patch.object(core,'outcomes',return_value={'registration_active':True,'projection_acknowledged':True,'bank_session_count':0,'confirmed_event_ids':[]}):
+            result=W.enroll(core,wire,time.monotonic()+10)
+        self.assertEqual({'state':'genuine_registration_complete'},result)
+        self.assertEqual(['capabilities','kc-register-form:register','armoney-verification:send','read_delivery','armoney-verification:verify','phone_transition','armoney-verification:send','read_delivery','armoney-verification:verify','await'],calls)
     def test_initial503_exact_static_provenance_and_no_private_response_retention(self):
         from email.message import Message
         core,_=W.drivers()

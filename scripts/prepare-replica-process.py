@@ -847,6 +847,7 @@ def managed_failure_metadata(stderr):
     expected={'phase','exception_type','http_status','trace'}
     if value.get('phase')=='provision':expected.add('provision_stage')
     if 'native_delivery_read' in value:expected.add('native_delivery_read')
+    if 'registration_send_feedback' in value:expected.add('registration_send_feedback')
     if 'migration_response_provenance' in value:expected.add('migration_response_provenance')
     if set(value)!=expected:return None
     if value.get('phase')=='provision' and value['provision_stage'] not in ('config','token','absent','create','clients','roles','flows','actions','profiles','policies','activate','readback'):return None
@@ -856,6 +857,12 @@ def managed_failure_metadata(stderr):
         native=value['native_delivery_read']
         if value.get('phase') not in ('enroll_sender','enroll_recipient') or value.get('http_status')!=503:return None
         if not valid_native_delivery_diagnostic(native):return None
+    if 'registration_send_feedback' in value:
+        feedback=value['registration_send_feedback'];native=value.get('native_delivery_read')
+        if value.get('phase') not in ('enroll_sender','enroll_recipient') or value.get('http_status')!=503:return None
+        if type(feedback) is not dict or set(feedback)!={'read_purpose','kind'}:return None
+        if feedback.get('read_purpose')!='REGISTRATION_EMAIL' or type(feedback.get('kind')) is not str or feedback['kind'] not in ('ACKNOWLEDGED','BRIDGE_REJECTED','VERIFICATION_UNAVAILABLE','UNKNOWN'):return None
+        if not valid_native_delivery_diagnostic(native) or native.get('diagnostic')!='NATIVE_DELIVERY_READ_V3' or native.get('read_purpose')!=feedback['read_purpose']:return None
     if 'migration_response_provenance' in value:
         if value.get('phase')!='migration' or value.get('http_status')!=503 or type(value['migration_response_provenance']) is not str or value['migration_response_provenance'] not in ('GATEWAY_REJECTION','AUTH_UNAVAILABLE','UNKNOWN'):return None
     status=value['http_status']

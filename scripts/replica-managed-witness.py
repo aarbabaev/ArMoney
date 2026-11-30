@@ -19,6 +19,7 @@ import threading
 import urllib.error
 import urllib.request
 import uuid
+from html.parser import HTMLParser
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -39,6 +40,65 @@ def drivers():
 
 NATIVE_READ_STAGES=('ADMISSION','DB_ACCEPTANCE','CAPTURE','METADATA','FENCE','READY','CLOSED')
 NATIVE_READ_FAILURE_KINDS=('DEADLINE','INTERRUPTED','SQL_OR_UNAVAILABLE','OTHER')
+SEND_FEEDBACK_KINDS=('ACKNOWLEDGED','BRIDGE_REJECTED','VERIFICATION_UNAVAILABLE','UNKNOWN')
+
+
+def first_send_feedback(page):
+    """Read-only classification of the existing exact FTL paragraph/form pair.
+    Acknowledged is diagnostic feedback, never enrollment or delivery authority.
+    No HTML/text is retained in the returned closed scalar.
+    """
+    messages={'If delivery is available, enter the six-digit code.':'ACKNOWLEDGED',
+              'Code not accepted. Request a new code or try again.':'BRIDGE_REJECTED',
+              'Verification is unavailable. Please try again.':'VERIFICATION_UNAVAILABLE'}
+    class Feedback(HTMLParser):
+        void={'area','base','br','col','embed','hr','img','input','link','meta','param','source','track','wbr'}
+        def __init__(self):
+            super().__init__(convert_charrefs=True);self.stack=[];self.previous={};self.sequence=0;self.matches=[];self.forms=0;self.invalid=False
+        def handle_starttag(self,tag,attrs):
+            parent=self.stack[-1]['id'] if self.stack else 0
+            if self.stack and self.stack[-1]['tag']=='p':self.stack[-1]['plain']=False
+            if tag=='form':
+                ids=[value for key,value in attrs if key=='id']
+                if 'armoney-verification' in ids:
+                    self.forms+=1
+                    values=dict(attrs)
+                    if len(ids)!=1 or len(values)!=len(attrs) or values.get('method')!='post' or not values.get('action'):self.invalid=True
+                    self.matches.append(self.previous.get(parent,'UNKNOWN'))
+            self.previous[parent]='UNKNOWN';self.sequence+=1
+            if len(self.stack)>=128:raise ValueError('closed_feedback_depth')
+            if tag not in self.void:self.stack.append({'tag':tag,'id':self.sequence,'parent':parent,'text':[],'plain':tag=='p' and not attrs})
+        def handle_startendtag(self,tag,attrs):
+            self.handle_starttag(tag,attrs)
+            if tag not in self.void:self.handle_endtag(tag)
+        def handle_endtag(self,tag):
+            if tag in self.void:return
+            if not self.stack or self.stack[-1]['tag']!=tag:self.invalid=True;return
+            item=self.stack.pop()
+            if tag=='p':self.previous[item['parent']]=messages.get(''.join(item['text']),'UNKNOWN') if item['plain'] else 'UNKNOWN'
+        def handle_data(self,text):
+            if self.stack and self.stack[-1]['tag']=='p':
+                item=self.stack[-1]
+                if sum(map(len,item['text']))+len(text)>256:item['plain']=False;return
+                item['text'].append(text)
+            elif text.strip():self.previous[self.stack[-1]['id'] if self.stack else 0]='UNKNOWN'
+        def handle_comment(self,text):
+            if self.stack and self.stack[-1]['tag']=='p':self.stack[-1]['plain']=False
+            self.previous[self.stack[-1]['id'] if self.stack else 0]='UNKNOWN'
+        def handle_decl(self,text):self.handle_comment(text)
+        def handle_pi(self,text):self.handle_comment(text)
+    try:
+        if type(page) is not tuple or len(page)!=4 or page[0]!=200 or type(page[2]) is not bytes or len(page[2])>1048576:return 'UNKNOWN'
+        parsed=Feedback();parsed.feed(page[2].decode('utf-8'));parsed.close()
+        return parsed.matches[0] if not parsed.invalid and not parsed.stack and parsed.forms==1 and len(parsed.matches)==1 else 'UNKNOWN'
+    except (UnicodeError,ValueError,TypeError,IndexError):return 'UNKNOWN'
+
+
+def valid_send_feedback(value,native):
+    return (type(value) is dict and set(value)=={'read_purpose','kind'} and value.get('read_purpose')=='REGISTRATION_EMAIL'
+            and type(value.get('kind')) is str and value['kind'] in SEND_FEEDBACK_KINDS
+            and valid_native_delivery_diagnostic(native) and native.get('diagnostic')=='NATIVE_DELIVERY_READ_V3'
+            and native.get('read_purpose')==value['read_purpose'])
 
 
 def valid_native_delivery_diagnostic(value):
@@ -93,6 +153,7 @@ def native_delivery_wire(core,data):
             try:return super().control(operation,payload)
             except Exception as error:
                 error.__dict__.pop('native_control_http_status',None);error.__dict__.pop('native_delivery_read',None)
+                error.__dict__.pop('registration_send_feedback',None)
                 status=current['status']
                 if current['responses']==1 and status is not None and status!=200:
                     error.native_control_http_status=status
@@ -239,7 +300,14 @@ def enroll(core, wire, deadline):
         bounded(deadline)
         if purpose == 'REGISTRATION_PHONE': core.require_phone_transition(wire, page)
         page = core.follow(wire, core.submit(wire, page, 'armoney-verification', {'operation': 'send'}))
-        delivery = wire.control('read_delivery', {'username': data['username'], 'purpose': purpose})
+        feedback=first_send_feedback(page) if purpose=='REGISTRATION_EMAIL' else None
+        try:delivery = wire.control('read_delivery', {'username': data['username'], 'purpose': purpose})
+        except Exception as error:
+            error.__dict__.pop('registration_send_feedback',None)
+            value={'read_purpose':purpose,'kind':feedback}
+            if getattr(error,'native_control_http_status',None)==503 and valid_send_feedback(value,getattr(error,'native_delivery_read',None)):
+                error.registration_send_feedback=value
+            raise
         require(set(delivery) == {'code', 'challenge_id'} and type(delivery['code']) is str
                 and re.fullmatch('[0-9]{6}', delivery['code']))
         canonical(delivery['challenge_id'])
@@ -690,6 +758,8 @@ def failure_diagnostic(error, phase):
     native=getattr(error,'native_delivery_read',None)
     if valid_native_delivery_diagnostic(native) and status==503 and phase in ('enroll_sender','enroll_recipient'):
         result['native_delivery_read']=dict(native)
+        feedback=getattr(error,'registration_send_feedback',None)
+        if valid_send_feedback(feedback,native):result['registration_send_feedback']=dict(feedback)
     if phase=='provision':
         result['provision_stage']=getattr(error,'provision_stage','config')
         result['http_status']=getattr(error,'provision_http_status',None)
